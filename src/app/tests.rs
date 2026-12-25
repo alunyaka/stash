@@ -591,37 +591,182 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
 // Sidebar coordinates shared by the drag and context-menu scenarios.
 const FIRST_TAG_Y: f32 = 250.;
 const SECOND_TAG_Y: f32 = FIRST_TAG_Y + 37.;
+
+fn insert_note(s: &mut Session, body: &str, tags: Vec<String>) {
+    let draft = Draft {
+        body: body.into(),
+        tags,
+        ..Default::default()
+    };
+    s.app.db.lock().unwrap().insert(&draft).unwrap();
+    s.app.changed();
+}
+
 fn tag_session() -> Session {
     let mut s = Session::new();
-    let mut db = s.app.db.lock().unwrap();
-    db.insert(&Draft {
-        body: "Пример #блог/макеты #работа".into(),
-        ..Default::default()
-    })
-    .unwrap();
-    drop(db);
-    s.app.changed();
+    insert_note(&mut s, "Пример #блог/макеты #работа", vec![]);
     s.frame(RawInput::default());
     s.frame(RawInput::default());
     s
 }
 
-fn drag_to(s: &mut Session, source: egui::Pos2, target: egui::Pos2, abort: bool) {
-    let button = |pos, pressed| Event::PointerButton {
+fn primary_button(pos: egui::Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
         pressed,
         modifiers: Modifiers::NONE,
-    };
+    }
+}
+
+fn press_at(s: &mut Session, source: egui::Pos2) {
     s.event(Event::PointerMoved(source));
-    s.event(button(source, true));
+    s.event(primary_button(source, true));
+}
+
+fn move_and_release(s: &mut Session, target: egui::Pos2) {
+    s.frame(RawInput {
+        events: vec![Event::PointerMoved(target), primary_button(target, false)],
+        ..Default::default()
+    });
+    s.frame(RawInput::default());
+}
+
+fn drag_to(s: &mut Session, source: egui::Pos2, target: egui::Pos2, abort: bool) {
+    press_at(s, source);
     s.event(Event::PointerMoved(source.lerp(target, 0.5)));
     s.event(Event::PointerMoved(target));
     if abort {
         s.key(Modifiers::NONE, Key::Escape);
     }
-    s.event(button(target, false));
+    s.event(primary_button(target, false));
     s.frame(RawInput::default());
+}
+
+fn card_pos(s: &Session, index: usize, part: &str) -> egui::Pos2 {
+    s.ctx
+        .read_response(egui::Id::new((part, s.app.rows[index].id)))
+        .expect("visible note card")
+        .rect
+        .center()
+}
+
+#[test]
+fn note_drop_sorts_untagged_results_without_resetting_search() {
+    let mut s = tag_session();
+    insert_note(&mut s, "Кадр экрана", vec![]);
+    insert_note(&mut s, "Кадр окна", vec![]);
+    click_label(&mut s, "Без тегов");
+    s.event(Event::Text("Кадр".into()));
+    s.frame(RawInput::default());
+    let selected = s.app.rows[s.app.selected].id;
+    let second = card_pos(&s, 1, "open");
+    press_at(&mut s, second);
+    s.event(Event::PointerMoved(egui::pos2(68., FIRST_TAG_Y)));
+    s.frame(RawInput {
+        time: Some(s.ctx.input(|i| i.time) + 1.0),
+        ..Default::default()
+    });
+    assert!(s.app.expanded_tags.contains("блог"));
+    assert_eq!(s.app.catalog.untagged, 2);
+    move_and_release(&mut s, egui::pos2(68., SECOND_TAG_Y));
+    assert_eq!(s.app.catalog.untagged, 1);
+    assert_eq!(s.app.rows.len(), 1);
+    assert_eq!(s.app.rows[s.app.selected].id, selected);
+    assert!(s.app.catalog.tags.contains(&("блог/макеты".into(), 2)));
+
+    let last = card_pos(&s, 0, "open");
+    drag_to(&mut s, last, egui::pos2(68., FIRST_TAG_Y), false);
+    assert_eq!(s.app.catalog.untagged, 0);
+    assert!(s.app.rows.is_empty() && s.app.filter == Filter::Untagged);
+    assert_eq!(s.app.query, "Кадр");
+    assert!(s.app.confirm.is_none() && s.app.errors.is_empty());
+    click_label(&mut s, "Показать все записи");
+    assert_eq!(s.app.rows[0].manual_tags(), ["блог"]);
+    assert_eq!(s.app.rows[1].manual_tags(), ["блог/макеты"]);
+    assert_eq!(s.app.rows[1].body, "Кадр экрана");
+}
+
+#[test]
+fn note_drop_in_all_keeps_open_note_and_respects_inline_tags() {
+    let mut s = tag_session();
+    let selected = s.app.rows[0].id;
+    let body = "Новая #блог/макеты";
+    insert_note(&mut s, body, vec!["работа".into()]);
+    s.app.expanded_tags.insert("блог".into());
+    s.app.navigate(Page::Detail);
+    s.frame(RawInput::default());
+    let card = card_pos(&s, 0, "open");
+    drag_to(&mut s, card, egui::pos2(68., SECOND_TAG_Y), false);
+    assert_eq!(s.app.rows[0].manual_tags(), ["работа"]);
+    drag_to(&mut s, card, egui::pos2(68., FIRST_TAG_Y), false);
+    assert_eq!(s.app.rows[0].manual_tags(), ["работа", "блог"]);
+    assert_eq!(s.app.rows[0].tags, ["работа", "блог", "блог/макеты"]);
+    assert_eq!(s.app.rows[0].body, body);
+    assert_eq!(s.app.rows[s.app.selected].id, selected);
+    assert!(s.app.page == Page::Detail && s.app.filter == Filter::All);
+    assert!(s.app.errors.is_empty());
+}
+
+#[test]
+fn note_drop_cancellation_and_star_drag_leave_the_note_untouched() {
+    let mut s = tag_session();
+    let card = card_pos(&s, 0, "open");
+    let star = card_pos(&s, 0, "star");
+    let target = egui::pos2(68., FIRST_TAG_Y);
+    click(&mut s, card, egui::PointerButton::Primary);
+    assert!(s.app.page == Page::Detail);
+    drag_to(&mut s, card, egui::pos2(68., FIRST_TAG_Y - 30.), false);
+    drag_to(&mut s, star, target, false);
+    drag_to(&mut s, card, target, true);
+    assert!(s.app.page == Page::Detail && s.app.confirm.is_none());
+    assert!(s.app.rows[0].manual_tags().is_empty());
+    assert!(!s.app.rows[0].starred);
+    assert!(s.app.errors.is_empty());
+    click(&mut s, star, egui::PointerButton::Primary);
+    assert!(s.app.rows[0].starred);
+}
+
+#[test]
+fn note_drop_works_when_the_only_move_and_release_share_a_frame() {
+    let mut s = tag_session();
+    let card = card_pos(&s, 0, "open");
+    press_at(&mut s, card);
+    move_and_release(&mut s, egui::pos2(68., FIRST_TAG_Y));
+    assert_eq!(s.app.rows[0].manual_tags(), ["блог"]);
+    assert!(s.app.page == Page::List && s.app.query.is_empty());
+}
+
+#[test]
+fn note_drop_reveals_a_collapsed_sidebar_only_during_the_drag() {
+    let mut s = tag_session();
+    let tag = egui::Id::new(("filter-tag", "блог"));
+    s.app.collapsed = true;
+    s.frame(RawInput::default());
+    s.frame(RawInput::default());
+    assert!(s.ctx.read_response(tag).is_none());
+    let card = card_pos(&s, 0, "open");
+    press_at(&mut s, card);
+    s.event(Event::PointerMoved(egui::pos2(28., FIRST_TAG_Y)));
+    s.frame(RawInput::default());
+    assert!(s.ctx.read_response(tag).is_some());
+    move_and_release(&mut s, egui::pos2(68., FIRST_TAG_Y));
+    s.frame(RawInput::default());
+    assert_eq!(s.app.rows[0].manual_tags(), ["блог"]);
+    assert!(s.app.collapsed && s.ctx.read_response(tag).is_none());
+}
+
+#[test]
+fn note_drop_tracks_the_source_id_across_a_refresh() {
+    let mut s = tag_session();
+    let card = card_pos(&s, 0, "open");
+    let target = egui::pos2(68., FIRST_TAG_Y);
+    press_at(&mut s, card);
+    s.event(Event::PointerMoved(card.lerp(target, 0.5)));
+    insert_note(&mut s, "Из быстрой записи", vec![]);
+    move_and_release(&mut s, target);
+    assert!(s.app.rows[0].tags.is_empty());
+    assert_eq!(s.app.rows[1].manual_tags(), ["блог"]);
 }
 
 #[test]
@@ -672,7 +817,7 @@ fn invalid_drop_and_ordinary_click_never_change_the_tree() {
 
 #[test]
 fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
-    use egui::{pos2, vec2, PointerButton, Rect};
+    use egui::{pos2, vec2, Rect};
     let mut s = Session::new();
     let mut db = s.app.db.lock().unwrap();
     db.insert(&Draft {
@@ -689,15 +834,8 @@ fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
             ..Default::default()
         });
     }
-    let press = |pos, pressed| Event::PointerButton {
-        pos,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers: Modifiers::NONE,
-    };
     let first = pos2(70., FIRST_TAG_Y);
-    s.event(Event::PointerMoved(first));
-    s.event(press(first, true));
+    press_at(&mut s, first);
     s.event(Event::PointerMoved(pos2(70., SECOND_TAG_Y + 17.)));
     s.event(Event::PointerMoved(pos2(70., 584.)));
     for _ in 0..110 {
@@ -705,7 +843,7 @@ fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
     }
     let target = pos2(70., 417.);
     s.event(Event::PointerMoved(target));
-    s.event(press(target, false));
+    s.event(primary_button(target, false));
     let Some(Confirm::MoveOrMergeTag(plan)) = s.app.confirm else {
         panic!("No drop target")
     };

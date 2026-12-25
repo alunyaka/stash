@@ -295,9 +295,11 @@ fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
 
 pub fn show(app: &mut App, ctx: &Context) {
     let colors = palette(ctx);
-    let width = ctx.available_rect().width();
+    let bounds = ctx.available_rect();
+    let width = bounds.width();
     let narrow = width < 910. || app.collapsed;
-    let rail = if narrow { 56. } else { 195. };
+    let full_rail = 195.;
+    let rail = if narrow { 56. } else { full_rail };
     SidePanel::left("nav")
         .exact_width(rail)
         .resizable(false)
@@ -311,6 +313,25 @@ pub fn show(app: &mut App, ctx: &Context) {
                 .inner_margin(10)
                 .show(ui, |ui| sidebar(app, ui, narrow, width >= 910.));
         });
+    if narrow && tag_tree::peek_sidebar(app, ctx, rail) {
+        // Overlay rather than resizing the results under the pointer.
+        Area::new(Id::new("note-drop-sidebar"))
+            .order(Order::Foreground)
+            .fixed_pos(bounds.min)
+            .movable(false)
+            .fade_in(false)
+            .constrain(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(colors.rail)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.set_width(full_rail - 20.);
+                        ui.set_height(bounds.height() - 20.);
+                        sidebar(app, ui, false, false);
+                    });
+            });
+    }
     let width = ((width - rail) * 0.345).clamp(238., 336.);
     SidePanel::left("results")
         .exact_width(width)
@@ -375,6 +396,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                         let chosen = selected == Some(i);
                         let divider = selected != Some(i + 1);
                         let (response, star) = row(ui, item, chosen, divider, &mut app.thumbnails);
+                        tag_tree::note_source(app, item.id, &response, &star);
                         if chosen && app.scroll {
                             response.scroll_to_me(None);
                             app.scroll = false;
@@ -503,10 +525,14 @@ fn row(
     let card = rect.shrink2(vec2(9., 2.));
     let star_area = Rect::from_center_size(card.right_top() + vec2(-19., 20.), Vec2::splat(28.));
     let row = ui
-        .interact(card, Id::new(("open", item.id)), Sense::click())
+        .interact(card, Id::new(("open", item.id)), Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
     let star = ui
-        .interact(star_area, Id::new(("star", item.id)), Sense::click())
+        .interact(
+            star_area,
+            Id::new(("star", item.id)),
+            Sense::click_and_drag(),
+        )
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(if item.starred {
             "Убрать из важных"
@@ -539,6 +565,16 @@ fn row(
             left..=right,
             rect.bottom() - 0.5,
             Stroke::new(1_f32, colors.line),
+        );
+    }
+
+    if row.dragged_by(PointerButton::Primary) && tag_tree::dragging_note(ui.ctx()) == Some(item.id)
+    {
+        p.rect_stroke(
+            card,
+            8,
+            Stroke::new(1.5_f32, colors.accent),
+            StrokeKind::Inside,
         );
     }
 

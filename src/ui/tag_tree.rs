@@ -1,9 +1,78 @@
-//! Dragging previews the new tag path. Only confirmation writes to the library.
+//! Dropping a note adds one tag. Moving a tag branch requires confirmation.
 use super::*;
 use crate::store::TagMove;
 
-struct DragTag(String);
+enum Drag {
+    Tag(String),
+    Note { id: i64, peek: bool },
+}
 
+fn begin(ctx: &Context, source: Drag) {
+    ctx.data_mut(|data| data.remove::<(String, f64)>(Id::new("tag-drag-hover")));
+    DragAndDrop::set_payload(ctx, source);
+}
+
+pub(super) fn note_source(app: &App, id: i64, card: &Response, star: &Response) {
+    // Capture the id at press time. A refresh can reorder the list mid-drag,
+    // and a fast gesture can move and release before the next list frame.
+    if card.is_pointer_button_down_on()
+        && !star.is_pointer_button_down_on()
+        && card.ctx.input(|i| i.pointer.primary_pressed())
+        && card.enabled()
+        && can_change(app)
+        && app.tag_menu.is_none()
+        && !app.catalog.tags.is_empty()
+    {
+        begin(&card.ctx, Drag::Note { id, peek: false });
+    }
+}
+
+pub(super) fn dragging_note(ctx: &Context) -> Option<i64> {
+    match DragAndDrop::payload::<Drag>(ctx).as_deref() {
+        Some(Drag::Note { id, .. }) if ctx.input(|i| i.pointer.is_decidedly_dragging()) => {
+            Some(*id)
+        }
+        _ => None,
+    }
+}
+
+// Keep the temporary sidebar visible while the cursor moves back out
+// over its tag labels. The flag lives only for the duration of this drag.
+pub(super) fn peek_sidebar(app: &App, ctx: &Context, rail: f32) -> bool {
+    let source = DragAndDrop::payload::<Drag>(ctx);
+    let Some(Drag::Note { id, peek }) = source.as_deref() else {
+        return false;
+    };
+    if !can_change(app) || !ctx.input(|i| i.focused) {
+        DragAndDrop::clear_payload(ctx);
+        return false;
+    }
+    if *peek {
+        return true;
+    }
+    if ctx.input(|i| i.pointer.primary_down() && i.pointer.is_decidedly_dragging()) {
+        if ctx.pointer_hover_pos().is_some_and(|p| p.x < rail) {
+            DragAndDrop::set_payload(
+                ctx,
+                Drag::Note {
+                    id: *id,
+                    peek: true,
+                },
+            );
+            return true;
+        }
+        drag_label(
+            ctx,
+            "Перетащите к левому краю".into(),
+            true,
+            palette(ctx),
+            None,
+        );
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
 struct Target {
     // The fixed header is the root, always reachable even in a long list.
     row: Option<usize>,
@@ -20,12 +89,16 @@ fn can_change(app: &App) -> bool {
 }
 
 pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
-    let dragging = DragAndDrop::has_payload_of_type::<DragTag>(ui.ctx());
+    let moving_tag = matches!(
+        DragAndDrop::payload::<Drag>(ui.ctx()).as_deref(),
+        Some(Drag::Tag(_))
+    );
+    let assigning = dragging_note(ui.ctx()).is_some();
     ui.add_space(9.);
     let (header, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
     let mut target = None;
-    if dragging {
+    if moving_tag {
         if ui.rect_contains_pointer(header) {
             target = Some(Target {
                 row: None,
@@ -44,11 +117,17 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
         ui.painter().text(
             header.left_center() + vec2(10., 1.),
             Align2::LEFT_CENTER,
-            "ТЕГИ",
+            if assigning {
+                "ДОБАВИТЬ ТЕГ"
+            } else {
+                "ТЕГИ"
+            },
             bold_font(11.5),
             colors.rail_muted,
         );
-        response.on_hover_text("Перетащите вложенный тег сюда, чтобы вернуть его в корень");
+        if !assigning {
+            response.on_hover_text("Перетащите вложенный тег сюда, чтобы вернуть его в корень");
+        }
     }
     let tag = ScrollArea::vertical()
         .id_salt("tags")
@@ -65,7 +144,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
                     );
                 });
             }
-            if dragging {
+            if moving_tag || assigning {
                 scroll_at_edge(ui);
             }
             rows(app, ui, colors, &mut target)
@@ -74,11 +153,14 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
     if let Some(query) = tag {
         app.toggle_tag(query);
     }
-    if let Some(source) = DragAndDrop::payload::<DragTag>(ui.ctx()) {
-        if can_change(app) {
-            drag(app, ui, &source.0, target, colors);
-        } else {
+    if let Some(source) = DragAndDrop::payload::<Drag>(ui.ctx()) {
+        if !can_change(app) || !ui.input(|i| i.focused) {
             DragAndDrop::clear_payload(ui.ctx());
+            return;
+        }
+        match source.as_ref() {
+            Drag::Tag(name) => drag(app, ui, name, target, colors),
+            Drag::Note { id, .. } => drag_note(app, ui, *id, target, colors),
         }
     }
 }
@@ -117,7 +199,8 @@ fn rows(
         if !ui.is_rect_visible(area) {
             continue;
         }
-        if ui.rect_contains_pointer(area) {
+        let over = ui.rect_contains_pointer(area);
+        if over {
             *target = Some(Target {
                 row: Some(index),
                 rect: area.intersect(ui.clip_rect()),
@@ -158,9 +241,7 @@ fn rows(
             )
             .on_hover_cursor(CursorIcon::PointingHand);
         if row.drag_started_by(PointerButton::Primary) && enabled {
-            ui.ctx()
-                .data_mut(|data| data.remove::<(String, f64)>(Id::new("tag-drag-hover")));
-            DragAndDrop::set_payload(ui.ctx(), DragTag(name.clone()));
+            begin(ui.ctx(), Drag::Tag(name.clone()));
         }
         if row.clicked() {
             tag = Some(format!("#{name}"));
@@ -168,9 +249,12 @@ fn rows(
         let arrow_hot = arrow_response
             .as_ref()
             .is_some_and(|r| r.hovered() || r.has_focus());
-        let hovered = row.hovered() || row.has_focus() || arrow_hot;
+        let hovered = row.hovered()
+            || row.has_focus()
+            || arrow_hot
+            || (over && dragging_note(ui.ctx()).is_some());
         let mut menu_here = false;
-        if !DragAndDrop::has_payload_of_type::<DragTag>(ui.ctx()) {
+        if !DragAndDrop::has_payload_of_type::<Drag>(ui.ctx()) {
             if enabled {
                 for part in std::iter::once(&row).chain(arrow_response.as_ref()) {
                     if let Some(choice) = tag_actions::context_menu(&mut app.tag_menu, part, colors)
@@ -285,6 +369,51 @@ fn scroll_at_edge(ui: &Ui) {
     }
 }
 
+fn drag_note(app: &mut App, ui: &Ui, id: i64, target: Option<Target>, colors: Palette) {
+    let ctx = ui.ctx();
+    let released = ctx.input(|i| i.pointer.primary_released());
+    if released {
+        if let Some(index) = target.and_then(|t| t.row) {
+            let path = app.catalog.tags[index].0.clone();
+            app.add_tag_to_entry(id, &path);
+            ctx.request_repaint();
+        }
+        return;
+    }
+    if dragging_note(ctx).is_none() {
+        return;
+    }
+    let mut text = "Перетащите на тег".to_owned();
+    let mut expand = None;
+    if let Some(Target {
+        row: Some(index),
+        rect,
+    }) = target
+    {
+        let path = &app.catalog.tags[index].0;
+        let key = path.to_lowercase();
+        let duplicate = app
+            .rows
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| e.tags.iter().any(|tag| tag.to_lowercase() == key));
+        let outline = if duplicate {
+            text = format!("{}  Уже есть #{path}", icon::CHECK);
+            colors.rail_muted
+        } else {
+            text = format!("{}  Добавить #{path}", icon::PLUS);
+            colors.rail_accent
+        };
+        ui.painter()
+            .rect_stroke(rect, 7, Stroke::new(1.5_f32, outline), StrokeKind::Inside);
+        if app.catalog.has_children(index) && !app.expanded_tags.contains(&key) {
+            expand = Some(key);
+        }
+    }
+    hover_branch(app, ctx, expand);
+    drag_label(ctx, text, true, colors, target.map(|t| t.rect));
+}
+
 fn drag(app: &mut App, ui: &Ui, source: &str, target: Option<Target>, colors: Palette) {
     let ctx = ui.ctx();
     let released = ctx.input(|i| i.pointer.button_released(PointerButton::Primary));
@@ -334,6 +463,13 @@ fn drag(app: &mut App, ui: &Ui, source: &str, target: Option<Target>, colors: Pa
             }
         }
     }
+    hover_branch(app, ctx, expand);
+    if !released {
+        drag_label(ctx, text, valid, colors, target.map(|t| t.rect));
+    }
+}
+
+fn hover_branch(app: &mut App, ctx: &Context, expand: Option<String>) {
     let timer = Id::new("tag-drag-hover");
     if let Some(path) = expand {
         let now = ctx.input(|i| i.time);
@@ -353,30 +489,35 @@ fn drag(app: &mut App, ui: &Ui, source: &str, target: Option<Target>, colors: Pa
     } else {
         ctx.data_mut(|data| data.remove::<(String, f64)>(timer));
     }
-    if !released {
-        ctx.set_cursor_icon(if valid {
-            CursorIcon::Grabbing
-        } else {
-            CursorIcon::NotAllowed
+}
+
+fn drag_label(ctx: &Context, text: String, valid: bool, colors: Palette, target: Option<Rect>) {
+    ctx.set_cursor_icon(if valid {
+        CursorIcon::Grabbing
+    } else {
+        CursorIcon::NotAllowed
+    });
+    if let Some(pos) = ctx.pointer_hover_pos() {
+        // Painter-only overlay so the cursor can still hit every target.
+        let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("tag-drag-label")));
+        let font = FontId::proportional(14.);
+        let ink = if valid { colors.accent } else { colors.red };
+        let width = p
+            .layout_no_wrap(text.clone(), font.clone(), ink)
+            .size()
+            .x
+            .min(400.)
+            + 24.;
+        let size = vec2(width, 34.);
+        let bottom_right = ctx.screen_rect().max - size - vec2(5., 5.);
+        // Keep the labels of adjacent tags visible when picking a target.
+        let anchor = target.map_or(pos + vec2(16., 18.), |r| {
+            r.right_center() + vec2(18., -size.y * 0.5)
         });
-        if let Some(pos) = ctx.pointer_hover_pos() {
-            // Painter-only overlay so the cursor can still hit every target.
-            let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("tag-drag-label")));
-            let font = FontId::proportional(14.);
-            let ink = if valid { colors.accent } else { colors.red };
-            let width = p
-                .layout_no_wrap(text.clone(), font.clone(), ink)
-                .size()
-                .x
-                .min(400.)
-                + 24.;
-            let size = vec2(width, 34.);
-            let bottom_right = ctx.screen_rect().max - size - vec2(5., 5.);
-            let rect = Rect::from_min_size((pos + vec2(16., 18.)).min(bottom_right), size);
-            p.rect_filled(rect, 8, colors.panel);
-            p.rect_stroke(rect, 8, Stroke::new(1_f32, ink), StrokeKind::Inside);
-            list::line(&p, rect.shrink2(vec2(12., 0.)), &text, font, ink);
-        }
+        let rect = Rect::from_min_size(anchor.min(bottom_right), size);
+        p.rect_filled(rect, 8, colors.panel);
+        p.rect_stroke(rect, 8, Stroke::new(1_f32, ink), StrokeKind::Inside);
+        list::line(&p, rect.shrink2(vec2(12., 0.)), &text, font, ink);
     }
 }
 

@@ -453,6 +453,21 @@ impl App {
         }
     }
 
+    pub(crate) fn add_tag_to_entry(&mut self, id: i64, path: &str) {
+        if self.editing() || self.edit_tags || self.moving() {
+            return;
+        }
+        let result = self.db.lock().unwrap().add_tag(id, path);
+        match result {
+            Ok(true) => {
+                self.changed();
+                self.say(&format!("Добавлен тег #{path}"));
+            }
+            Ok(false) => self.say(&format!("У записи уже есть тег #{path}")),
+            Err(err) => self.error(format!("Не удалось добавить тег. {err:#}")),
+        }
+    }
+
     pub fn update_tags(&mut self) {
         if self.editing() {
             return;

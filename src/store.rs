@@ -412,6 +412,41 @@ impl Store {
         Ok(())
     }
 
+    /// Assign one sidebar tag without turning existing inline tags into
+    /// manual ones. A repeated drop, including onto an inline tag, is a no-op.
+    pub fn add_tag(&mut self, id: i64, path: &str) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (body, labels, manual_count): (String, String, Option<usize>) = tx
+            .query_row(
+                "SELECT c.body, c.tags, e.manual_tag_count
+                 FROM entries e JOIN content c ON c.rowid=e.id WHERE e.id=?",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .context("Запись не найдена")?;
+        let key = path.to_lowercase();
+        if labels.lines().any(|tag| tag.to_lowercase() == key) {
+            return Ok(false);
+        }
+
+        // Re-resolve the drop target, including implicit parents, in the
+        // same snapshot as the note. Never recreate a removed tag.
+        let catalog = Catalog {
+            tags: tag_index::catalog_tags(&tx)?,
+            ..Default::default()
+        };
+        let position = catalog.tag_position(path).ok().context("Тег не найден")?;
+        let count = manual_count.unwrap_or_else(|| labels.lines().count());
+        let mut manual: Vec<_> = labels.lines().take(count).map(str::to_owned).collect();
+        ensure!(manual.len() == count, "Повреждены данные тегов");
+        manual.push(catalog.tags[position].0.clone());
+        TagIndex::new(&body, &manual).apply(&tx, id, &body)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn delete(&mut self, id: i64) -> Result<()> {
         let tx = self.db.transaction()?;
         let folder: Option<String> = tx.query_row(
@@ -755,6 +790,100 @@ mod tests {
         assert_eq!(tree.tags.len(), crate::tags::MAX_DEPTH);
         assert_eq!(tree.tags.last().unwrap().0, tag);
         assert_eq!(store.search(&format!("#{tag}"), false, 1)?[0].id, id);
+        Ok(())
+    }
+
+    #[test]
+    fn add_tag_preserves_inline_sources_and_uses_full_sidebar_paths() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        store.insert(&Draft {
+            body: "#Проект/Логи #Дом/Логи".into(),
+            ..Draft::default()
+        })?;
+        let body = "Сверить #дом/логи и `#Проект/Логи`";
+        let id = store.insert(&Draft {
+            body: body.into(),
+            tags: vec!["Первая".into()],
+            ..Draft::default()
+        })?;
+        assert!(!store.add_tag(id, "Дом/ЛОГИ")?);
+        assert!(!store.add_tag(id, "первая")?);
+        assert!(store.add_tag(id, "проект/логи")?);
+        assert!(!store.add_tag(id, "ПРОЕКТ/ЛОГИ")?);
+        // A child does not prevent adding its implicit parent explicitly.
+        assert!(store.add_tag(id, "проект")?);
+        let note = store
+            .search("#первая #проект/логи #проект #дом/логи", false, 1)?
+            .remove(0);
+        assert_eq!(note.manual_tags(), ["Первая", "Проект/Логи", "Проект"]);
+        assert_eq!(note.tags, ["Первая", "Проект/Логи", "Проект", "дом/логи"]);
+        assert_eq!(note.body, body);
+        store.set_tags(id, &[])?;
+        assert_eq!(store.search("", false, 1)?[0].tags, ["дом/логи"]);
+        Ok(())
+    }
+
+    #[test]
+    fn add_tag_moves_file_only_note_out_of_untagged_without_reimporting() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        store.insert(&Draft {
+            body: "#Работа/Сеть".into(),
+            ..Draft::default()
+        })?;
+        let log = root.path().join("server.log");
+        fs::write(&log, "timeout")?;
+        let id = store.insert(&Draft {
+            files: vec![Incoming::File(log.clone())],
+            starred: true,
+            ..Draft::default()
+        })?;
+        fs::remove_file(log)?;
+        let before = store
+            .search_filtered("", Filter::Untagged, 1, false)?
+            .remove(0);
+        assert!(store.add_tag(id, "Работа/Сеть")?);
+        drop(store);
+
+        let store = Store::open(root.path())?;
+        assert_eq!(store.catalog()?.untagged, 0);
+        let row = store
+            .search("timeout server #работа/сеть", true, 1)?
+            .remove(0);
+        assert_eq!((row.id, row.created_at), (id, before.created_at));
+        assert!(row.body.is_empty() && row.starred);
+        assert_eq!(row.manual_tags(), ["Работа/Сеть"]);
+        assert_eq!(row.files[0].path, before.files[0].path);
+        assert_eq!(fs::read_to_string(&row.files[0].path)?, "timeout");
+        Ok(())
+    }
+
+    #[test]
+    fn add_tag_rejects_disappeared_rows_or_targets_without_changing_notes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let seed = store.insert(&Draft {
+            body: "#Цель".into(),
+            ..Draft::default()
+        })?;
+        let id = store.insert(&Draft {
+            body: "Текст".into(),
+            ..Draft::default()
+        })?;
+        store.delete(seed)?;
+        assert!(store.add_tag(id, "Цель").is_err());
+        assert!(store.catalog()?.tags.is_empty());
+        store.insert(&Draft {
+            body: "#Цель".into(),
+            ..Draft::default()
+        })?;
+        assert!(store.add_tag(seed, "Цель").is_err());
+        assert_eq!(store.search("#цель", false, 10)?.len(), 1);
+        assert_eq!(
+            store.search_filtered("", Filter::Untagged, 1, false)?[0].id,
+            id
+        );
         Ok(())
     }
 
