@@ -1,0 +1,367 @@
+//! Win32 tray and explicit global shortcuts. This thread never watches the clipboard.
+use std::io;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::{mpsc, LazyLock};
+use std::thread;
+
+use eframe::egui;
+use windows_sys::core::w;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_SPACE,
+};
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+pub enum Action {
+    Compose,
+    Search,
+    Capture(Result<crate::store::Draft, String>),
+    Quit,
+    Warning(String),
+    Unavailable(String),
+    Available,
+}
+
+pub struct Shell {
+    pub rx: mpsc::Receiver<Action>,
+    hwnd: isize,
+    balloons: mpsc::Sender<String>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+const COMPOSE: usize = 1;
+const SEARCH: usize = 2;
+const CAPTURE: usize = 3;
+const QUIT: usize = 4;
+const HOTKEYS: [(usize, u32, &str); 3] = [
+    (COMPOSE, VK_SPACE as u32, "Ctrl+Alt+Space"),
+    (SEARCH, b'F' as u32, "Ctrl+Alt+F"),
+    (CAPTURE, b'C' as u32, "Ctrl+Alt+C"),
+];
+const TRAY: u32 = WM_APP + 1;
+const MENU: u32 = WM_APP + 2;
+const RESTART: u32 = WM_APP + 3;
+const BALLOON: u32 = WM_APP + 4;
+const CLASS: *const u16 = w!("Stash.Tray");
+
+// Opening the EXE again should bring back a hidden tray window.
+pub fn show_running_instance() -> bool {
+    unsafe {
+        let hwnd = FindWindowW(CLASS, null());
+        !hwnd.is_null() && PostMessageW(hwnd, MENU, SEARCH, 0) != 0
+    }
+}
+static TASKBAR_CREATED: LazyLock<u32> =
+    LazyLock::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
+
+pub fn start(ctx: egui::Context, icon: egui::IconData, main_hwnd: isize) -> io::Result<Shell> {
+    let (tx, rx) = mpsc::channel();
+    let (balloons, messages) = mpsc::channel();
+    let (ready, wait) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("stash-tray".into())
+        .spawn(move || {
+            let hwnd = match create_window() {
+                Ok(hwnd) => hwnd,
+                Err(err) => {
+                    let _ = ready.send(Err(err));
+                    return;
+                }
+            };
+            let send = |action| {
+                let quit = matches!(action, Action::Quit);
+                if tx.send(action).is_ok() {
+                    ctx.request_repaint();
+                    // A hidden window need not receive an invalidation paint. Wake
+                    // winit explicitly so capture and exit also work while hidden.
+                    let main = main_hwnd as HWND;
+                    unsafe {
+                        if !main.is_null() && IsWindowVisible(main) == 0 {
+                            PostMessageW(main, WM_PAINT, 0, 0);
+                            // egui delivers ViewportCommand::Close on the next frame.
+                            if quit {
+                                PostMessageW(main, WM_PAINT, 0, 0);
+                            }
+                        }
+                    }
+                }
+            };
+            if ready.send(Ok(hwnd as isize)).is_ok() {
+                run(hwnd, icon, messages, send);
+            }
+            unsafe {
+                DestroyWindow(hwnd);
+                UnregisterClassW(CLASS, GetModuleHandleW(null()));
+            }
+        })?;
+    let hwnd = wait.recv().map_err(io::Error::other)??;
+    Ok(Shell {
+        rx,
+        hwnd,
+        balloons,
+        worker: Some(worker),
+    })
+}
+
+impl Shell {
+    pub fn notify(&self, message: &str) {
+        if self.balloons.send(message.to_owned()).is_ok() {
+            unsafe {
+                PostMessageW(self.hwnd as HWND, BALLOON, 0, 0);
+            }
+        }
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        unsafe {
+            PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Called on the UI thread for explicit requests to open the main window.
+pub fn activate(hwnd: isize) {
+    let hwnd = hwnd as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        ShowWindow(
+            hwnd,
+            if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        if SetForegroundWindow(hwnd) != 0 {
+            SetFocus(hwnd);
+        }
+    }
+}
+
+fn create_window() -> io::Result<HWND> {
+    // A hidden top-level window receives Explorer's TaskbarCreated broadcast.
+    // A message-only HWND would miss it.
+    if *TASKBAR_CREATED == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            ..zeroed()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            CLASS,
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            let err = io::Error::last_os_error();
+            UnregisterClassW(CLASS, instance);
+            return Err(err);
+        }
+        Ok(hwnd)
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        TRAY => {
+            let command = match lp as u32 {
+                WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => SEARCH,
+                WM_RBUTTONUP => menu(hwnd),
+                _ => 0,
+            };
+            if command != 0 {
+                PostMessageW(hwnd, MENU, command, 0);
+            }
+        }
+        WM_CLOSE => {
+            EndMenu();
+            PostQuitMessage(0);
+        }
+        _ if msg >= 0xc000 && msg == *TASKBAR_CREATED => {
+            PostMessageW(hwnd, RESTART, 0, 0);
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+unsafe fn menu(hwnd: HWND) -> usize {
+    let mut pos: POINT = zeroed();
+    if GetCursorPos(&mut pos) == 0 {
+        return 0;
+    }
+    let popup = CreatePopupMenu();
+    if popup.is_null() {
+        return 0;
+    }
+    AppendMenuW(popup, MF_STRING, COMPOSE, w!("Быстрая запись"));
+    AppendMenuW(popup, MF_STRING, SEARCH, w!("Поиск"));
+    AppendMenuW(popup, MF_SEPARATOR, 0, null());
+    AppendMenuW(popup, MF_STRING, QUIT, w!("Выйти"));
+    SetMenuDefaultItem(popup, SEARCH as u32, 0);
+    SetForegroundWindow(hwnd);
+    let id = TrackPopupMenu(
+        popup,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        pos.x,
+        pos.y,
+        0,
+        hwnd,
+        null(),
+    );
+    // Let Windows dismiss the menu when the next click falls outside it.
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(popup);
+    id as usize
+}
+
+fn run(hwnd: HWND, icon: egui::IconData, balloons: mpsc::Receiver<String>, send: impl Fn(Action)) {
+    let mut conflicts = Vec::new();
+    let modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+    for (id, key, label) in HOTKEYS {
+        if unsafe { RegisterHotKey(hwnd, id as i32, modifiers, key) } == 0 {
+            conflicts.push(label);
+        }
+    }
+    if !conflicts.is_empty() {
+        send(Action::Warning(format!(
+            "Не удалось включить {}. Возможно, сочетание уже занято.",
+            conflicts.join(", ")
+        )));
+    }
+
+    let tray = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: TRAY,
+        hIcon: make_icon(icon),
+        szTip: wide("Stash"),
+        ..unsafe { zeroed() }
+    };
+    let mut available = true;
+    let mut install = || {
+        let ok = !tray.hIcon.is_null()
+            && unsafe {
+                Shell_NotifyIconW(NIM_ADD, &tray) != 0 || Shell_NotifyIconW(NIM_MODIFY, &tray) != 0
+            };
+        if ok != available {
+            available = ok;
+            send(if ok {
+                Action::Available
+            } else {
+                Action::Unavailable(
+                    "Не удалось добавить значок Stash в область уведомлений.".into(),
+                )
+            });
+        }
+    };
+    install();
+    let mut msg: MSG = unsafe { zeroed() };
+    while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+        match msg.message {
+            WM_HOTKEY | MENU if msg.hwnd == hwnd => match msg.wParam {
+                COMPOSE => send(Action::Compose),
+                SEARCH => send(Action::Search),
+                CAPTURE if msg.message == WM_HOTKEY => {
+                    send(Action::Capture(crate::capture::selection()))
+                }
+                QUIT if msg.message == MENU => send(Action::Quit),
+                _ => {}
+            },
+            RESTART => install(),
+            BALLOON => {
+                if let Ok(message) = balloons.try_recv() {
+                    let info = NOTIFYICONDATAW {
+                        uFlags: NIF_INFO,
+                        szInfoTitle: wide("Stash"),
+                        szInfo: wide(&message),
+                        dwInfoFlags: NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME,
+                        ..tray
+                    };
+                    unsafe {
+                        Shell_NotifyIconW(NIM_MODIFY, &info);
+                    }
+                }
+            }
+            _ => unsafe {
+                DispatchMessageW(&msg);
+            },
+        }
+    }
+
+    unsafe {
+        for (id, _, _) in HOTKEYS {
+            UnregisterHotKey(hwnd, id as i32);
+        }
+        Shell_NotifyIconW(NIM_DELETE, &tray);
+        if !tray.hIcon.is_null() {
+            DestroyIcon(tray.hIcon);
+        }
+    }
+}
+
+fn wide<const N: usize>(text: &str) -> [u16; N] {
+    let mut buf = [0; N];
+    for (slot, c) in buf[..N - 1].iter_mut().zip(text.encode_utf16()) {
+        *slot = c;
+    }
+    buf
+}
+
+fn make_icon(mut icon: egui::IconData) -> HICON {
+    let (w, h) = (icon.width as usize, icon.height as usize);
+    if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(icon.rgba.len())
+    {
+        return null_mut();
+    }
+    // CreateIcon expects BGRA and a separate word-aligned, one-bit AND mask.
+    let stride = w.div_ceil(16) * 2;
+    let mut mask = vec![0u8; stride * h];
+    let (pixels, _) = icon.rgba.as_chunks_mut::<4>();
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        pixel.swap(0, 2);
+        if pixel[3] == 0 {
+            mask[(i / w) * stride + (i % w) / 8] |= 0x80 >> (i % w % 8);
+        }
+    }
+    unsafe {
+        CreateIcon(
+            GetModuleHandleW(null()),
+            w as i32,
+            h as i32,
+            1,
+            32,
+            mask.as_ptr(),
+            icon.rgba.as_ptr(),
+        )
+    }
+}

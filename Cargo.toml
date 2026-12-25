@@ -1,0 +1,30 @@
+[package]
+name = "stash"
+version = "0.1.0"
+edition = "2021"
+description = "A local, keyboard-first desktop shelf for notes, snippets, screenshots and files"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11"] }
+egui-phosphor = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+arboard = { version = "3.6", features = ["image-data"] }
+rfd = { version = "0.15", default-features = false }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
+    "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Threading",
+    "Win32_System_Ole",
+] }
+
+[profile.release]
+strip = true
+opt-level = "s"
