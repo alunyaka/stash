@@ -293,6 +293,7 @@ impl Store {
         for &id in &ids {
             change_entry(&tx, plan, id).with_context(|| format!("Запись №{id}"))?;
         }
+        super::tag_icons::reconcile(&tx, Some(plan))?;
         tx.commit()?;
         Ok(ids.len())
     }

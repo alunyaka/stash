@@ -964,3 +964,75 @@ fn changing_only_the_case_does_not_ask_to_merge() {
     assert!(s.app.confirm.is_none() && s.app.errors.is_empty());
     assert_eq!(s.app.rows[0].body, "Пример #Блог/макеты #работа");
 }
+
+fn open_blog_icons(s: &mut Session) {
+    s.frame(RawInput::default());
+    click(s, egui::pos2(68., 211.), egui::PointerButton::Secondary);
+    click_label(s, "Выбрать значок…");
+    assert!(matches!(s.app.confirm, Some(Confirm::Icon(_))));
+}
+
+#[test]
+fn icon_picker_search_cancel_assign_and_reset_leave_notes_and_filter_intact() {
+    let mut s = tag_session();
+    s.app.toggle_tag("#работа".into());
+    s.app.navigate(Page::Detail);
+    let id = s.app.rows[0].id;
+    open_blog_icons(&mut s);
+    s.event(Event::Text("Терминал".into()));
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.confirm.is_none() && s.app.catalog.icons.is_empty());
+    open_blog_icons(&mut s);
+    s.event(Event::Paste("ПОРТФЕЛЬ".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.confirm.is_none());
+    assert_eq!(
+        s.app.catalog.icons["блог"],
+        crate::store::TagIcon::Builtin("briefcase".into())
+    );
+    assert_eq!(s.app.catalog.icons.len(), 1);
+    open_blog_icons(&mut s);
+    click_label(&mut s, "Сбросить");
+    assert!(s.app.catalog.icons.is_empty() && s.app.confirm.is_none());
+    assert_eq!(s.app.rows[0].id, id);
+    assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
+    assert_eq!(s.app.query, "#работа");
+    assert!(s.app.page == Page::Detail && s.app.errors.is_empty());
+}
+
+#[test]
+fn icon_drop_rejects_bad_files_and_reuses_the_import_after_source_removal() {
+    let mut s = tag_session();
+    let path = s.dir.path().join("Луна.SVG");
+    let drop_file = || RawInput {
+        dropped_files: vec![egui::DroppedFile {
+            path: Some(path.clone()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    open_blog_icons(&mut s);
+    std::fs::write(&path, "<svg><script/></svg>").unwrap();
+    s.frame(drop_file());
+    assert!(s.app.catalog.icons.is_empty() && !s.app.has_draft());
+    assert!(s.app.db.lock().unwrap().custom_icons().unwrap().is_empty());
+    assert!(matches!(s.app.confirm, Some(Confirm::Icon(_))));
+    let svg = r#"<svg viewBox="0 0 24 24"><path d="M 5 8 L 12 15 L 20 8" stroke="currentColor" stroke-width="2" fill="none"/></svg>"#;
+    std::fs::write(&path, svg).unwrap();
+    s.frame(drop_file());
+    assert!(s.app.confirm.is_none());
+    let original = s.app.catalog.icons["блог"].clone();
+    assert!(matches!(original, crate::store::TagIcon::Custom(_)));
+    std::fs::remove_file(&path).unwrap();
+    open_blog_icons(&mut s);
+    click_label(&mut s, "Сбросить");
+    open_blog_icons(&mut s);
+    s.event(Event::Text("луна".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(s.app.catalog.icons["блог"], original);
+    assert!(!s.app.has_draft() && s.app.errors.is_empty());
+    assert_eq!(
+        s.app.db.lock().unwrap().custom_icons().unwrap()[0].svg,
+        svg.as_bytes()
+    );
+}

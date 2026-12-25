@@ -1,6 +1,6 @@
 [package]
 name = "stash"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 description = "A local, keyboard-first desktop shelf for notes, snippets, screenshots and files"
 publish = false
@@ -13,6 +13,7 @@ egui-phosphor = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+resvg = { version = "0.51", default-features = false }
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]

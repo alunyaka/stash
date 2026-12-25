@@ -227,13 +227,8 @@ fn rows(
         }
         // Reserve the same gutter on every level, including leaves.
         let x = indent + 27.;
-        p.text(
-            area.left_center() + vec2(x, 0.),
-            Align2::CENTER_CENTER,
-            glyph,
-            FontId::proportional(17.),
-            icon_color,
-        );
+        let badge = tag_icons::get(ui.ctx(), name).unwrap_or(tag_icons::Mark::Glyph(glyph));
+        badge.paint(ui, area.left_center() + vec2(x, 0.), 17., icon_color);
         let leaf = name
             .splitn(stash::tags::MAX_DEPTH, '/')
             .nth(depth)

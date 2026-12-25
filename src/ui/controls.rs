@@ -132,8 +132,22 @@ fn action(ui: &mut Ui, label: String, kind: Kind) -> Response {
             Kind::Key | Kind::Compact | Kind::CompactDanger => 6,
             _ => 9,
         };
+        let mark = if matches!(kind, Kind::Chip) {
+            tag_icons::get(ui.ctx(), &label)
+        } else {
+            None
+        };
+        let title = |s| RichText::new(s).font(font).color(ink);
+        let button = match mark {
+            Some(tag_icons::Mark::Glyph(glyph)) => Button::new(title(format!("{glyph}  {label}"))),
+            Some(tag_icons::Mark::Texture(texture)) => Button::image_and_text(
+                Image::new((texture.id(), Vec2::splat(14.))).tint(ink),
+                title(label),
+            ),
+            None => Button::new(title(label)),
+        };
         ui.add(
-            Button::new(RichText::new(label).font(font).color(ink))
+            button
                 .min_size(vec2(0., height))
                 .corner_radius(radius)
                 .stroke(stroke),

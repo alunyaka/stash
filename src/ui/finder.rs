@@ -390,13 +390,12 @@ impl Finder {
                     colors.tint
                 },
             );
-            p.text(
-                center,
-                Align2::CENTER_CENTER,
-                glyph,
-                FontId::proportional(21.),
-                colors.accent,
-            );
+            let mark = self
+                .tags
+                .get(i)
+                .and_then(|(tag, _)| tag_icons::get(ui.ctx(), tag));
+            mark.unwrap_or(tag_icons::Mark::Glyph(glyph))
+                .paint(ui, center, 21., colors.accent);
         }
         let text = |dy: f32, content: &str, font, color| {
             let start = area.left_center() + vec2(60., dy);

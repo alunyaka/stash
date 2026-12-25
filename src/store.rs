@@ -1,9 +1,11 @@
 //! Local SQLite store. External files are imported only on explicit saves.
 
 mod relocation;
+mod tag_icons;
 mod tag_index;
 mod tag_move;
 
+pub use tag_icons::{CustomIcon, TagIcon, MAX_CUSTOM_ICONS, MAX_ICON_BYTES};
 use tag_index::TagIndex;
 pub use tag_move::TagMove;
 
@@ -80,6 +82,8 @@ pub struct Catalog {
     /// Complete paths in preorder, including implicit ancestors. Counts are
     /// distinct entries in the whole subtree, independent of the current query.
     pub tags: Vec<(String, usize)>,
+    /// Lowercase full paths, including implicit parent tags. SVGs are loaded separately.
+    pub icons: HashMap<String, TagIcon>,
 }
 
 pub struct Store {
@@ -131,6 +135,7 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS pending_removal (folder TEXT PRIMARY KEY NOT NULL);",
         )?;
+        tag_icons::init(&db)?;
         Ok(Self { db, attachments })
     }
 
@@ -153,6 +158,7 @@ impl Store {
         )
         .context("Файл не содержит базу данных Stash")?;
         tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
+        tag_icons::init(&db)?;
         let store = Self { db, attachments };
         store.retry_removals()?;
         Ok(store)
@@ -214,6 +220,7 @@ impl Store {
                 params![draft.body, tags.labels, tags.keys, file_text, id],
             )?;
             ensure!(n == 1, "Не удалось обновить содержимое записи");
+            tag_icons::reconcile(&tx, None)?;
             if !unchanged {
                 tx.execute("DELETE FROM files WHERE entry_id=?", [id])?;
                 if let Some(old) = &previous {
@@ -350,6 +357,7 @@ impl Store {
             count,
             starred,
             tags: tag_index::catalog_tags(&self.db)?,
+            icons: tag_icons::assignments(&self.db)?,
         })
     }
 
@@ -369,6 +377,7 @@ impl Store {
             .query_row("SELECT body FROM content WHERE rowid=?", [id], |r| r.get(0))
             .context("Не удалось найти запись")?;
         TagIndex::new(&body, tags).apply(&tx, id, &body)?;
+        tag_icons::reconcile(&tx, None)?;
         tx.commit()?;
         Ok(())
     }
@@ -381,6 +390,7 @@ impl Store {
             |r| r.get(0),
         )?;
         tx.execute("DELETE FROM content WHERE rowid=?", [id])?;
+        tag_icons::reconcile(&tx, None)?;
         if let Some(folder) = &folder {
             tx.execute("INSERT INTO pending_removal(folder) VALUES (?)", [folder])?;
         }

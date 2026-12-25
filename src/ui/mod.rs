@@ -1,12 +1,16 @@
 mod controls;
 mod editor;
 mod finder;
+mod icon_catalog;
+mod icon_picker;
 mod list;
 mod markdown;
 mod quick;
 mod settings;
 mod suggest;
 mod tag_actions;
+mod tag_icons;
+mod tag_svg;
 mod tag_tree;
 mod theme;
 mod thumbnails;
@@ -16,10 +20,12 @@ pub use editor::Previews;
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
 pub use finder::Finder;
+pub(crate) use icon_picker::IconPicker;
 pub use quick::{quick_window, Quick};
 pub use settings::{settings_window, Settings};
 use std::time::Instant;
 pub(crate) use suggest::dismiss_suggestions;
+pub(crate) use tag_icons::{IconChange, TagIcons};
 pub use theme::{by_id, Preset};
 use theme::{palette, Palette};
 pub(crate) use thumbnails::Thumbnails;
@@ -138,6 +144,7 @@ fn toolbar(colors: Palette) -> Frame {
 }
 
 pub fn render(app: &mut App, ctx: &Context) {
+    app.icons.sync(ctx, &app.catalog);
     let colors = palette(ctx);
     if !app.errors.is_empty() {
         TopBottomPanel::top("errors")
@@ -200,6 +207,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     if let Some(confirm) = app.confirm.clone() {
         let (title, body, action) = match confirm {
             Confirm::MoveOrMergeTag(plan) => return tag_tree::confirm(app, ctx, plan),
+            Confirm::Icon(picker) => return icon_picker::show(app, ctx, picker),
             Confirm::RenameTag { source, name, focus } => return tag_actions::rename(app, ctx, source, name, focus),
             Confirm::DeleteTag(plan) => return tag_actions::delete(app, ctx, plan),
             Confirm::Delete => ("Удалить запись?", "Запись и копии вложений будут удалены без возможности восстановления. Исходные файлы останутся на месте.", "Удалить"),

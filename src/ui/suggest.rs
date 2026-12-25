@@ -200,8 +200,22 @@ impl Menu {
                         };
                         p.rect_filled(row, 6, fill);
                     }
+                    let mut offset = 8.;
+                    if let Some(mark) = tag_icons::get(ctx, &self.choices[i]) {
+                        mark.paint(
+                            ui,
+                            row.left_center() + vec2(15., 0.),
+                            16.,
+                            if selected {
+                                colors.accent
+                            } else {
+                                colors.muted
+                            },
+                        );
+                        offset = 29.;
+                    }
                     p.with_clip_rect(row.shrink(3.)).text(
-                        row.left_center() + vec2(8., 0.),
+                        row.left_center() + vec2(offset, 0.),
                         Align2::LEFT_CENTER,
                         &self.choices[i],
                         FontId::proportional(14.),

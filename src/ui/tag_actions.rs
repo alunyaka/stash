@@ -4,6 +4,7 @@ use crate::store::TagMove;
 
 pub(super) enum Action {
     Rename,
+    Icon,
     Delete,
 }
 
@@ -17,6 +18,7 @@ impl Action {
                     focus: true,
                 });
             }
+            Self::Icon => app.confirm = Some(Confirm::Icon(IconPicker::new(source))),
             Self::Delete => match app.catalog.tag_delete(&source) {
                 Ok(plan) => app.confirm = Some(Confirm::DeleteTag(plan)),
                 Err(err) => app.error(err),
@@ -50,6 +52,7 @@ fn menu_items(ui: &mut Ui, colors: Palette) -> Option<Action> {
     let mut selected = None;
     for (icon, label, color, action) in [
         (icon::PENCIL, "Переименовать", colors.ink, Action::Rename),
+        (icon::SHAPES, "Выбрать значок…", colors.ink, Action::Icon),
         (icon::TRASH, "Удалить", colors.red, Action::Delete),
     ] {
         let text = RichText::new(format!("{icon}   {label}")).color(color);

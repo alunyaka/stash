@@ -28,6 +28,7 @@ pub enum Confirm {
         focus: bool,
     },
     DeleteTag(TagMove),
+    Icon(ui::IconPicker),
     Delete,
     Clear,
     DiscardEdit,
@@ -95,6 +96,7 @@ pub struct App {
     pub quick: ui::Quick,
     pub finder: ui::Finder,
     pub catalog: Catalog,
+    pub(crate) icons: ui::TagIcons,
     pub thumbnails: ui::Thumbnails,
     pub edit_tags: bool,
     pub raw_view: bool,
@@ -113,6 +115,7 @@ impl App {
         theme.apply(&cc.egui_ctx);
         #[cfg(windows)]
         let hwnd = crate::desktop::hwnd(cc);
+        let library = db.custom_icons();
         let mut app = Self {
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
@@ -145,6 +148,7 @@ impl App {
             quick: ui::Quick::default(),
             finder: ui::Finder::default(),
             catalog: Catalog::default(),
+            icons: ui::TagIcons::default(),
             thumbnails: ui::Thumbnails::default(),
             edit_tags: false,
             raw_view: false,
@@ -165,6 +169,10 @@ impl App {
                 }
                 Err(err) => app.error(format!("Трей недоступен. {err}")),
             }
+        }
+        match library {
+            Ok(icons) => app.icons.load(icons),
+            Err(err) => app.error(format!("Не удалось загрузить значки. {err}")),
         }
         app.changed();
         app
@@ -190,9 +198,37 @@ impl App {
         self.finder.invalidate();
         let result = self.db.lock().unwrap().catalog();
         match result {
-            Ok(catalog) => self.catalog = catalog,
+            Ok(catalog) => {
+                if catalog.icons != self.catalog.icons {
+                    self.icons.invalidate();
+                }
+                self.catalog = catalog;
+            }
             Err(e) => self.error(e),
         }
+    }
+
+    pub(crate) fn change_icon(&mut self, path: &str, change: ui::IconChange) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.moving() && !self.editing() && !self.edit_tags,
+            "Завершите текущую операцию."
+        );
+        let mut db = self.db.lock().unwrap();
+        match change {
+            ui::IconChange::Assign(icon) => db.set_tag_icon(path, icon)?,
+            ui::IconChange::Import { name, svg } => {
+                let id = db.import_tag_icon(path, &name, &svg)?;
+                self.icons
+                    .insert(crate::store::CustomIcon { id, name, svg });
+            }
+            ui::IconChange::Remove(id) => {
+                db.delete_custom_icon(id)?;
+                self.icons.remove(id);
+            }
+        }
+        drop(db);
+        self.reload_catalog();
+        Ok(())
     }
 
     pub fn refresh(&mut self) {
@@ -569,6 +605,7 @@ impl App {
                     Err(err) => self.error(err),
                 }
             }
+            Confirm::Icon(_) => {} // The picker handles its own choices.
             Confirm::DeleteTag(plan) => self.apply_tag_change(plan, "Тег удалён"),
             Confirm::Delete => {
                 if self.page == Page::Compose || self.rows.is_empty() {
@@ -770,6 +807,11 @@ impl App {
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, k));
         if key(Key::Escape) {
+            if let Some(Confirm::Icon(picker)) = &mut self.confirm {
+                if picker.cancel_delete() {
+                    return;
+                }
+            }
             if self.confirm.take().is_none()
                 && !std::mem::take(&mut self.help)
                 && !ui::dismiss_suggestions(ctx)
