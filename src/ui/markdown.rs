@@ -71,13 +71,55 @@ fn web_link(url: &str) -> bool {
 }
 
 enum Marker {
-    Label(String),
+    Bullet,
+    Number(u64),
     Task(bool),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Inline {
+    Text,
+    Code,
+    Tag,
+}
+
+impl Inline {
+    fn padding(self) -> f32 {
+        match self {
+            Self::Text => 0.,
+            Self::Code => 4.,
+            Self::Tag => 6.,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Heading,
+    List,
+    Quote,
+    Code,
+    Paragraph,
+}
+
+impl Kind {
+    fn gap(self, previous: Option<Self>) -> f32 {
+        match (previous, self) {
+            (None, _) => 0.,
+            (_, Self::Heading) => 15.,
+            (Some(Self::Heading), _) => 5.,
+            (Some(Self::List), Self::List) | (Some(Self::Quote), Self::Quote) => 4.,
+            (_, Self::Quote | Self::Code) | (Some(Self::Quote | Self::Code), _) => 12.,
+            _ => 9.,
+        }
+    }
 }
 
 #[derive(Default)]
 struct Block {
     text: LayoutJob,
+    previous: Option<Kind>,
+    inline: Vec<Inline>,
     marker: Option<Marker>,
     heading: Option<HeadingLevel>,
     language: Option<String>,
@@ -90,50 +132,57 @@ struct Block {
 }
 
 impl Block {
-    fn append(&mut self, text: &str, code: bool, quote: bool, bold: &FontFamily, colors: &Palette) {
+    fn append(&mut self, text: &str, kind: Inline, quote: bool, colors: &Palette) {
+        if text.is_empty() {
+            return;
+        }
         if self.language.is_some() {
             if !self.raw_indented_code {
                 self.text.text.push_str(text);
             }
             return;
         }
-        let size = match self.heading {
-            Some(HeadingLevel::H1) => 28.,
-            Some(HeadingLevel::H2) => 23.,
-            Some(HeadingLevel::H3) => 20.,
-            Some(_) => 17.,
-            None => 16.,
+        let (size, line) = match self.heading {
+            Some(HeadingLevel::H1) => (29., 37.),
+            Some(HeadingLevel::H2) => (22., 29.),
+            Some(HeadingLevel::H3) => (19., 26.),
+            Some(_) => (17., 24.),
+            None if self.marker.is_some() => (16., 22.),
+            None => (16., 24.),
         };
         let link = self.link.is_some();
+        let done = matches!(self.marker, Some(Marker::Task(true)));
         let emphasized = self.heading.is_some() || self.strong > 0;
-        let font_id = if code {
-            FontId::monospace(size - 1.)
+        let font_id = if kind == Inline::Code {
+            FontId::monospace(size - 2.)
         } else if emphasized {
-            let fallback = *bold == FontFamily::Proportional;
-            FontId::new(if fallback { size + 1. } else { size }, bold.clone())
+            super::bold_font(size)
+        } else if kind == Inline::Tag {
+            FontId::proportional(size - 1.)
         } else {
             FontId::proportional(size)
         };
+        let color = if link {
+            colors.accent
+        } else if done {
+            colors.muted
+        } else if (quote || kind == Inline::Tag) && !emphasized {
+            colors.ink.gamma_multiply(0.85)
+        } else {
+            colors.ink
+        };
+        // Layout-only padding keeps copied text intact.
+        let leading = self.inline.last().copied().map_or(0., Inline::padding) + kind.padding();
+        self.inline.push(kind);
         self.text.append(
             text,
-            0.,
+            leading,
             TextFormat {
                 font_id,
-                line_height: Some(size * 1.4),
-                color: if link {
-                    colors.accent
-                } else if quote && !emphasized {
-                    colors.muted
-                } else {
-                    colors.ink
-                },
-                background: if code {
-                    colors.pale
-                } else {
-                    Color32::TRANSPARENT
-                },
+                line_height: Some(line),
+                color,
                 italics: self.italic > 0,
-                strikethrough: if self.strike > 0 {
+                strikethrough: if done || self.strike > 0 {
                     Stroke::new(1_f32, colors.muted)
                 } else {
                     Stroke::NONE
@@ -151,22 +200,47 @@ impl Block {
     fn flush(&mut self, ui: &mut Ui, depth: usize, quotes: usize, colors: &Palette) {
         let block = std::mem::take(self);
         if block.text.text.is_empty() && block.marker.is_none() && block.language.is_none() {
+            self.previous = block.previous;
             return;
         }
-        let indent = (depth * 26 + quotes * 15).min(118) as i8;
-        if block.heading.is_some() {
-            ui.add_space(6.);
+        let kind = if quotes > 0 {
+            Kind::Quote
+        } else if block.heading.is_some() {
+            Kind::Heading
+        } else if block.language.is_some() {
+            Kind::Code
+        } else if depth > 0 {
+            Kind::List
+        } else {
+            Kind::Paragraph
+        };
+        ui.add_space(kind.gap(block.previous));
+        self.previous = Some(kind);
+        let indent = (depth * 25 + quotes * 17).min(118) as i8;
+        let mut margin = Margin {
+            left: indent,
+            ..Default::default()
+        };
+        let mut frame = Frame::new();
+        if quotes > 0 {
+            margin.top = 10;
+            margin.right = 13;
+            margin.bottom = 7;
+            frame = frame
+                .fill(colors.tint.gamma_multiply(0.55))
+                .stroke(Stroke::new(1_f32, colors.accent.gamma_multiply(0.14)))
+                .corner_radius(6);
         }
-        let rect = Frame::new()
-            .inner_margin(Margin {
-                left: indent,
-                ..Default::default()
-            })
+        let rect = frame
+            .inner_margin(margin)
             .show(ui, |ui| {
+                if quotes > 0 {
+                    ui.set_min_width(ui.available_width());
+                }
                 if let Some(lang) = block.language {
                     code_block(ui, &lang, &block.text.text, colors);
                 } else if !block.text.text.is_empty() {
-                    paragraph(ui, block.text, &block.links);
+                    paragraph(ui, block.text, &block.links, &block.inline, colors);
                 } else {
                     ui.add_space(22.);
                 }
@@ -175,42 +249,46 @@ impl Block {
             .rect;
         let p = ui.painter();
         if quotes > 0 {
-            p.vline(
-                rect.left() + 3.,
-                rect.y_range(),
-                Stroke::new(3_f32, colors.accent),
+            p.rect_filled(
+                Rect::from_min_size(rect.min, vec2(3., rect.height())),
+                2.,
+                colors.accent,
             );
         }
-        let center = rect.left_top() + vec2(indent as f32 - 14., 11.);
+        let center = rect.left_top() + vec2(indent as f32 - 16., margin.top as f32 + 10.5);
         match block.marker {
-            Some(Marker::Label(label)) => {
+            Some(Marker::Bullet) => {
+                p.circle_filled(center, if depth > 1 { 2. } else { 2.5 }, colors.muted);
+            }
+            Some(Marker::Number(n)) => {
                 p.text(
-                    center + vec2(5., 0.),
+                    center + vec2(7., 0.),
                     Align2::RIGHT_CENTER,
-                    label,
+                    format!("{n}."),
                     FontId::proportional(15.),
-                    colors.accent,
+                    colors.muted,
                 );
             }
             Some(Marker::Task(done)) => {
-                let area = Rect::from_center_size(center, Vec2::splat(15.));
+                let area = Rect::from_center_size(center, Vec2::splat(16.));
+                p.rect_stroke(
+                    area,
+                    5.,
+                    Stroke::new(
+                        1.25_f32,
+                        colors.muted.gamma_multiply(if done { 0.55 } else { 0.85 }),
+                    ),
+                    StrokeKind::Inside,
+                );
                 if done {
-                    p.rect_filled(area, 4., colors.fill);
-                    p.line_segment(
-                        [center + vec2(-4., 0.), center + vec2(-1., 3.)],
-                        Stroke::new(1.7_f32, colors.on_fill),
-                    );
-                    p.line_segment(
-                        [center + vec2(-1., 3.), center + vec2(4., -3.)],
-                        Stroke::new(1.7_f32, colors.on_fill),
-                    );
-                } else {
-                    p.rect_stroke(
-                        area,
-                        4.,
-                        Stroke::new(1.3_f32, colors.muted),
-                        StrokeKind::Inside,
-                    );
+                    p.add(Shape::line(
+                        vec![
+                            center + vec2(-4., 0.),
+                            center + vec2(-1., 3.),
+                            center + vec2(4., -3.),
+                        ],
+                        Stroke::new(1.8_f32, colors.muted),
+                    ));
                 }
             }
             None => {}
@@ -222,31 +300,45 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
     Frame::new()
         .fill(colors.pale)
         .stroke(Stroke::new(1_f32, colors.line))
-        .inner_margin(12)
+        .inner_margin(Margin::symmetric(14, 10))
         .corner_radius(9)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(lang)
-                        .monospace()
-                        .size(13.)
-                        .color(colors.muted),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("Копировать код").clicked() {
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), ui.spacing().interact_size.y),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if super::compact_button(ui, "Копировать код").clicked() {
                         ui.ctx().copy_text(code.to_owned());
                     }
-                });
-            });
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(lang)
+                                    .monospace()
+                                    .size(13.)
+                                    .color(colors.muted),
+                            )
+                            .truncate(),
+                        );
+                    });
+                },
+            );
+            ui.add_space(6.);
             ScrollArea::horizontal()
                 .id_salt(ui.next_auto_id())
                 .show(ui, |ui| {
                     let text = code.strip_suffix('\n').unwrap_or(code);
                     ui.add(
-                        Label::new(RichText::new(text).monospace().color(colors.ink))
-                            .extend()
-                            .selectable(true),
+                        Label::new(
+                            RichText::new(text)
+                                .monospace()
+                                .size(14.)
+                                .line_height(Some(21.))
+                                .color(colors.ink),
+                        )
+                        .extend()
+                        .selectable(true),
                     );
                 });
         });
@@ -254,10 +346,52 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
 
 // Use a single selectable galley so mixed styles wrap like one paragraph. A link
 // is active only over its own glyphs, even when its label wraps onto another row.
-fn paragraph(ui: &mut Ui, mut text: LayoutJob, links: &[(Range<usize>, String)]) {
-    text.wrap.max_width = ui.available_width();
+fn paragraph(
+    ui: &mut Ui,
+    mut text: LayoutJob,
+    links: &[(Range<usize>, String)],
+    inline: &[Inline],
+    colors: &Palette,
+) {
+    let tail = inline.last().copied().map_or(0., Inline::padding);
+    text.wrap.max_width = (ui.available_width() - tail).max(1.);
     let galley = ui.fonts(|f| f.layout_job(text));
+    let background = inline
+        .iter()
+        .any(|kind| *kind != Inline::Text)
+        .then(|| ui.painter().add(Shape::Noop));
     let response = ui.add(Label::new(galley.clone()).selectable(true));
+    if let Some(layer) = background {
+        let mut shapes = Vec::new();
+        let origin = response.rect.min.to_vec2();
+        for row in &galley.rows {
+            if !ui.is_rect_visible(row.rect.translate(origin)) {
+                continue;
+            }
+            // A long tag or code fragment can wrap across several rows.
+            for run in row
+                .glyphs
+                .chunk_by(|a, b| a.section_index == b.section_index)
+            {
+                let first = &run[0];
+                let kind = inline[first.section_index as usize];
+                let (fill, radius) = match kind {
+                    Inline::Text => continue,
+                    Inline::Tag => (colors.pale, 12),
+                    Inline::Code => (colors.tint, 4),
+                };
+                let mut rect = first.logical_rect();
+                rect.max.x = run[run.len() - 1].max_x();
+                rect.max.y = rect.top() + first.font_height;
+                shapes.push(Shape::rect_filled(
+                    rect.translate(origin).expand2(vec2(kind.padding(), 1.)),
+                    radius,
+                    fill,
+                ));
+            }
+        }
+        ui.painter().set(layer, Shape::Vec(shapes));
+    }
     if links.is_empty() {
         return;
     }
@@ -289,13 +423,18 @@ fn paragraph(ui: &mut Ui, mut text: LayoutJob, links: &[(Range<usize>, String)])
 }
 
 pub(super) fn render(ui: &mut Ui, body: &str) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.;
+        render_blocks(ui, body);
+    });
+}
+
+fn render_blocks(ui: &mut Ui, body: &str) {
     let colors = palette(ui.ctx());
-    let bold = FontFamily::Name("bold".into());
-    let bold = if ui.fonts(|fonts| fonts.families().contains(&bold)) {
-        bold
-    } else {
-        FontFamily::Proportional
-    };
+    // Defer the hashtag parser until a plain text span actually contains '#'.
+    let mut tags = std::iter::once(body)
+        .flat_map(stash::tags::occurrences)
+        .peekable();
     let mut lists = Vec::new();
     let mut quotes = 0;
     let mut block = Block::default();
@@ -311,15 +450,14 @@ pub(super) fn render(ui: &mut Ui, body: &str) {
                 lists.pop();
             }
             Event::Start(Tag::Item) => {
-                let bullet = match lists.last_mut() {
+                block.marker = Some(match lists.last_mut() {
                     Some(Some(n)) => {
-                        let label = format!("{n}.");
+                        let label = Marker::Number(*n);
                         *n += 1;
                         label
                     }
-                    _ => "•".to_owned(),
-                };
-                block.marker = Some(Marker::Label(bullet));
+                    _ => Marker::Bullet,
+                });
             }
             Event::TaskListMarker(done) => block.marker = Some(Marker::Task(done)),
             Event::Start(Tag::BlockQuote(_)) => {
@@ -336,7 +474,7 @@ pub(super) fn render(ui: &mut Ui, body: &str) {
             Event::Start(Tag::Paragraph) if depth == 0 && !quote => {
                 let prefix = body[..span.start].rsplit('\n').next().unwrap_or_default();
                 if !prefix.is_empty() && prefix.trim().is_empty() {
-                    block.append(prefix, false, quote, &bold, &colors);
+                    block.append(prefix, Inline::Text, quote, &colors);
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
@@ -371,23 +509,44 @@ pub(super) fn render(ui: &mut Ui, body: &str) {
                     block.links.push((start..block.text.sections.len(), url));
                 }
             }
-            Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => {
-                block.append(&s, false, quote, &bold, &colors)
+            // Only decorate source-aligned text. Markdown escapes and entities
+            // may have a different length in the original note.
+            Event::Text(s)
+                if block.language.is_none()
+                    && block.link.is_none()
+                    && s.contains('#')
+                    && body[span.clone()] == *s =>
+            {
+                let mut start = span.start;
+                while let Some(tag) = tags.next_if(|t| t.end <= span.end) {
+                    if tag.start <= start {
+                        continue;
+                    }
+                    block.append(&body[start..tag.start - 1], Inline::Text, quote, &colors);
+                    block.append(&body[tag.start - 1..tag.end], Inline::Tag, quote, &colors);
+                    start = tag.end;
+                }
+                block.append(&body[start..span.end], Inline::Text, quote, &colors);
             }
-            Event::Code(s) => block.append(&s, true, quote, &bold, &colors),
+            Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => {
+                block.append(&s, Inline::Text, quote, &colors)
+            }
+            Event::Code(s) => block.append(&s, Inline::Code, quote, &colors),
             Event::SoftBreak | Event::HardBreak => {
-                block.append("\n", false, quote, &bold, &colors);
+                block.append("\n", Inline::Text, quote, &colors);
                 // Keep indentation in pasted snippets outside Markdown fences.
                 if depth == 0 && !quote {
                     let rest = &body[span.end..];
                     let indent = rest.len() - rest.trim_start_matches([' ', '\t']).len();
                     if indent > 0 {
-                        block.append(&rest[..indent], false, quote, &bold, &colors);
+                        block.append(&rest[..indent], Inline::Text, quote, &colors);
                     }
                 }
             }
             Event::Rule => {
-                ui.separator();
+                block.flush(ui, depth, quotes, &colors);
+                ui.add(Separator::default().spacing(24.));
+                block.previous = None;
             }
             Event::End(
                 TagEnd::Paragraph
@@ -404,6 +563,26 @@ pub(super) fn render(ui: &mut Ui, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paint(body: &str, theme: &str) -> FullOutput {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        crate::ui::by_id(theme).apply(&ctx);
+        ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| render(ui, body));
+        })
+    }
+
+    fn galley<'a>(output: &'a FullOutput, text: &str) -> &'a Galley {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(label) if label.galley.text() == text => Some(&*label.galley),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing text {text:?}"))
+    }
 
     #[test]
     fn summary_keeps_tags_and_extracts_readable_lines() {
@@ -433,26 +612,63 @@ mod tests {
 
     #[test]
     fn rendering_rich_text_does_not_launch_anything() {
-        let ctx = Context::default();
-        let output = ctx.run(Default::default(), |ctx| {
-            CentralPanel::default().show(ctx, |ui| {
-                render(ui, "# Заголовок\n\n> **Текст** [ссылка](https://example.com)\n\n1. Задачи\n   - [x] ~~готово~~\n   - [ ] ещё\n\n![alt](file:///etc/passwd)\n\n```rust\n    run();\n```");
-            });
-        });
+        let output = paint("# Заголовок\n\n> **Текст** [ссылка](https://example.com)\n\n1. Задачи\n   - [x] ~~готово~~\n   - [ ] ещё\n\n![alt](file:///etc/passwd)\n\n```rust\n    run();\n```", "stash");
         assert!(output.platform_output.commands.is_empty());
     }
 
     #[test]
+    fn headings_and_checked_tasks_keep_their_hierarchy_in_both_themes() {
+        for id in ["paper", "dark"] {
+            let output = paint(
+                "# Заголовок\n\n## Задачи\n\n- [x] Готово\n  - [ ] В работе\n\n#\n\nТекст",
+                id,
+            );
+            let colors = crate::ui::by_id(id).colors(None);
+            let style = |text| &galley(&output, text).job.sections[0].format;
+            let title = style("Заголовок");
+            assert_eq!(title.font_id, crate::ui::bold_font(title.font_id.size));
+            assert!(title.font_id.size > style("Задачи").font_id.size);
+            assert!(style("Задачи").font_id.size > style("Текст").font_id.size);
+            assert_eq!(style("Текст").font_id.family, FontFamily::Proportional);
+            assert!(style("Готово").strikethrough.width > 0.);
+            assert_eq!(style("Готово").color, colors.muted);
+            assert_eq!(style("В работе").strikethrough, Stroke::NONE);
+            assert_eq!(style("В работе").color, colors.ink);
+        }
+    }
+
+    #[test]
+    fn inline_tags_share_one_selectable_paragraph_and_skip_protected_text() {
+        let output = paint(
+            r"См. #Дом/Сад и `#код` [#ссылка](https://example.org) \#текст #abc",
+            "dark",
+        );
+        let galley = galley(&output, "См. #Дом/Сад и #код #ссылка #текст #abc");
+        let sections = &galley.job.sections;
+        let marked = sections
+            .iter()
+            .filter(|s| s.leading_space == Inline::Tag.padding())
+            .map(|s| &galley.job.text[s.byte_range.clone()])
+            .filter(|text| text.starts_with('#'))
+            .collect::<Vec<_>>();
+        assert_eq!(marked, ["#Дом/Сад"]);
+        let style = |token| {
+            &sections
+                .iter()
+                .find(|s| &galley.job.text[s.byte_range.clone()] == token)
+                .unwrap()
+                .format
+        };
+        assert_eq!(style("#код").font_id.family, FontFamily::Monospace);
+        assert!(style("#ссылка").underline.width > 0.);
+    }
+
+    #[test]
     fn code_preserves_indentation_with_and_without_fences() {
-        let ctx = Context::default();
-        let output = ctx.run(Default::default(), |ctx| {
-            CentralPanel::default().show(ctx, |ui| {
-                render(
-                    ui,
-                    "    if ready:\n        start()\n\n```rs\n    run();\n```\n\nplain\n  snippet",
-                );
-            });
-        });
+        let output = paint(
+            "    if ready:\n        start()\n\n```rs\n    run();\n```\n\nplain\n  snippet",
+            "stash",
+        );
         let text = output
             .shapes
             .iter()

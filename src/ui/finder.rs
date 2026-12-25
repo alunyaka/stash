@@ -210,7 +210,7 @@ impl Finder {
                         input.request_focus();
                         self.dirty |= input.changed();
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            close = keycap(ui, "Esc", colors).clicked();
+                            close = keycap(ui, "Esc").clicked();
                         });
                     },
                 );
@@ -273,10 +273,12 @@ impl Finder {
                                 ui.painter().rect_filled(
                                     area.shrink2(vec2(0., 1.)),
                                     10,
-                                    if selected {
+                                    if selected && response.hovered() {
+                                        theme::mix(colors.selected, colors.accent, 12)
+                                    } else if selected {
                                         colors.selected
                                     } else {
-                                        colors.hover
+                                        theme::mix(colors.panel, colors.ink, 8)
                                     },
                                 );
                             }

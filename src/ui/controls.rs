@@ -1,0 +1,305 @@
+//! All action buttons share the same rest, hover, focus and press treatment.
+use super::*;
+use theme::mix;
+
+fn icon_button(ui: &mut Ui, glyph: &str, hint: &str, ink: Color32, side: f32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
+    if ui.is_rect_visible(rect) {
+        let c = palette(ui.ctx());
+        let accent = if glyph == icon::TRASH {
+            c.red
+        } else if ink == c.muted {
+            c.accent
+        } else {
+            ink
+        };
+        let pressed = response.is_pointer_button_down_on();
+        let hot = response.hovered() || response.has_focus() || pressed;
+        let p = ui.painter();
+        if hot {
+            p.rect_filled(
+                rect,
+                (side * 0.30) as u8,
+                mix(c.panel, accent, if pressed { 31 } else { 16 }),
+            );
+        }
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(if side > 24. { 20. } else { 15. }),
+            if hot { accent } else { ink },
+        );
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint)
+}
+
+pub(super) fn tool(ui: &mut Ui, glyph: &str, hint: &str, color: Color32) -> Response {
+    icon_button(ui, glyph, hint, color, 32.)
+}
+
+pub(super) fn small_tool(ui: &mut Ui, glyph: &str, hint: &str, color: Color32) -> Response {
+    icon_button(ui, glyph, hint, color, 22.)
+}
+
+pub(super) fn star(ui: &mut Ui, on: bool) -> Response {
+    let c = palette(ui.ctx());
+    if on {
+        tool(ui, "★", "Убрать из важных", c.gold)
+    } else {
+        tool(ui, icon::STAR, "Отметить важной", c.muted)
+    }
+}
+
+enum Kind {
+    Standard,
+    Primary,
+    Destructive,
+    Compact,
+    CompactDanger,
+    Key,
+    Chip,
+    Tab(bool),
+}
+
+fn action(ui: &mut Ui, label: String, kind: Kind) -> Response {
+    let c = palette(ui.ctx());
+    let filled = matches!(kind, Kind::Primary | Kind::Destructive);
+    let (rest, ink, height) = match kind {
+        Kind::Primary => (c.fill, c.on_fill, 35.),
+        Kind::Destructive => (c.red, c.on_fill, 34.),
+        Kind::Standard => (c.pale, c.ink, 34.),
+        Kind::Compact => (Color32::TRANSPARENT, c.ink, 26.),
+        Kind::CompactDanger => (c.tint, c.red, 26.),
+        Kind::Key => (c.list, c.muted, 24.),
+        Kind::Chip => (c.tint, c.accent, 25.),
+        Kind::Tab(true) => (c.selected, c.accent, 32.),
+        Kind::Tab(false) => (Color32::TRANSPARENT, c.muted, 32.),
+    };
+    let (hover, pressed) = if filled {
+        let edge = if c.dark {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        };
+        (mix(rest, edge, 14), mix(rest, edge, 25))
+    } else if matches!(kind, Kind::Standard | Kind::Compact) {
+        (mix(c.panel, c.ink, 14), mix(c.panel, c.ink, 22))
+    } else {
+        let base = if rest == Color32::TRANSPARENT {
+            c.panel
+        } else {
+            rest
+        };
+        let accent = if matches!(kind, Kind::CompactDanger) {
+            c.red
+        } else {
+            c.accent
+        };
+        (mix(base, accent, 15), mix(base, accent, 25))
+    };
+    // Keep egui's button semantics, including disabled and keyboard states.
+    // Setting a fixed Button::fill would override all three widget visuals.
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = rest;
+        widgets.hovered.weak_bg_fill = hover;
+        widgets.active.weak_bg_fill = pressed;
+        let font = if matches!(kind, Kind::Key) {
+            FontId::proportional(12.5)
+        } else if height < 30. {
+            FontId::proportional(13.5)
+        } else if filled {
+            bold_font(14.)
+        } else {
+            FontId::proportional(14.5)
+        };
+        ui.spacing_mut().button_padding = if height < 30. {
+            vec2(8., 3.)
+        } else {
+            vec2(12., 6.)
+        };
+        let stroke = if matches!(kind, Kind::Key) {
+            Stroke::new(1_f32, c.line)
+        } else {
+            Stroke::NONE
+        };
+        let radius = match kind {
+            Kind::Chip => 12,
+            Kind::Key | Kind::Compact | Kind::CompactDanger => 6,
+            _ => 9,
+        };
+        ui.add(
+            Button::new(RichText::new(label).font(font).color(ink))
+                .min_size(vec2(0., height))
+                .corner_radius(radius)
+                .stroke(stroke),
+        )
+    })
+    .inner
+    .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub(super) fn button(ui: &mut Ui, text: impl Into<String>) -> Response {
+    action(ui, text.into(), Kind::Standard)
+}
+
+pub(super) fn compact_button(ui: &mut Ui, text: impl Into<String>) -> Response {
+    action(ui, text.into(), Kind::Compact)
+}
+
+pub(super) fn compact_danger(ui: &mut Ui, text: &str) -> Response {
+    action(ui, text.to_owned(), Kind::CompactDanger)
+}
+
+pub(super) fn primary(ui: &mut Ui, text: impl Into<String>) -> Response {
+    action(ui, text.into(), Kind::Primary)
+}
+
+pub(super) fn destructive(ui: &mut Ui, text: &str) -> Response {
+    action(ui, text.to_owned(), Kind::Destructive)
+}
+
+pub(super) fn keycap(ui: &mut Ui, label: &str) -> Response {
+    action(ui, label.to_owned(), Kind::Key)
+}
+
+pub(super) fn tag_chip(ui: &mut Ui, label: &str) -> Response {
+    action(ui, label.to_owned(), Kind::Chip)
+}
+
+pub(super) fn tab_button(ui: &mut Ui, label: &str, active: bool) -> Response {
+    action(ui, label.to_owned(), Kind::Tab(active))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Inspect what egui actually paints. A fixed fill or a disabled frame can
+    // suppress hover feedback even if all theme colors are correct.
+    fn frame(ctx: &Context, events: Vec<Event>) -> (FullOutput, Vec<Response>) {
+        let mut responses = Vec::new();
+        let output = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        responses = vec![
+                            tool(ui, icon::PENCIL, "Править", palette(ctx).muted),
+                            small_tool(ui, icon::X, "Закрыть", palette(ctx).muted),
+                            star(ui, true),
+                            button(ui, "Отмена"),
+                            primary(ui, "Готово"),
+                            destructive(ui, "Удалить"),
+                            compact_button(ui, "Ещё"),
+                            compact_danger(ui, "Сброс"),
+                            keycap(ui, "Esc"),
+                            tag_chip(ui, "#тег"),
+                            tab_button(ui, "Тема", true),
+                            tab_button(ui, "Папка", false),
+                        ];
+                    });
+                });
+            },
+        );
+        (output, responses)
+    }
+
+    fn fill(output: &FullOutput, rect: Rect) -> Color32 {
+        output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.rect.contains(rect.center()) && r.rect.width() <= rect.width() + 1. =>
+                {
+                    Some(r.fill)
+                }
+                _ => None,
+            })
+            .unwrap_or(Color32::TRANSPARENT)
+    }
+
+    #[test]
+    fn keyboard_focus_highlights_icons_and_disabled_buttons_stay_inactive() {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        theme::STASH.apply(&ctx);
+        let (rest, buttons) = frame(&ctx, vec![]);
+        let icon = &buttons[0];
+        icon.request_focus();
+        let (focused, buttons) = frame(&ctx, vec![]);
+        assert!(buttons[0].has_focus());
+        assert_ne!(fill(&rest, icon.rect), fill(&focused, icon.rect));
+        buttons[0].surrender_focus();
+
+        let disabled = |events| {
+            let mut rect = Rect::NOTHING;
+            let output = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.disable();
+                        let response = primary(ui, "Сохранить");
+                        assert!(!response.hovered());
+                        rect = response.rect;
+                    });
+                },
+            );
+            (rect, fill(&output, rect))
+        };
+        let (rect, rest) = disabled(vec![]);
+        assert_eq!(disabled(vec![Event::PointerMoved(rect.center())]).1, rest);
+    }
+
+    #[test]
+    fn buttons_highlight_then_return_to_rest_in_every_theme() {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        for preset in theme::THEMES {
+            preset.apply(&ctx);
+            let (rest, buttons) = frame(&ctx, vec![Event::PointerGone]);
+            for (i, button) in buttons.iter().enumerate() {
+                let rect = button.rect;
+                let pos = rect.center();
+                let (hover, hot) = frame(&ctx, vec![Event::PointerMoved(pos)]);
+                assert_eq!(hot[i].rect, rect);
+                assert_eq!(hover.platform_output.cursor_icon, CursorIcon::PointingHand);
+                assert_ne!(
+                    fill(&rest, rect),
+                    fill(&hover, rect),
+                    "{} button {i}",
+                    preset.id
+                );
+                let click = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                };
+                let (down, _) = frame(&ctx, vec![click(true)]);
+                assert_ne!(
+                    fill(&hover, rect),
+                    fill(&down, rect),
+                    "{} button {i}",
+                    preset.id
+                );
+                let (_, up) = frame(&ctx, vec![click(false)]);
+                assert!(up[i].clicked());
+                let (away, _) = frame(&ctx, vec![Event::PointerMoved(pos2(2., 2.))]);
+                assert_eq!(fill(&away, rect), fill(&rest, rect));
+            }
+        }
+    }
+}

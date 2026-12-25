@@ -1,6 +1,7 @@
 use super::*;
 use crate::store::Entry;
 use chrono::{DateTime, Local};
+use theme::mix;
 
 pub fn date(ts: i64) -> String {
     let Some(time) = DateTime::from_timestamp(ts, 0).map(|t| t.with_timezone(&Local)) else {
@@ -16,103 +17,167 @@ pub fn date(ts: i64) -> String {
     }
 }
 
-fn nav(ui: &mut Ui, glyph: &str, title: &str, count: usize, on: bool, narrow: bool) -> bool {
+fn sidebar_header(ui: &mut Ui, narrow: bool, can_expand: bool) -> bool {
     let colors = palette(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
+    let sense = if can_expand {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), sense);
+    let hovered = can_expand && (response.hovered() || response.has_focus());
     let p = ui.painter();
-    if on || response.hovered() {
-        p.rect_filled(
-            rect,
-            7,
-            if on {
-                colors.rail_active
-            } else {
-                colors.rail_hover
-            },
-        );
-    }
-    let icon_pos = if narrow {
+    let center = if narrow {
         rect.center()
     } else {
         rect.left_center() + vec2(19., 0.)
     };
+    if hovered {
+        p.rect_filled(rect.shrink2(vec2(0., 5.)), 9, colors.rail_hover);
+    }
+    // Keep the tray and library marks identical. Upload the icon once per context.
+    if !narrow || !hovered {
+        let id = Id::new("stash-logo");
+        let logo = ui
+            .ctx()
+            .data(|d| d.get_temp::<TextureHandle>(id))
+            .unwrap_or_else(|| {
+                let texture = ui.ctx().load_texture(
+                    "stash-logo",
+                    ColorImage::from(super::logo()),
+                    TextureOptions::LINEAR,
+                );
+                ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
+                texture
+            });
+        Image::new(&logo).paint_at(ui, Rect::from_center_size(center, Vec2::splat(28.)));
+    }
+    if !narrow {
+        p.text(
+            rect.left_center() + vec2(42., 0.),
+            Align2::LEFT_CENTER,
+            "Stash",
+            bold_font(20.),
+            colors.rail_title,
+        );
+    }
+    if !can_expand {
+        return false;
+    }
+    if !narrow || hovered {
+        let toggle = if narrow {
+            center
+        } else {
+            rect.right_center() - vec2(18., 0.)
+        };
+        if hovered && !narrow {
+            p.rect_filled(
+                Rect::from_center_size(toggle, Vec2::splat(29.)),
+                7,
+                colors.rail_active,
+            );
+        }
+        p.text(
+            toggle,
+            Align2::CENTER_CENTER,
+            icon::SIDEBAR,
+            FontId::proportional(19.),
+            if hovered {
+                colors.rail_title
+            } else {
+                colors.rail_muted
+            },
+        );
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if narrow {
+            "Развернуть панель"
+        } else {
+            "Свернуть панель"
+        })
+        .clicked()
+}
+
+fn nav(
+    ui: &mut Ui,
+    glyph: &str,
+    title: &str,
+    count: Option<usize>,
+    on: bool,
+    narrow: bool,
+) -> bool {
+    let colors = palette(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
+    let p = ui.painter();
+    let hovered = response.hovered() || response.has_focus();
+    let text = if on || hovered {
+        colors.rail_title
+    } else {
+        colors.rail_text
+    };
+    if on || hovered {
+        let fill = match (on, hovered) {
+            (true, true) => mix(colors.rail_active, colors.rail_title, 10),
+            (true, _) => colors.rail_active,
+            _ => colors.rail_hover,
+        };
+        p.rect_filled(rect, 8, fill);
+    }
     p.text(
-        icon_pos,
+        if narrow {
+            rect.center()
+        } else {
+            rect.left_center() + vec2(19., 0.)
+        },
         Align2::CENTER_CENTER,
         glyph,
         FontId::proportional(19.),
-        if on {
+        if on || hovered {
             colors.rail_accent
         } else {
             colors.rail_text
         },
     );
     if !narrow {
-        let area = Rect::from_min_max(rect.min + vec2(37., 0.), rect.max - vec2(39., 0.));
-        p.with_clip_rect(area.intersect(p.clip_rect())).text(
-            area.left_center(),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::proportional(14.5),
-            if on {
-                colors.rail_title
-            } else {
-                colors.rail_text
-            },
-        );
-        p.text(
-            rect.right_center() - vec2(10., 0.),
-            Align2::RIGHT_CENTER,
-            count,
-            FontId::proportional(12.),
-            colors.rail_muted,
-        );
+        let mut label = rect;
+        label.min.x += 37.;
+        label.max.x -= 6.;
+        if let Some(count) = count {
+            let bounds = p.text(
+                rect.right_center() - vec2(10., 0.),
+                Align2::RIGHT_CENTER,
+                count,
+                FontId::proportional(12.),
+                if on {
+                    colors.rail_text
+                } else {
+                    colors.rail_muted
+                },
+            );
+            label.max.x = bounds.left() - 6.;
+        }
+        let font = if on {
+            bold_font(14.)
+        } else if count.is_some() {
+            FontId::proportional(14.5)
+        } else {
+            FontId::proportional(13.)
+        };
+        line(p, label, title, font, text);
     }
-    response
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(title)
-        .clicked()
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if narrow {
+        response.on_hover_text(title).clicked()
+    } else {
+        response.clicked()
+    }
 }
 
 fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     let colors = palette(ui.ctx());
     ui.spacing_mut().item_spacing.y = 4.;
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
-    let p = ui.painter();
-    let center = if narrow {
-        r.center()
-    } else {
-        r.left_center() + vec2(19., 0.)
-    };
-    p.text(
-        center,
-        Align2::CENTER_CENTER,
-        icon::STACK,
-        FontId::proportional(28.),
-        colors.rail_accent,
-    );
-    if !narrow {
-        p.text(
-            r.left_center() + vec2(40., 0.),
-            Align2::LEFT_CENTER,
-            "Stash",
-            bold_font(21.),
-            colors.rail_title,
-        );
-        p.text(
-            r.right_center() - vec2(9., 0.),
-            Align2::RIGHT_CENTER,
-            icon::SIDEBAR,
-            FontId::proportional(18.),
-            colors.rail_muted,
-        );
-    }
-    if can_expand
-        && resp
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Показать или скрыть теги")
-            .clicked()
-    {
+    if sidebar_header(ui, narrow, can_expand) {
         app.collapsed = !app.collapsed;
     }
     ui.add_space(10.);
@@ -121,7 +186,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         ui,
         icon::NOTEBOOK,
         "Все записи",
-        app.catalog.count,
+        Some(app.catalog.count),
         !app.starred_only && !is_tag,
         narrow,
     );
@@ -129,7 +194,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         ui,
         icon::STAR,
         "Важные",
-        app.catalog.starred,
+        Some(app.catalog.starred),
         app.starred_only && !is_tag,
         narrow,
     );
@@ -144,46 +209,94 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         tag_tree::show(app, ui, colors);
     }
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-        if sidebar_action(ui, icon::KEYBOARD, "Горячие клавиши", narrow) {
+        if nav(ui, icon::KEYBOARD, "Горячие клавиши", None, false, narrow) {
             app.help = true;
         }
-        if sidebar_action(ui, icon::GEAR, "Настройки", narrow) {
+        if nav(ui, icon::GEAR, "Настройки", None, false, narrow) {
             app.open_settings();
         }
+        let area = ui.available_rect_before_wrap().shrink2(vec2(5., 0.));
+        ui.painter().hline(
+            area.x_range(),
+            area.bottom() - 4.,
+            Stroke::new(1_f32, colors.rail_hover),
+        );
     });
 }
 
-fn sidebar_action(ui: &mut Ui, glyph: &str, title: &str, narrow: bool) -> bool {
-    let colors = palette(ui.ctx());
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(r, 7, colors.rail_hover);
-    }
-    let center = if narrow {
-        r.center()
-    } else {
-        r.left_center() + vec2(19., 0.)
-    };
-    p.text(
-        center,
-        Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(21.),
-        colors.rail_text,
+fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
+    let id = Id::new("query");
+    let focused = ui.memory(|m| m.has_focus(id));
+    let width = ui.available_width() - ui.spacing().item_spacing.x - 32.;
+    let (rect, background) = ui.allocate_exact_size(
+        vec2(width, 34.),
+        Sense::click() - Sense::focusable_noninteractive(),
     );
-    if !narrow {
-        p.text(
-            r.left_center() + vec2(37., 0.),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::proportional(13.),
-            colors.rail_text,
-        );
+    let hovered = background.contains_pointer() && ui.is_enabled();
+    let p = ui.painter();
+    p.rect_filled(rect, 11, if focused { colors.panel } else { colors.pale });
+    if focused || hovered {
+        let border = if focused {
+            colors.accent
+        } else {
+            mix(colors.pale, colors.ink, 30)
+        };
+        p.rect_stroke(rect, 11, Stroke::new(1_f32, border), StrokeKind::Inside);
     }
-    resp.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(title)
-        .clicked()
+    p.text(
+        rect.left_center() + vec2(17., 0.),
+        Align2::CENTER_CENTER,
+        icon::MAGNIFYING_GLASS,
+        FontId::proportional(17.),
+        if focused { colors.accent } else { colors.muted },
+    );
+    let mut field = ui.new_child(
+        UiBuilder::new()
+            .max_rect(
+                rect - Margin {
+                    left: 31,
+                    right: 6,
+                    top: 4,
+                    bottom: 4,
+                },
+            )
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    field.spacing_mut().item_spacing.x = 3.;
+    let response = field.add_sized(
+        [field.available_width() - 25., 26.],
+        TextEdit::singleline(&mut app.query)
+            .id(id)
+            .frame(false)
+            .margin(Margin::ZERO)
+            .vertical_align(Align::Center)
+            .hint_text(RichText::new("Поиск").size(14.).color(colors.muted))
+            .font(FontId::proportional(14.)),
+    );
+    let clear = !app.query.is_empty()
+        && small_tool(&mut field, icon::X, "Очистить поиск", colors.muted).clicked();
+    if clear {
+        app.query.clear();
+    }
+    if app.page == Page::List && app.focus
+        || clear
+        || background.on_hover_cursor(CursorIcon::Text).clicked()
+    {
+        response.request_focus();
+        app.focus = false;
+    }
+    if response.changed() || clear {
+        app.filter_changed();
+    }
+
+    let hint = if app.has_draft() {
+        "Продолжить черновик"
+    } else {
+        "Новая запись · Ctrl+N"
+    };
+    if tool(ui, icon::NOTE_PENCIL, hint, colors.accent).clicked() {
+        app.navigate(Page::Compose);
+    }
 }
 
 pub fn show(app: &mut App, ctx: &Context) {
@@ -214,77 +327,30 @@ pub fn show(app: &mut App, ctx: &Context) {
                 ui.disable();
             }
             Frame::new()
-                .inner_margin(Margin::symmetric(13, 12))
+                .inner_margin(Margin {
+                    left: 13,
+                    right: 12,
+                    top: 12,
+                    bottom: 4,
+                })
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let id = Id::new("query");
-                        let focused = ctx.memory(|m| m.has_focus(id));
-                        Frame::new()
-                            .fill(colors.panel)
-                            .corner_radius(8)
-                            .stroke(Stroke::new(
-                                1_f32,
-                                if focused { colors.accent } else { colors.line },
-                            ))
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.set_width(width - 89.);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.;
-                                    ui.label(
-                                        RichText::new(icon::MAGNIFYING_GLASS)
-                                            .size(17.)
-                                            .color(colors.muted),
-                                    );
-                                    let response = ui.add_sized(
-                                        [ui.available_width() - 24., 25.],
-                                        TextEdit::singleline(&mut app.query)
-                                            .id(id)
-                                            .frame(false)
-                                            .hint_text("Поиск")
-                                            .font(FontId::proportional(14.)),
-                                    );
-                                    if app.page == Page::List && app.focus {
-                                        response.request_focus();
-                                        app.focus = false;
-                                    }
-                                    let clear = !app.query.is_empty()
-                                        && ui.add(Button::new(icon::X).frame(false)).clicked();
-                                    if clear {
-                                        app.query.clear();
-                                        response.request_focus();
-                                    }
-                                    if response.changed() || clear {
-                                        app.filter_changed();
-                                    }
-                                });
-                            });
-                        let hint = if app.has_draft() {
-                            "Продолжить черновик"
-                        } else {
-                            "Новая запись · Ctrl+N"
-                        };
-                        if tool(ui, icon::NOTE_PENCIL, hint, colors.accent).clicked() {
-                            app.navigate(Page::Compose);
-                        }
-                    });
-                    if app.filtering_parent()
-                        && ui
-                            .checkbox(&mut app.include_nested, "Включать вложенные теги")
+                    ui.horizontal(|ui| search(app, ui, colors));
+                    if app.filtering_parent() {
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        widgets.hovered.bg_fill = mix(colors.panel, colors.accent, 18);
+                        widgets.hovered.fg_stroke.color = colors.accent;
+                        let label = RichText::new("Включать вложенные теги").size(13.5);
+                        if ui
+                            .checkbox(&mut app.include_nested, label)
+                            .on_hover_cursor(CursorIcon::PointingHand)
                             .changed()
-                    {
-                        app.filter_changed();
+                        {
+                            app.filter_changed();
+                        }
                     }
                     if app.has_draft()
                         && app.page != Page::Compose
-                        && ui
-                            .add(
-                                Button::new(
-                                    RichText::new("Продолжить черновик").color(colors.accent),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
+                        && compact_button(ui, "Продолжить черновик").clicked()
                     {
                         app.navigate(Page::Compose);
                     }
@@ -306,10 +372,12 @@ pub fn show(app: &mut App, ctx: &Context) {
                             }));
                         });
                     }
+                    let selected =
+                        (app.page != Page::Compose || app.editing()).then_some(app.selected);
                     for (i, item) in app.rows.iter().enumerate() {
-                        let chosen =
-                            i == app.selected && (app.page != Page::Compose || app.editing());
-                        let (response, star) = row(ui, item, chosen, &mut app.thumbnails);
+                        let chosen = selected == Some(i);
+                        let divider = selected != Some(i + 1);
+                        let (response, star) = row(ui, item, chosen, divider, &mut app.thumbnails);
                         if chosen && app.scroll {
                             response.scroll_to_me(None);
                             app.scroll = false;
@@ -320,8 +388,14 @@ pub fn show(app: &mut App, ctx: &Context) {
                             open = Some(i);
                         }
                     }
-                    if app.more && button(ui, "Показать ещё").clicked() {
-                        app.load_more();
+                    if app.more {
+                        ui.add_space(8.);
+                        ui.vertical_centered(|ui| {
+                            if button(ui, "Показать ещё").clicked() {
+                                app.load_more();
+                            }
+                        });
+                        ui.add_space(12.);
                     }
                 });
             if let Some(i) = star_index {
@@ -347,153 +421,178 @@ pub(super) fn line(p: &Painter, area: Rect, text: &str, font: FontId, color: Col
     );
 }
 
-fn row(ui: &mut Ui, item: &Entry, selected: bool, cache: &mut Thumbnails) -> (Response, Response) {
-    let colors = palette(ui.ctx());
-    let photo = item.files.iter().find(|f| editor::is_image(&f.name));
-    let image_only = photo.is_some() && item.body.trim().is_empty();
-    let height = if image_only {
-        131.
-    } else if item.files.is_empty() && !item.body.trim().contains('\n') {
-        69.
-    } else {
-        94.
-    };
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
-    let star_area = Rect::from_min_size(rect.right_top() + vec2(-38., 4.), vec2(34., 32.));
-    let row = ui
-        .interact(rect, Id::new(("open", item.id)), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    let star = ui
-        .interact(star_area, Id::new(("star", item.id)), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    if !ui.is_rect_visible(rect) {
-        return (row, star);
-    }
+fn thumbnail(ui: &Ui, area: Rect, image: Option<TextureHandle>, colors: Palette) {
     let p = ui.painter();
-    if selected || row.hovered() {
-        p.rect_filled(
-            rect,
-            0,
-            if selected {
-                colors.selected
-            } else {
-                colors.hover
-            },
-        );
-    }
-    if selected {
-        p.rect_filled(
-            Rect::from_min_size(rect.min, vec2(3., height)),
-            0,
-            colors.accent,
-        );
-    }
-    let left = rect.left() + 16.;
-    let top = rect.top();
-    let right = rect.right() - 15.;
-    let bottom = rect.bottom();
-    let img = photo.and_then(|file| cache.texture(ui.ctx(), &file.path));
-    if let Some(img) = &img {
-        let area = if image_only {
-            Rect::from_min_max(pos2(left, top + 10.), pos2(right - 27., bottom - 33.))
-        } else {
-            Rect::from_min_size(pos2(right - 60., top + 33.), vec2(60., 45.))
-        };
-        let size = img.size_vec2();
+    if let Some(image) = image {
+        let size = image.size_vec2();
         let scale = (area.width() / size.x).min(area.height() / size.y);
         let target = Rect::from_min_size(
             pos2(area.left(), area.center().y - size.y * scale / 2.),
             size * scale,
         );
-        Image::new(img).corner_radius(5).paint_at(ui, target);
-    }
-    if !image_only || img.is_none() {
-        let (mut title, desc) = markdown::entry_summary(item);
-        if title.is_empty() {
-            title = item
-                .files
-                .first()
-                .map(|f| f.name.clone())
-                .unwrap_or_default();
-        }
-        line(
-            p,
-            Rect::from_min_max(pos2(left, top + 8.), pos2(right - 23., top + 33.)),
-            &title,
-            bold_font(16.),
-            colors.ink,
+        p.rect_filled(target, 6, colors.pale);
+        Image::new(&image).corner_radius(6).paint_at(ui, target);
+        p.rect_stroke(
+            target,
+            6,
+            Stroke::new(1_f32, colors.ink.gamma_multiply(0.1)),
+            StrokeKind::Inside,
         );
-        let snippet = if desc.is_empty() {
-            item.files
-                .first()
-                .map(|f| format!("{}  {}", icon::PAPERCLIP, f.name))
-                .unwrap_or_default()
-        } else {
-            desc
-        };
-        line(
-            p,
-            Rect::from_min_max(
-                pos2(left, top + 34.),
-                pos2(right - if img.is_some() { 68. } else { 0. }, top + 56.),
-            ),
-            &snippet,
-            FontId::proportional(13.5),
+    } else {
+        p.rect_filled(area, 6, colors.pale);
+        p.text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            icon::IMAGE,
+            FontId::proportional(24.),
             colors.muted,
         );
     }
-    let when = date(item.created_at);
-    let meta = if item.tags.is_empty() {
-        when
+}
+
+fn summary(p: &Painter, item: &Entry, area: Rect, colors: Palette) {
+    let (mut title, mut preview) = markdown::entry_summary(item);
+    let heading = Rect::from_min_size(area.min, vec2(area.width() - 23., 22.));
+    let font = bold_font(15.5);
+    if title.is_empty() {
+        title = item
+            .files
+            .first()
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "Запись".to_owned());
+    } else if preview.is_empty() && area.height() > heading.height() {
+        // A single long paragraph has no heading. Let its first line act as one.
+        let wrapped = p.layout(title.clone(), font.clone(), colors.ink, heading.width());
+        if wrapped.rows.len() > 1 {
+            title = wrapped.rows[0].text();
+            preview = wrapped.rows[1..].iter().map(|row| row.text()).collect();
+        }
+    }
+    line(p, heading, &title, font, colors.ink);
+    if !preview.is_empty() && area.height() > heading.height() {
+        let mut job = text::LayoutJob::simple(
+            preview,
+            FontId::proportional(14.),
+            colors.muted,
+            area.width(),
+        );
+        job.wrap.max_rows = 2;
+        job.sections[0].format.line_height = Some(19.);
+        p.galley(area.min + vec2(0., 24.), p.layout_job(job), colors.muted);
+    }
+}
+
+fn row(
+    ui: &mut Ui,
+    item: &Entry,
+    selected: bool,
+    divider: bool,
+    cache: &mut Thumbnails,
+) -> (Response, Response) {
+    let photo = item.files.iter().find(|f| editor::is_image(&f.name));
+    let body = item.body.trim();
+    let width = ui.available_width();
+    // Size rows without parsing offscreen Markdown or waiting for thumbnail decoding.
+    let compact = body.chars().nth(((width - 66.) / 8.) as usize).is_none() && !body.contains('\n');
+    let text_height = if compact { 22. } else { 62. };
+    let image_height = if photo.is_none() {
+        0.
+    } else if body.is_empty() {
+        96.
     } else {
-        format!(
-            "{}   {}",
-            when,
-            item.tags
-                .iter()
-                .map(|t| format!("#{t}"))
-                .collect::<Vec<_>>()
-                .join("  ")
-        )
+        70.
     };
+    let (_, rect) = ui.allocate_space(vec2(width, 46. + text_height + image_height));
+    let card = rect.shrink2(vec2(9., 2.));
+    let star_area = Rect::from_center_size(card.right_top() + vec2(-19., 20.), Vec2::splat(28.));
+    let row = ui
+        .interact(card, Id::new(("open", item.id)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let star = ui
+        .interact(star_area, Id::new(("star", item.id)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if item.starred {
+            "Убрать из важных"
+        } else {
+            "Отметить важной"
+        });
+    if !ui.is_rect_visible(rect) {
+        return (row, star);
+    }
+    let colors = palette(ui.ctx());
+    let p = ui.painter();
+    let star_hot = star.hovered() || star.has_focus() || star.is_pointer_button_down_on();
+    let hovered = row.hovered() || row.has_focus() || star_hot;
+    let left = card.left() + 13.;
+    let right = card.right() - 13.;
+    if selected || hovered {
+        let fill = match (selected, hovered) {
+            (true, true) => mix(colors.selected, colors.ink, 5),
+            (true, _) => colors.selected,
+            _ => colors.hover,
+        };
+        p.rect_filled(card, 8, fill);
+        if selected {
+            let strip = Rect::from_min_size(card.min, vec2(4., card.height()));
+            p.with_clip_rect(p.clip_rect().intersect(strip))
+                .rect_filled(card, 8, colors.accent);
+        }
+    } else if divider {
+        p.hline(
+            left..=right,
+            rect.bottom() - 0.5,
+            Stroke::new(1_f32, colors.line),
+        );
+    }
+
+    let text_area =
+        Rect::from_min_size(pos2(left, card.top() + 9.), vec2(right - left, text_height));
+    summary(p, item, text_area, colors);
+    if let Some(file) = photo {
+        let max_width = if body.is_empty() { 204. } else { 180. };
+        let area = Rect::from_min_size(
+            text_area.left_bottom() + vec2(0., 5.),
+            vec2(text_area.width().min(max_width), image_height - 8.),
+        );
+        thumbnail(ui, area, cache.texture(ui.ctx(), &file.path), colors);
+    }
+    let mut meta = date(item.created_at);
+    if !item.files.is_empty() {
+        meta += &format!("    {} {}", icon::PAPERCLIP, item.files.len());
+    }
+    for tag in item.tags.iter().take(5) {
+        meta += &format!("    #{tag}");
+    }
     line(
         p,
         Rect::from_min_max(
-            pos2(left, bottom - 31.),
-            pos2(
-                right
-                    - if img.is_some() && !image_only {
-                        68.
-                    } else {
-                        0.
-                    },
-                bottom - 8.,
-            ),
+            pos2(left, card.bottom() - 28.),
+            pos2(right, card.bottom() - 8.),
         ),
         &meta,
-        FontId::proportional(12.5),
-        if selected {
-            colors.accent
-        } else {
-            colors.muted
-        },
+        FontId::proportional(12.),
+        colors.muted,
     );
-    if item.starred || star.hovered() || row.hovered() {
+    if item.starred || hovered {
+        if star_hot {
+            let strength = if star.is_pointer_button_down_on() {
+                36
+            } else {
+                21
+            };
+            p.rect_filled(star_area, 8, mix(colors.panel, colors.gold, strength));
+        }
         p.text(
             star_area.center(),
             Align2::CENTER_CENTER,
             if item.starred { "★" } else { icon::STAR },
-            FontId::proportional(18.),
-            if item.starred {
+            FontId::proportional(17.5),
+            if item.starred || star_hot {
                 colors.gold
             } else {
                 colors.muted
             },
         );
     }
-    p.line_segment(
-        [pos2(left, bottom - 0.5), pos2(right, bottom - 0.5)],
-        Stroke::new(1_f32, colors.line),
-    );
     (row, star)
 }

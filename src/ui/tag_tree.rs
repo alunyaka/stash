@@ -42,10 +42,10 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
         );
     } else {
         ui.painter().text(
-            header.left_center() + vec2(3., 1.),
+            header.left_center() + vec2(10., 1.),
             Align2::LEFT_CENTER,
             "ТЕГИ",
-            FontId::proportional(11.5),
+            bold_font(11.5),
             colors.rail_muted,
         );
         response.on_hover_text("Перетащите вложенный тег сюда, чтобы вернуть его в корень");
@@ -124,9 +124,9 @@ fn rows(
         }
         let mut label = area;
         let mut arrow_response = None;
-        let mut glyph = icon::HASH;
+        let mut glyph = icon::TAG_SIMPLE;
         if parent {
-            label.min.x += indent + 32.;
+            label.min.x += indent + 19.;
             let arrow = ui
                 .interact(
                     Rect::from_min_max(area.min, label.left_bottom()),
@@ -140,9 +140,9 @@ fn rows(
                     "Раскрыть"
                 });
             glyph = if expanded {
-                icon::CARET_DOWN
+                icon::FOLDER_OPEN
             } else {
-                icon::CARET_RIGHT
+                icon::FOLDER_SIMPLE
             };
             if arrow.clicked() && !app.expanded_tags.remove(&path) {
                 app.expanded_tags.insert(path);
@@ -164,6 +164,10 @@ fn rows(
         if row.clicked() {
             tag = Some(format!("#{name}"));
         }
+        let arrow_hot = arrow_response
+            .as_ref()
+            .is_some_and(|r| r.hovered() || r.has_focus());
+        let hovered = row.hovered() || row.has_focus() || arrow_hot;
         let mut menu_here = false;
         if !DragAndDrop::has_payload_of_type::<DragTag>(ui.ctx()) {
             if enabled {
@@ -185,27 +189,50 @@ fn rows(
             }
         }
         let p = ui.painter();
-        if selected || menu_here || ui.rect_contains_pointer(area) {
-            p.rect_filled(
-                area,
-                7,
-                if selected {
-                    colors.rail_active
+        if selected || menu_here || hovered {
+            let fill = match (selected, hovered || menu_here) {
+                (true, true) => theme::mix(colors.rail_active, colors.rail_title, 10),
+                (true, false) => colors.rail_active,
+                _ => colors.rail_hover,
+            };
+            p.rect_filled(area, 8, fill);
+        }
+        let icon_color = if selected {
+            colors.rail_accent
+        } else if hovered {
+            colors.rail_title
+        } else {
+            colors.rail_muted
+        };
+        if parent {
+            let center = area.left_center() + vec2(indent + 9., 0.);
+            if arrow_hot {
+                p.rect_filled(
+                    Rect::from_center_size(center, vec2(19., 22.)),
+                    6,
+                    theme::mix(colors.rail_hover, colors.rail_title, 14),
+                );
+            }
+            p.text(
+                center,
+                Align2::CENTER_CENTER,
+                if expanded {
+                    icon::CARET_DOWN
                 } else {
-                    colors.rail_hover
+                    icon::CARET_RIGHT
                 },
+                FontId::proportional(12.),
+                icon_color,
             );
         }
+        // Reserve the same gutter on every level, including leaves.
+        let x = indent + 27.;
         p.text(
-            area.left_center() + vec2(indent + 18., 0.),
+            area.left_center() + vec2(x, 0.),
             Align2::CENTER_CENTER,
             glyph,
-            FontId::proportional(if parent { 15. } else { 17. }),
-            if selected {
-                colors.rail_accent
-            } else {
-                colors.rail_muted
-            },
+            FontId::proportional(17.),
+            icon_color,
         );
         let leaf = name
             .splitn(stash::tags::MAX_DEPTH, '/')
@@ -214,10 +241,14 @@ fn rows(
             .unwrap_or(name);
         list::line(
             p,
-            Rect::from_min_max(area.min + vec2(indent + 35., 0.), area.max - vec2(32., 0.)),
+            Rect::from_min_max(area.min + vec2(x + 17., 0.), area.max - vec2(30., 0.)),
             leaf,
-            FontId::proportional(14.5),
             if selected {
+                bold_font(14.5)
+            } else {
+                FontId::proportional(14.5)
+            },
+            if selected || hovered {
                 colors.rail_title
             } else {
                 colors.rail_text

@@ -83,6 +83,13 @@ fn swatch(
     let sample = choice.colors(ui.ctx().system_theme());
     let p = ui.painter();
     let card = Rect::from_min_size(area.min, vec2(area.width(), 60.));
+    if response.hovered() {
+        p.rect_filled(
+            area.expand(2.),
+            9,
+            theme::mix(colors.panel, colors.accent, 12),
+        );
+    }
     let active = selected || response.has_focus();
     let outline = if active || response.hovered() {
         colors.accent
@@ -119,7 +126,16 @@ fn swatch(
     p.rect_stroke(
         card,
         9,
-        Stroke::new(if active { 2_f32 } else { 1_f32 }, outline),
+        Stroke::new(
+            if response.hovered() {
+                2.5_f32
+            } else if active {
+                2_f32
+            } else {
+                1_f32
+            },
+            outline,
+        ),
         StrokeKind::Inside,
     );
     if selected {
@@ -159,10 +175,7 @@ fn appearance(ui: &mut Ui, app: &mut App, colors: Palette) {
             } else {
                 icon::CARET_DOWN
             };
-            if ui
-                .add(Button::new(format!("{label}  {arrow}")).frame(false))
-                .clicked()
-            {
+            if compact_button(ui, format!("{label}  {arrow}")).clicked() {
                 app.settings.expanded = !app.settings.expanded;
             }
         });
@@ -199,20 +212,6 @@ fn appearance(ui: &mut Ui, app: &mut App, colors: Palette) {
         });
 }
 
-fn tab(ui: &mut Ui, label: &str, active: bool, colors: Palette) -> bool {
-    ui.add(
-        Button::new(RichText::new(label).color(if active { colors.accent } else { colors.muted }))
-            .fill(if active {
-                colors.selected
-            } else {
-                Color32::TRANSPARENT
-            })
-            .min_size(vec2(0., 32.))
-            .corner_radius(8),
-    )
-    .clicked()
-}
-
 pub fn settings_window(app: &mut App, ctx: &Context) {
     let moving = app.moving();
     if !app.settings.open && !moving {
@@ -243,8 +242,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
             if !confirming {
                 ui.horizontal(|ui| {
                     let storage = app.settings.storage;
-                    let looks = tab(ui, &format!("{}  Оформление", icon::PALETTE), !storage, colors);
-                    let files = tab(ui, &format!("{}  Хранилище", icon::FOLDER), storage, colors);
+                    let looks = tab_button(ui, &format!("{}  Оформление", icon::PALETTE), !storage).clicked();
+                    let files = tab_button(ui, &format!("{}  Хранилище", icon::FOLDER), storage).clicked();
                     if (looks && storage) || (files && !storage) {
                         app.settings.storage = files;
                         app.settings.preview = None;

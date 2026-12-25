@@ -32,7 +32,7 @@ const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-const fn mix(bg: Color32, fg: Color32, pct: u32) -> Color32 {
+pub(super) const fn mix(bg: Color32, fg: Color32, pct: u32) -> Color32 {
     const fn channel(a: u8, b: u8, pct: u32) -> u8 {
         ((a as u32 * (100 - pct) + b as u32 * pct + 50) / 100) as u8
     }
@@ -75,22 +75,22 @@ const fn colors(dark: bool, bg: u32, text: u32, secondary: u32, highlight: u32) 
 }
 
 const CLASSIC: Palette = Palette {
-    rail: rgb(0x2d2e33),
-    rail_text: rgb(0xcdcdd3),
-    rail_muted: rgb(0x9a9ba4),
+    rail: rgb(0x2e3134),
+    rail_text: rgb(0xd4d6d9),
+    rail_muted: rgb(0xa5a9ad),
     rail_title: Color32::WHITE,
-    rail_active: rgb(0x4e4e55),
-    rail_hover: rgb(0x3c3c3c),
-    rail_accent: rgb(0xff776c),
-    list: rgb(0xf9f9f9),
-    hover: rgb(0xf0f0f0),
-    line: rgb(0xe9e7e7),
-    pale: rgb(0xf7f7f7),
-    tint: rgb(0xfceae7),
-    selected: rgb(0xfceae7),
+    rail_active: rgb(0x494d51),
+    rail_hover: rgb(0x404448),
+    rail_accent: rgb(0xff7776),
+    list: rgb(0xffffff),
+    hover: rgb(0xf5f6f8),
+    line: rgb(0xe7e8eb),
+    pale: rgb(0xf5f6f8),
+    tint: rgb(0xfdeeed),
+    selected: rgb(0xeff0f3),
     gold: rgb(0xcc8008),
     fill: rgb(0xd54644),
-    ..colors(false, 0xffffff, 0x2e2f33, 0x707076, 0xc53b39)
+    ..colors(false, 0xffffff, 0x35363a, 0x71737b, 0xd43f45)
 };
 const LIGHT: Palette = Palette {
     line: rgb(0xdce5e2),
@@ -208,6 +208,7 @@ impl Palette {
             Visuals::light()
         };
         v.override_text_color = Some(self.ink);
+        v.interact_cursor = Some(CursorIcon::PointingHand);
         v.panel_fill = self.panel;
         v.window_fill = self.panel;
         v.window_stroke.color = self.line;
@@ -222,10 +223,11 @@ impl Palette {
         for (widget, fill) in [
             (&mut v.widgets.noninteractive, self.panel),
             (&mut v.widgets.inactive, self.pale),
-            (&mut v.widgets.hovered, self.line),
-            (&mut v.widgets.active, self.selected),
+            (&mut v.widgets.hovered, mix(self.panel, self.ink, 14)),
+            (&mut v.widgets.active, mix(self.panel, self.accent, 26)),
             (&mut v.widgets.open, self.tint),
         ] {
+            widget.expansion = 0.;
             widget.fg_stroke.color = self.ink;
             widget.bg_fill = fill;
             widget.weak_bg_fill = fill;

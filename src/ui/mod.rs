@@ -1,3 +1,4 @@
+mod controls;
 mod editor;
 mod finder;
 mod list;
@@ -10,6 +11,7 @@ mod tag_tree;
 mod theme;
 mod thumbnails;
 use crate::app::{App, Confirm, Page};
+use controls::*;
 pub use editor::Previews;
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
@@ -61,30 +63,37 @@ pub fn logo() -> IconData {
 pub fn setup(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-    let mut bold_faces = fonts.families[&FontFamily::Proportional].clone();
-    // Use system UI faces when available, keeping egui's bundled fallbacks.
+    // Static subsets keep the same text metrics in Windows and portable builds.
+    // Keep egui's fonts and Phosphor as fallbacks for other scripts and symbols.
+    for (name, bytes) in [
+        (
+            "Inter",
+            include_bytes!("../../assets/fonts/Inter-Regular.ttf").as_slice(),
+        ),
+        (
+            "Inter SemiBold",
+            include_bytes!("../../assets/fonts/Inter-SemiBold.ttf").as_slice(),
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), FontData::from_static(bytes).into());
+    }
+    let normal = fonts.families.get_mut(&FontFamily::Proportional).unwrap();
+    normal.insert(0, "Inter".into());
+    // Retain the Windows UI font's coverage outside our Inter subsets.
     if let Some(dir) = std::env::var_os("WINDIR") {
-        let folder = std::path::PathBuf::from(dir).join("Fonts");
-        for (name, file) in [("regular", "segoeui.ttf"), ("bold", "segoeuib.ttf")] {
-            if let Ok(data) = std::fs::read(folder.join(file)) {
-                fonts
-                    .font_data
-                    .insert(name.into(), FontData::from_owned(data).into());
-                if name == "bold" {
-                    bold_faces.insert(0, name.into());
-                } else {
-                    fonts
-                        .families
-                        .get_mut(&FontFamily::Proportional)
-                        .unwrap()
-                        .insert(0, name.into());
-                }
-            }
+        let path = std::path::PathBuf::from(dir).join("Fonts/segoeui.ttf");
+        if let Ok(data) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("Segoe UI".into(), FontData::from_owned(data).into());
+            normal.insert(1, "Segoe UI".into());
         }
     }
-    fonts
-        .families
-        .insert(FontFamily::Name("bold".into()), bold_faces);
+    let mut bold = normal.clone();
+    bold.insert(0, "Inter SemiBold".into());
+    fonts.families.insert(FontFamily::Name("bold".into()), bold);
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = vec2(8., 8.);
@@ -112,51 +121,6 @@ fn bold(text: impl Into<String>, size: f32) -> RichText {
 
 fn small(text: impl Into<String>) -> RichText {
     RichText::new(text).size(13.).weak()
-}
-fn button(ui: &mut Ui, text: impl Into<String>) -> Response {
-    ui.add(
-        Button::new(text.into())
-            .min_size(vec2(0., 34.))
-            .corner_radius(8),
-    )
-}
-fn primary(ui: &mut Ui, text: impl Into<String>) -> Response {
-    let colors = palette(ui.ctx());
-    ui.add(
-        Button::new(RichText::new(text).color(colors.on_fill))
-            .fill(colors.fill)
-            .min_size(vec2(0., 35.))
-            .corner_radius(8),
-    )
-}
-fn destructive(ui: &mut Ui, text: &str, colors: Palette) -> Response {
-    let ink = if colors.dark {
-        colors.panel
-    } else {
-        Color32::WHITE
-    };
-    ui.add(
-        Button::new(RichText::new(text).color(ink))
-            .fill(colors.red)
-            .corner_radius(8)
-            .min_size(vec2(0., 34.)),
-    )
-}
-fn tool(ui: &mut Ui, glyph: &str, hint: &str, color: Color32) -> Response {
-    ui.add(
-        Button::new(RichText::new(glyph).size(20.).color(color))
-            .frame(false)
-            .min_size(vec2(30., 32.)),
-    )
-    .on_hover_text(hint)
-}
-fn star(ui: &mut Ui, on: bool) -> Response {
-    let colors = palette(ui.ctx());
-    if on {
-        tool(ui, "★", "Убрать из важных", colors.gold)
-    } else {
-        tool(ui, icon::STAR, "Отметить важной", colors.muted)
-    }
 }
 
 fn border(colors: Palette) -> Frame {
@@ -260,7 +224,7 @@ pub fn render(app: &mut App, ctx: &Context) {
                 {
                     app.confirm = None;
                 }
-                if destructive(ui, action, colors).clicked() {
+                if destructive(ui, action).clicked() {
                     app.confirm_action(ctx, confirm);
                 }
             });
@@ -281,14 +245,4 @@ fn popup_frame(ctx: &Context, colors: Palette) -> Frame {
         .stroke(Stroke::new(1_f32, colors.line))
         .corner_radius(16)
         .inner_margin(Margin::symmetric(18, 12))
-}
-
-fn keycap(ui: &mut Ui, label: &str, colors: Palette) -> Response {
-    ui.add(
-        Button::new(RichText::new(label).size(12.).color(colors.muted))
-            .stroke(Stroke::new(1_f32, colors.line))
-            .fill(colors.list)
-            .min_size(vec2(0., 24.))
-            .corner_radius(6),
-    )
 }

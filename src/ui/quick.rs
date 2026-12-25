@@ -130,13 +130,10 @@ impl Quick {
                             self.draft.starred = !self.draft.starred;
                         }
                         if self.confirm_clear {
-                            if ui.small_button("Отмена").clicked() {
+                            if compact_button(ui, "Отмена").clicked() {
                                 self.confirm_clear = false;
                             }
-                            if ui
-                                .small_button(RichText::new("Очистить").color(colors.red))
-                                .clicked()
-                            {
+                            if compact_danger(ui, "Очистить").clicked() {
                                 self.draft = Draft::default();
                                 self.tags.clear();
                                 self.error = None;
@@ -212,7 +209,7 @@ impl Quick {
                             .inner
                             .clicked();
                         submit |= ui
-                            .add_enabled_ui(valid, |ui| keycap(ui, "Ctrl + Enter", colors))
+                            .add_enabled_ui(valid, |ui| keycap(ui, "Ctrl + Enter"))
                             .inner
                             .clicked();
                     });

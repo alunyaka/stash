@@ -189,7 +189,16 @@ impl Menu {
                     }
                     let selected = i == self.selected;
                     if selected || hover {
-                        p.rect_filled(row, 5, if selected { colors.tint } else { colors.hover });
+                        let fill = if hover {
+                            super::theme::mix(
+                                colors.panel,
+                                colors.accent,
+                                if selected { 23 } else { 14 },
+                            )
+                        } else {
+                            colors.tint
+                        };
+                        p.rect_filled(row, 6, fill);
                     }
                     p.with_clip_rect(row.shrink(3.)).text(
                         row.left_center() + vec2(8., 0.),
@@ -287,7 +296,7 @@ pub(super) fn body(
             .frame(false)
             .min_size(vec2(ui.available_width(), height))
             .desired_rows(3)
-            .hint_text(hint)
+            .hint_text(RichText::new(hint).color(palette(ui.ctx()).muted))
             .desired_width(f32::INFINITY)
             .show(ui)
     })
@@ -304,7 +313,7 @@ pub(super) fn tags(
         TextEdit::singleline(buffer)
             .id(id)
             .frame(false)
-            .hint_text("Теги через пробел")
+            .hint_text(RichText::new("Теги через пробел").color(palette(ui.ctx()).muted))
             .font(FontId::proportional(14.))
             .desired_width(width - 8.)
             .min_size(vec2(width, 30.))

@@ -184,7 +184,7 @@ pub(super) fn delete(app: &mut App, ctx: &Context, plan: TagMove) {
                 vec2(ui.available_width(), 35.),
                 Layout::right_to_left(Align::Center),
                 |ui| {
-                    apply = destructive(ui, "Удалить тег", colors).clicked();
+                    apply = destructive(ui, "Удалить тег").clicked();
                     cancel = button(ui, "Отмена").clicked();
                 },
             );

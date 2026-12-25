@@ -11,7 +11,7 @@ pub const MAX_DEPTH: usize = 24;
 
 /// Byte ranges exclude the leading '#' and trailing punctuation. Keep all
 /// occurrences and their original spelling until the caller chooses to dedupe.
-pub(crate) fn occurrences(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+pub fn occurrences(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     let mut ignored = protected(text).peekable();
     text.match_indices('#').filter_map(move |(index, _)| {
         while ignored.peek().is_some_and(|r| r.end <= index) {
