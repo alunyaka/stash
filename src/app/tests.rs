@@ -907,6 +907,101 @@ fn batch_select_all_is_limited_to_loaded_results_and_clears_on_filter_change() {
     assert!(s.app.selection.is_none());
 }
 
+fn range_session() -> Session {
+    let mut s = tag_session();
+    for n in 1..=5 {
+        insert_note(&mut s, &format!("Кадр {n}"), vec![]);
+    }
+    click_label(&mut s, "Без тегов");
+    s
+}
+
+fn assert_checked(s: &Session, indices: &[usize]) {
+    let expected = indices.iter().map(|&i| s.app.rows[i].id).collect();
+    assert_eq!(s.app.selection, Some(expected));
+}
+
+#[test]
+fn range_shift_reuses_the_first_click_when_shrinking_or_reversing() {
+    let mut s = range_session();
+    click_card(&mut s, 2, "open", Modifiers::NONE);
+    assert!(s.app.page == Page::Detail && s.app.selection.is_none());
+    click_card(&mut s, 4, "open", Modifiers::SHIFT);
+    assert_checked(&s, &[2, 3, 4]);
+    click_card(&mut s, 3, "open", Modifiers::SHIFT);
+    assert_checked(&s, &[2, 3]);
+    click_card(&mut s, 0, "open", Modifiers::SHIFT);
+    assert_checked(&s, &[0, 1, 2]);
+    click_card(&mut s, 2, "open", Modifiers::SHIFT);
+    assert_checked(&s, &[2]);
+}
+
+#[test]
+fn range_ctrl_shift_on_checkboxes_adds_to_disjoint_checks() {
+    let mut s = range_session();
+    click_label(&mut s, "Выбрать");
+    click_card(&mut s, 4, "check-note", Modifiers::NONE);
+    click_card(&mut s, 2, "check-note", Modifiers::NONE);
+    click_card(&mut s, 0, "check-note", CTRL | Modifiers::SHIFT);
+    assert_checked(&s, &[0, 1, 2, 4]);
+    click_card(&mut s, 1, "check-note", Modifiers::SHIFT);
+    assert_checked(&s, &[1, 2]);
+}
+
+#[test]
+fn range_drag_from_the_middle_tags_only_the_selected_rows() {
+    let mut s = range_session();
+    click_card(&mut s, 1, "open", Modifiers::NONE);
+    click_card(&mut s, 3, "open", Modifiers::SHIFT);
+    let expected: HashSet<_> = s.app.rows[1..=3].iter().map(|row| row.id).collect();
+    assert_eq!(s.app.selection.as_ref(), Some(&expected));
+    let middle = card_pos(&s, 2, "open");
+    drag_to(&mut s, middle, egui::pos2(68., FIRST_TAG_Y), false);
+    assert_eq!(s.app.catalog.untagged, 2);
+    assert_checked(&s, &[]);
+    assert!(s.app.filter == Filter::Untagged && s.app.errors.is_empty());
+    click_label(&mut s, "Все записи");
+    let tagged: HashSet<_> = s
+        .app
+        .rows
+        .iter()
+        .filter(|note| note.manual_tags() == ["блог"])
+        .map(|note| note.id)
+        .collect();
+    assert_eq!(tagged, expected);
+}
+
+#[test]
+fn range_anchor_follows_ids_on_load_more_and_refresh_but_resets_on_filter_change() {
+    let mut s = range_session();
+    s.app.limit = 2;
+    s.app.refresh();
+    s.frame(RawInput::default());
+    click_card(&mut s, 1, "open", Modifiers::NONE);
+    click_card(&mut s, 0, "open", Modifiers::SHIFT);
+    click_label(&mut s, "Показать ещё");
+    insert_note(&mut s, "Новая запись", vec![]);
+    // Read card coordinates after the shifted list has completed layout.
+    s.frame(RawInput::default());
+    s.frame(RawInput::default());
+    assert_checked(&s, &[1, 2]);
+    click_card(&mut s, 5, "open", Modifiers::SHIFT);
+    assert_checked(&s, &[2, 3, 4, 5]);
+    click_label(&mut s, "Все записи");
+    assert!(s.app.selection.is_none());
+    s.key(Modifiers::NONE, Key::ArrowDown);
+    let pos = card_pos(&s, 3, "open");
+    s.event(Event::PointerMoved(pos));
+    s.event(Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::SHIFT,
+    });
+    s.event(primary_button(pos, false));
+    assert_checked(&s, &[1, 2, 3]);
+}
+
 #[test]
 fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
     use egui::pos2;

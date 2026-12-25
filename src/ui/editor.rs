@@ -521,7 +521,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                 app.edit_tags = !app.edit_tags;
                                 app.detail_tags = app.rows[idx].manual_tags().join(" ");
                                 if app.edit_tags {
-                                    app.selection = None;
+                                    app.end_selection();
                                     ctx.memory_mut(|m| {
                                         m.request_focus(Id::new(("entry_tags", app.rows[idx].id)))
                                     });

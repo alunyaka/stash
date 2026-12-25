@@ -76,6 +76,8 @@ pub struct App {
     pub selected: usize,
     // The reader has one current row. Checkmarks follow entry IDs independently.
     pub selection: Option<HashSet<i64>>,
+    // Shift moves the reader to the other end. Keep the starting note by ID.
+    pub(crate) range_anchor: Option<i64>,
     pub query: String,
     pub filter: Filter,
     pub include_nested: bool,
@@ -129,6 +131,7 @@ impl App {
             rows: vec![],
             selected: 0,
             selection: None,
+            range_anchor: None,
             query: String::new(),
             filter: Filter::All,
             include_nested: true,
@@ -271,6 +274,9 @@ impl App {
                             .collect(),
                     );
                 }
+                self.range_anchor = self
+                    .range_anchor
+                    .filter(|id| rows.iter().any(|e| e.id == *id));
                 self.rows = rows;
             }
             Err(e) => self.error(e),
@@ -318,7 +324,7 @@ impl App {
         if !self.filtering_parent() {
             self.include_nested = true;
         }
-        self.selection = None;
+        self.end_selection();
         // Reveal a selected subtag even when it was chosen outside the sidebar.
         for path in self
             .query
@@ -352,7 +358,7 @@ impl App {
         self.edit_tags = false;
         self.raw_view = false;
         if page == Page::Compose {
-            self.selection = None;
+            self.end_selection();
         }
         self.page = page;
         self.focus = true;
@@ -471,20 +477,50 @@ impl App {
         }
     }
 
-    pub(crate) fn toggle_note(&mut self, index: usize) {
-        if self.editing() || self.edit_tags {
+    pub(crate) fn end_selection(&mut self) {
+        self.selection = None;
+        self.range_anchor = None;
+    }
+
+    pub(crate) fn click_note(&mut self, index: usize, modifiers: Modifiers) {
+        if self.editing() {
+            return;
+        }
+        let additive = modifiers.ctrl || modifiers.command;
+        if !modifiers.shift && !additive && self.selection.is_none() {
+            self.selected = index;
+            self.navigate(Page::Detail);
+            return;
+        }
+        if self.edit_tags {
             return;
         }
         if self.page == Page::Compose {
             self.navigate(Page::List);
         }
-        let id = self.rows[index].id;
         let checked = self.selection.get_or_insert_with(HashSet::new);
-        if !checked.remove(&id) {
-            checked.insert(id);
-            self.selected = index;
-            self.previews.clear();
+        if modifiers.shift {
+            // Use display order, including both endpoints, even in filtered lists.
+            let start = self
+                .range_anchor
+                .and_then(|id| self.rows.iter().position(|row| row.id == id))
+                .unwrap_or(self.selected);
+            self.range_anchor = Some(self.rows[start].id);
+            if !additive {
+                checked.clear();
+            }
+            let range = start.min(index)..=start.max(index);
+            checked.extend(self.rows[range].iter().map(|row| row.id));
+        } else {
+            let id = self.rows[index].id;
+            self.range_anchor = Some(id);
+            if !checked.insert(id) {
+                checked.remove(&id);
+                return;
+            }
         }
+        self.selected = index;
+        self.previews.clear();
     }
 
     pub(crate) fn add_tag_to_entries(&mut self, ids: &[i64], path: &str) {
@@ -619,7 +655,7 @@ impl App {
         } else if self.edit_tags {
             self.edit_tags = false;
         } else if self.selection.is_some() {
-            self.selection = None;
+            self.end_selection();
         } else if self.page != Page::List {
             self.navigate(Page::List);
         } else if self.tray {
@@ -910,10 +946,12 @@ impl App {
                 if self.selected + 1 == self.rows.len() && self.more {
                     self.load_more();
                 }
+                self.range_anchor = None;
                 self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1));
                 self.previews.clear();
                 self.scroll = true;
             } else if key(Key::ArrowUp) {
+                self.range_anchor = None;
                 self.selected = self.selected.saturating_sub(1);
                 self.previews.clear();
                 self.scroll = true;

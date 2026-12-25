@@ -180,11 +180,19 @@ pub fn render(app: &mut App, ctx: &Context) {
         editor::detail(app, ctx);
     }
     if app.help {
-        let response = Modal::new(Id::new("help")).show(ctx, |ui| {
-            ui.set_width(350.);
+        // Keep the shortcut list and Close button visible at the 420 pt minimum.
+        let compact = ctx.screen_rect().height() < 520.;
+        let frame = border(colors)
+            .corner_radius(14)
+            .inner_margin(if compact { 12 } else { 20 });
+        let response = Modal::new(Id::new("help")).frame(frame).show(ctx, |ui| {
+            ui.set_width(480.);
+            if compact {
+                ui.spacing_mut().item_spacing.y = 4.;
+            }
             ui.heading("Горячие клавиши");
             ui.add_space(6.);
-            Grid::new("shortcuts").spacing([28., 12.]).show(ui, |ui| {
+            Grid::new("shortcuts").spacing([28., if compact { 4. } else { 12. }]).show(ui, |ui| {
                 for (keys, action) in [
                     ("Ctrl + Alt + Space", "Быстрая запись"),
                     ("Ctrl + Alt + C", "Скопировать и сохранить"),
@@ -193,7 +201,9 @@ pub fn render(app: &mut App, ctx: &Context) {
                     ("Ctrl + E", "Редактировать запись"),
                     ("Ctrl + 0", "Оформление"),
                     ("Ctrl + Enter", "Сохранить"),
-                    ("Ctrl + щелчок", "Отметить запись или снять отметку"),
+                    ("Ctrl + щелчок", "Поставить или снять отметку"),
+                    ("Shift + щелчок", "Выделить диапазон"),
+                    ("Ctrl + Shift + щелчок", "Добавить диапазон к выбору"),
                     ("Esc", "Отменить выбор или вернуться назад"),
                 ] { ui.monospace(keys); ui.label(action); ui.end_row(); }
             });

@@ -400,6 +400,7 @@ fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
             hint,
         );
         if mark.clicked() {
+            app.range_anchor = None;
             if all {
                 ids.clear();
             } else {
@@ -425,7 +426,7 @@ fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
     let hint = if selecting {
         "Завершить выбор · Esc"
     } else {
-        "Отметить несколько записей · Ctrl + щелчок"
+        "Ctrl + щелчок — отметить запись\nShift + щелчок — выделить диапазон"
     };
     if button
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -433,7 +434,7 @@ fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
         .clicked()
     {
         if selecting {
-            app.selection = None;
+            app.end_selection();
         } else {
             if app.page == Page::Compose {
                 app.navigate(Page::List);
@@ -444,25 +445,35 @@ fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
     }
 }
 
-// Windows can deliver Ctrl-up before mouse-up, even within the same frame.
-// Keep the modifier from the button event without changing anything on a drag.
-fn selection_modifier(ctx: &Context) -> bool {
+// A modifier can be released before mouse-up, even within the same frame.
+// Only apply the captured keys on a click, never at the start of a drag.
+fn selection_modifiers(ctx: &Context) -> Modifiers {
     let key = Id::new("select-on-click");
-    let (pressed, released, ctrl) = ctx.input(|i| {
-        let ctrl = i.modifiers.ctrl || i.modifiers.command || i.events.iter().any(|event| {
-            matches!(event, Event::PointerButton { button: PointerButton::Primary, modifiers, .. }
-                if modifiers.ctrl || modifiers.command)
-        });
+    let (pressed, released, mut keys) = ctx.input(|i| {
+        let mut keys = i.modifiers;
+        for event in &i.events {
+            if let Event::PointerButton {
+                button: PointerButton::Primary,
+                modifiers,
+                ..
+            } = event
+            {
+                keys |= *modifiers;
+            }
+        }
         (
             i.pointer.primary_pressed(),
             i.pointer.primary_released(),
-            ctrl,
+            keys,
         )
     });
     if pressed {
-        ctx.data_mut(|d| d.insert_temp(key, ctrl));
+        ctx.data_mut(|d| d.insert_temp(key, keys));
     }
-    ctrl || (released && ctx.data(|d| d.get_temp(key).unwrap_or(false)))
+    if released {
+        keys |= ctx.data_mut(|d| d.remove_temp::<Modifiers>(key).unwrap_or_default());
+    }
+    keys
 }
 
 pub fn show(app: &mut App, ctx: &Context) {
@@ -545,7 +556,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                         selection_bar(app, ui, colors);
                     });
                 });
-            let toggle = selection_modifier(ctx);
+            let modifiers = selection_modifiers(ctx);
             let mut star_index = None;
             let mut open = None;
             ScrollArea::vertical()
@@ -609,12 +620,7 @@ pub fn show(app: &mut App, ctx: &Context) {
             if let Some(i) = star_index {
                 app.star(i);
             } else if let Some(i) = open {
-                if app.selection.is_some() || toggle {
-                    app.toggle_note(i);
-                } else {
-                    app.selected = i;
-                    app.navigate(Page::Detail);
-                }
+                app.click_note(i, modifiers);
                 ctx.memory_mut(|m| m.surrender_focus(Id::new("query")));
             }
         });
