@@ -1,4 +1,6 @@
-//! Local SQLite store. Only explicit insertions read or copy user files.
+//! Local SQLite store. External files are imported only on explicit insertion.
+
+mod relocation;
 
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, params_from_iter, types::Value, Connection};
@@ -24,6 +26,21 @@ pub struct Draft {
     pub tags: Vec<String>,
     pub starred: bool,
     pub files: Vec<Incoming>,
+}
+
+impl Draft {
+    pub fn rebase_files(&mut self, old: &Path, new: &Path) {
+        for input in &mut self.files {
+            if let Incoming::File(path) = input {
+                if let Ok(relative) = path.strip_prefix(old.join("attachments")) {
+                    let moved = new.join("attachments").join(relative);
+                    if moved.is_file() {
+                        *path = moved;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -56,10 +73,28 @@ pub struct Store {
 }
 
 impl Store {
+    pub fn root(&self) -> &Path {
+        self.attachments.parent().expect("attachments has a parent")
+    }
+
+    pub fn open_profile(location: &crate::location::Location) -> Result<Self> {
+        // Never create a fresh DB if a selected disk disappears during startup.
+        if let Some(root) = location.selected()? {
+            return Self::open_existing(&root)
+                .with_context(|| format!("Не удалось открыть хранилище {}", root.display()));
+        }
+        Self::open(location.default_dir())
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
+        let path = root.join("stash.sqlite3");
+        if path.try_exists()? {
+            return Self::open_existing(root)
+                .with_context(|| format!("Не удалось открыть хранилище {}", root.display()));
+        }
         let attachments = std::path::absolute(root)?.join("attachments");
         fs::create_dir_all(&attachments)?;
-        let db = Connection::open(root.join("stash.sqlite3"))?;
+        let db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS entries (
@@ -80,6 +115,27 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS pending_removal (folder TEXT PRIMARY KEY NOT NULL);",
         )?;
+        Ok(Self { db, attachments })
+    }
+
+    fn open_existing(root: &Path) -> Result<Self> {
+        let attachments = std::path::absolute(root)?.join("attachments");
+        ensure!(
+            attachments.is_dir(),
+            "Не найдена папка вложений {}",
+            attachments.display()
+        );
+        let db = Connection::open_with_flags(
+            root.join("stash.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // An empty or unrelated SQLite file must not become a new library.
+        db.prepare(
+            "SELECT e.id, e.folder, c.body, f.name FROM entries e
+             JOIN content c ON e.id=c.rowid JOIN files f ON f.entry_id=e.id LIMIT 0",
+        )
+        .context("Файл не содержит базу данных Stash")?;
         let store = Self { db, attachments };
         store.retry_removals()?;
         Ok(store)

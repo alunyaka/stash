@@ -3,7 +3,13 @@ use crate::{
     ui,
 };
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
-use std::time::{Duration, Instant};
+use stash::location::Location;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum Page {
@@ -22,7 +28,11 @@ pub enum Confirm {
 const PAGE_SIZE: usize = 100;
 
 pub struct App {
-    db: Store,
+    db: Arc<Mutex<Store>>,
+    location: Location,
+    root: PathBuf,
+    move_job: Option<JoinHandle<anyhow::Result<Option<String>>>>,
+    pub settings: ui::Settings,
     pub page: Page,
     pub rows: Vec<Entry>,
     pub selected: usize,
@@ -54,12 +64,16 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, db: Store) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, db: Store, location: Location) -> Self {
         ui::setup(&cc.egui_ctx);
         #[cfg(windows)]
         let hwnd = crate::desktop::hwnd(cc);
         let mut app = Self {
-            db,
+            root: db.root().to_owned(),
+            db: Arc::new(Mutex::new(db)),
+            location,
+            settings: ui::Settings::default(),
+            move_job: None,
             page: Page::List,
             rows: vec![],
             selected: 0,
@@ -116,7 +130,8 @@ impl App {
     }
 
     fn changed(&mut self) {
-        match self.db.catalog() {
+        let result = self.db.lock().unwrap().catalog();
+        match result {
             Ok(catalog) => self.catalog = catalog,
             Err(e) => self.error(e),
         }
@@ -125,10 +140,12 @@ impl App {
 
     pub fn refresh(&mut self) {
         let selected_id = self.rows.get(self.selected).map(|e| e.id);
-        match self
+        let result = self
             .db
-            .search(&self.query, self.starred_only, self.limit + 1)
-        {
+            .lock()
+            .unwrap()
+            .search(&self.query, self.starred_only, self.limit + 1);
+        match result {
             Ok(mut rows) => {
                 self.more = rows.len() > self.limit;
                 rows.truncate(self.limit);
@@ -183,7 +200,8 @@ impl App {
 
     pub fn star(&mut self, index: usize) {
         let item = &self.rows[index];
-        match self.db.set_starred(item.id, !item.starred) {
+        let result = self.db.lock().unwrap().set_starred(item.id, !item.starred);
+        match result {
             Ok(()) => self.changed(),
             Err(err) => self.error(err),
         }
@@ -191,7 +209,12 @@ impl App {
 
     pub fn update_tags(&mut self) {
         let id = self.rows[self.selected].id;
-        match self.db.set_tags(id, &parse_tags(&self.detail_tags)) {
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .set_tags(id, &parse_tags(&self.detail_tags));
+        match result {
             Ok(()) => {
                 self.edit_tags = false;
                 self.changed();
@@ -215,7 +238,8 @@ impl App {
 
     pub fn save(&mut self, ctx: &Context) {
         self.draft.tags = parse_tags(&self.draft_tags);
-        match self.db.insert(&self.draft) {
+        let result = self.db.lock().unwrap().insert(&self.draft);
+        match result {
             Ok(_) => {
                 self.reset_draft(ctx);
                 self.query.clear();
@@ -281,7 +305,8 @@ impl App {
                 if self.page == Page::Compose || self.rows.is_empty() {
                     return;
                 }
-                match self.db.delete(self.rows[self.selected].id) {
+                let result = self.db.lock().unwrap().delete(self.rows[self.selected].id);
+                match result {
                     Ok(()) => {
                         self.navigate(Page::List);
                         self.thumbnails.clear();
@@ -303,6 +328,7 @@ impl App {
 
     #[cfg(windows)]
     fn show(&mut self, ctx: &Context, page: Page) {
+        self.settings = ui::Settings::default();
         self.navigate(page);
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -325,7 +351,7 @@ impl App {
                 }
                 Action::Capture(data) => {
                     let result = data.and_then(|draft| {
-                        self.db.insert(&draft).map_err(|_| {
+                        self.db.lock().unwrap().insert(&draft).map_err(|_| {
                             "Не удалось сохранить запись. Проверьте место на диске.".to_owned()
                         })
                     });
@@ -367,7 +393,83 @@ impl App {
         }
     }
 
+    pub fn storage_path(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings = ui::Settings {
+            open: true,
+            ..Default::default()
+        };
+        self.focus = false;
+    }
+
+    pub fn moving(&self) -> bool {
+        self.move_job.is_some()
+    }
+
+    pub fn start_move(&mut self) {
+        if self.moving() {
+            return;
+        }
+        let Some(target) = self.settings.destination.take() else {
+            return;
+        };
+        let db = self.db.clone();
+        let location = self.location.clone();
+        self.settings.error = None;
+        match thread::Builder::new()
+            .name("stash-move".into())
+            .spawn(move || db.lock().unwrap().move_to(&location, &target))
+        {
+            Ok(job) => self.move_job = Some(job),
+            Err(err) => self.settings.error = Some(format!("Не удалось начать перенос. {err}")),
+        }
+    }
+
+    fn poll_move(&mut self) {
+        if !self.move_job.as_ref().is_some_and(JoinHandle::is_finished) {
+            return;
+        }
+        let job = self.move_job.take().unwrap();
+        let result = job.join().unwrap_or_else(|_| {
+            // A worker panic must not take the editor and its unsaved drafts with it.
+            self.db.clear_poison();
+            if self.db.lock().unwrap().root() == self.root {
+                Err(anyhow::anyhow!("Не удалось завершить перенос."))
+            } else {
+                Ok(Some(
+                    "Путь изменён. Проверьте оставшиеся файлы в прежней папке.".to_owned(),
+                ))
+            }
+        });
+        match result {
+            Err(err) => {
+                self.settings.error = Some(format!("Данные остались в прежней папке. {err:#}"))
+            }
+            Ok(warning) => {
+                let new_root = self.db.lock().unwrap().root().to_owned();
+                // A file pasted from our own library may still be in a draft.
+                self.draft.rebase_files(&self.root, &new_root);
+                self.quick.rebase_files(&self.root, &new_root);
+                self.root = new_root;
+                self.settings = ui::Settings::default();
+                self.previews.clear();
+                self.thumbnails.clear();
+                self.changed();
+                self.say("Хранилище перенесено");
+                if let Some(warning) = warning {
+                    self.error(warning);
+                }
+            }
+        }
+    }
+
     fn keyboard(&mut self, ctx: &Context) {
+        if self.settings.open {
+            return;
+        }
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, k));
         if key(Key::Escape) {
@@ -415,7 +517,20 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.poll_move();
+        if self.moving() {
+            // Keep the modal responsive without blocking on the worker. Tray actions,
+            // including captures, stay queued until we know which store is active.
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            ui::render(self, ctx);
+            ui::settings_window(self, ctx);
+            ctx.request_repaint_after(Duration::from_millis(80));
+            return;
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.settings = ui::Settings::default();
             if self.tray {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide(ctx);
@@ -426,7 +541,7 @@ impl eframe::App for App {
         }
         #[cfg(windows)]
         self.shell_events(ctx);
-        if self.confirm.is_none() {
+        if self.confirm.is_none() && !self.settings.open {
             let files = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -438,13 +553,21 @@ impl eframe::App for App {
         }
         self.keyboard(ctx);
         ui::render(self, ctx);
-        if ui::quick_window(&mut self.quick, &mut self.db, ctx) {
+        ui::settings_window(self, ctx);
+        if self.moving() {
+            self.quick.dismiss(ctx);
+            ctx.request_repaint();
+        } else if ui::quick_window(&mut self.quick, &mut self.db.lock().unwrap(), ctx) {
             self.changed();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         #[cfg(windows)]
         crate::desktop::editor_window(
-            if self.page == Page::Compose && self.confirm.is_none() && !self.help {
+            if self.page == Page::Compose
+                && self.confirm.is_none()
+                && !self.help
+                && !self.settings.open
+            {
                 self.hwnd
             } else {
                 0

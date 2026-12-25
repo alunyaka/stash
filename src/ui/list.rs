@@ -135,7 +135,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         let mut tag = None;
         ScrollArea::vertical()
             .id_salt("tags")
-            .max_height((ui.available_height() - 52.).max(20.))
+            .max_height((ui.available_height() - 92.).max(20.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if app.catalog.tags.is_empty() {
@@ -169,33 +169,45 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         }
     }
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
-        let p = ui.painter();
-        let center = if narrow {
-            r.center()
-        } else {
-            r.left_center() + vec2(19., 0.)
-        };
-        p.text(
-            center,
-            Align2::CENTER_CENTER,
-            icon::KEYBOARD,
-            FontId::proportional(21.),
-            SILVER,
-        );
-        if !narrow {
-            p.text(
-                r.left_center() + vec2(37., 0.),
-                Align2::LEFT_CENTER,
-                "Горячие клавиши",
-                FontId::proportional(13.),
-                SILVER,
-            );
-        }
-        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        if sidebar_action(ui, icon::KEYBOARD, "Горячие клавиши", narrow) {
             app.help = true;
         }
+        if sidebar_action(ui, icon::GEAR, "Настройки", narrow) {
+            app.open_settings();
+        }
     });
+}
+
+fn sidebar_action(ui: &mut Ui, glyph: &str, title: &str, narrow: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(r, 7, Color32::from_gray(60));
+    }
+    let center = if narrow {
+        r.center()
+    } else {
+        r.left_center() + vec2(19., 0.)
+    };
+    p.text(
+        center,
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(21.),
+        SILVER,
+    );
+    if !narrow {
+        p.text(
+            r.left_center() + vec2(37., 0.),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(13.),
+            SILVER,
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(title)
+        .clicked()
 }
 
 pub fn show(app: &mut App, ctx: &Context) {

@@ -10,26 +10,16 @@ mod shell;
 mod ui;
 
 use eframe::egui;
+use stash::location::Location;
 use stash::store;
-use std::path::PathBuf;
-
-fn data_dir() -> anyhow::Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("STASH_DIR").filter(|s| !s.is_empty()) {
-        return Ok(PathBuf::from(dir));
-    }
-    #[cfg(windows)]
-    let dir = std::env::var_os("LOCALAPPDATA").map(|s| PathBuf::from(s).join("Stash"));
-    #[cfg(not(windows))]
-    let dir = std::env::var_os("HOME").map(|s| PathBuf::from(s).join(".local/share/stash"));
-    dir.ok_or_else(|| anyhow::anyhow!("Укажите папку для данных в STASH_DIR"))
-}
 
 fn run() -> anyhow::Result<()> {
     #[cfg(windows)]
     if shell::show_running_instance() {
         return Ok(());
     }
-    let db = store::Store::open(&data_dir()?)?;
+    let location = Location::from_env()?;
+    let db = store::Store::open_profile(&location)?;
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(ui::logo())
@@ -45,7 +35,7 @@ fn run() -> anyhow::Result<()> {
     eframe::run_native(
         "Stash",
         opts,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, db)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, db, location)))),
     )
     .map_err(|err| anyhow::anyhow!("{err}"))
 }

@@ -22,7 +22,11 @@ impl Session {
         let dir = tempfile::tempdir().unwrap();
         let ctx = Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let app = App::new(&cc, Store::open(dir.path()).unwrap());
+        let app = App::new(
+            &cc,
+            Store::open(dir.path()).unwrap(),
+            Location::new(dir.path()).unwrap(),
+        );
         let mut session = Self { app, ctx, dir };
         session.frame(RawInput::default());
         session
@@ -105,6 +109,8 @@ fn search_navigate_and_copy_selected_result() {
     for body in ["Ошибка сервера", "Ошибка клиента", "Успех"] {
         s.app
             .db
+            .lock()
+            .unwrap()
             .insert(&Draft {
                 body: body.into(),
                 ..Draft::default()
@@ -182,7 +188,7 @@ fn refreshing_the_library_preserves_the_open_note_and_main_draft() {
         tags: vec!["Работа".into()],
         ..Default::default()
     };
-    let first = s.app.db.insert(&entry).unwrap();
+    let first = s.app.db.lock().unwrap().insert(&entry).unwrap();
     s.app.changed();
     s.app.navigate(Page::Detail);
     let second = Draft {
@@ -191,7 +197,7 @@ fn refreshing_the_library_preserves_the_open_note_and_main_draft() {
         starred: true,
         ..Default::default()
     };
-    s.app.db.insert(&second).unwrap();
+    s.app.db.lock().unwrap().insert(&second).unwrap();
     s.app.changed();
     assert_eq!(s.app.rows[s.app.selected].id, first);
     assert_eq!(s.app.catalog.count, 2);
@@ -200,8 +206,67 @@ fn refreshing_the_library_preserves_the_open_note_and_main_draft() {
     assert_eq!(s.app.catalog.tags[0].1, 2);
     s.key(CTRL, Key::N);
     s.event(Event::Text("Отдельный черновик".into()));
-    s.app.db.insert(&entry).unwrap();
+    s.app.db.lock().unwrap().insert(&entry).unwrap();
     s.app.changed();
     assert!(s.app.page == Page::Compose);
     assert_eq!(s.app.draft.body, "Отдельный черновик");
+}
+
+#[test]
+fn settings_cancel_keeps_draft_and_never_starts_a_move() {
+    let mut s = Session::new();
+    s.key(CTRL, Key::N);
+    s.event(Event::Text("Черновик".into()));
+    s.app.open_settings();
+    let dest = tempfile::tempdir().unwrap();
+    s.app.settings.destination = Some(dest.path().to_owned());
+    s.frame(RawInput::default());
+    s.key(CTRL, Key::Enter);
+    assert!(s.app.rows.is_empty());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.settings.open && s.app.settings.destination.is_none());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(!s.app.settings.open && !s.app.moving());
+    assert_eq!(s.app.draft.body, "Черновик");
+    assert_eq!(dest.path().read_dir().unwrap().count(), 0);
+    assert!(s.app.page == Page::Compose);
+}
+
+#[test]
+fn background_move_updates_rows_and_preserves_search_selection_and_draft() {
+    let mut s = Session::new();
+    s.app.draft = Draft {
+        body: "Файл отчёта".into(),
+        files: vec![Incoming::Png(vec![1, 2, 3])],
+        ..Default::default()
+    };
+    s.app.save(&s.ctx);
+    let id = s.app.rows[0].id;
+    s.app.query = "фай".into();
+    s.app.draft = Draft {
+        body: "Черновик".into(),
+        files: vec![Incoming::File(s.app.rows[0].files[0].path.clone())],
+        ..Default::default()
+    };
+    s.app.open_settings();
+    let dest = tempfile::tempdir().unwrap();
+    s.app.settings.destination = Some(dest.path().to_owned());
+    s.app.start_move();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while s.app.moving() {
+        assert!(Instant::now() < deadline);
+        s.frame(RawInput::default());
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(s.app.settings.error.is_none(), "{:?}", s.app.settings.error);
+    assert!(!s.app.settings.open);
+    assert_eq!(s.app.storage_path(), dest.path());
+    assert_eq!(s.app.rows[s.app.selected].id, id);
+    assert_eq!(s.app.query, "фай");
+    assert!(s.app.rows[0].files[0].path.starts_with(dest.path()));
+    assert_eq!(s.app.draft.body, "Черновик");
+    s.app.save(&s.ctx);
+    assert_eq!(s.app.catalog.count, 2);
+    assert!(s.app.rows[0].files[0].path.is_file());
+    assert!(s.app.errors.is_empty());
 }

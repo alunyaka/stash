@@ -1,0 +1,192 @@
+//! A profile always keeps its storage pointer in its original directory.
+use anyhow::{ensure, Context, Result};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+const MAX_POINTER_BYTES: usize = 128 * 1024;
+
+fn valid_path(line: &str) -> bool {
+    Path::new(line).is_absolute() && !line.contains(['\0', '\n', '\r'])
+}
+
+#[derive(Debug, Clone)]
+pub struct Location {
+    default_dir: PathBuf,
+}
+
+impl Location {
+    pub fn from_env() -> Result<Self> {
+        if let Some(dir) = env::var_os("STASH_DIR").filter(|s| !s.is_empty()) {
+            return Self::new(Path::new(&dir));
+        }
+        #[cfg(windows)]
+        let (base, suffix) = ("LOCALAPPDATA", "Stash");
+        #[cfg(not(windows))]
+        let (base, suffix) = ("HOME", ".local/share/stash");
+        let dir = env::var_os(base)
+            .filter(|s| !s.is_empty())
+            .context("Укажите папку для данных в STASH_DIR")?;
+        Self::new(&Path::new(&dir).join(suffix))
+    }
+
+    pub fn new(default_dir: &Path) -> Result<Self> {
+        let default_dir = std::path::absolute(default_dir).with_context(|| {
+            format!(
+                "Не удалось определить путь к профилю {}",
+                default_dir.display()
+            )
+        })?;
+        Ok(Self { default_dir })
+    }
+
+    pub fn default_dir(&self) -> &Path {
+        &self.default_dir
+    }
+
+    fn pointer(&self) -> PathBuf {
+        self.default_dir.join("storage.txt")
+    }
+
+    pub fn resolve(&self) -> Result<PathBuf> {
+        Ok(self.selected()?.unwrap_or_else(|| self.default_dir.clone()))
+    }
+
+    /// Only a *missing* pointer means first run or an existing unmoved store.
+    /// An unavailable selected store must never silently become a new empty one.
+    pub(crate) fn selected(&self) -> Result<Option<PathBuf>> {
+        let pointer = self.pointer();
+        let metadata = match fs::symlink_metadata(&pointer) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => {
+                result.with_context(|| format!("Не удалось проверить {}", pointer.display()))?
+            }
+        };
+        ensure!(
+            metadata.is_file() && metadata.len() <= MAX_POINTER_BYTES as u64,
+            "Некорректный файл настроек {}",
+            pointer.display()
+        );
+        let data = fs::read_to_string(&pointer)
+            .with_context(|| format!("Не удалось прочитать {}", pointer.display()))?;
+        let line = data
+            .strip_suffix("\r\n")
+            .or_else(|| data.strip_suffix('\n'))
+            .unwrap_or(&data);
+        ensure!(
+            valid_path(line),
+            "В {} должен быть один абсолютный путь к хранилищу",
+            pointer.display()
+        );
+        let target = PathBuf::from(line);
+        check_store(&target)?;
+        Ok(Some(target))
+    }
+
+    /// Commit only after the destination has been populated. The temporary file
+    /// and storage.txt are on the same volume, including when moving back home.
+    pub fn save(&self, target: &Path) -> Result<()> {
+        let path = target
+            .to_str()
+            .filter(|s| valid_path(s) && s.len() < MAX_POINTER_BYTES)
+            .with_context(|| format!("Некорректный путь к хранилищу {}", target.display()))?;
+        check_store(target)?;
+        let pointer = self.pointer();
+        let write = || -> io::Result<()> {
+            fs::create_dir_all(&self.default_dir)?;
+            let mut file = NamedTempFile::new_in(&self.default_dir)?;
+            writeln!(file, "{path}")?;
+            file.as_file().sync_all()?;
+            file.persist(&pointer)?;
+            Ok(())
+        };
+        write().with_context(|| format!("Не удалось сохранить настройки в {}", pointer.display()))
+    }
+}
+
+fn check_store(target: &Path) -> Result<()> {
+    for folder in [target.to_owned(), target.join("attachments")] {
+        fs::read_dir(&folder).with_context(|| format!("Недоступна папка {}", folder.display()))?;
+    }
+    let db = target.join("stash.sqlite3");
+    let meta = fs::metadata(&db).with_context(|| format!("Недоступна база {}", db.display()))?;
+    ensure!(
+        meta.is_file() && meta.len() > 0,
+        "Повреждён файл базы {}",
+        db.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn populate(dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir.join("attachments"))?;
+        fs::write(dir.join("stash.sqlite3"), b"test data")?;
+        Ok(())
+    }
+
+    #[test]
+    fn remembers_changes_including_return_to_default() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let default = tmp.path().join("Профиль");
+        let profile = Location::new(&default)?;
+        assert_eq!(profile.resolve()?, default);
+        assert!(!default.exists());
+        let moved = tmp.path().join("Мои записи");
+        populate(&moved)?;
+        profile.save(&moved)?;
+        assert_eq!(Location::new(&default)?.resolve()?, moved);
+        assert_eq!(profile.default_dir(), default);
+
+        populate(&default)?;
+        profile.save(&default)?;
+        assert_eq!(Location::new(&default)?.resolve()?, default);
+        assert!(profile.pointer().is_file());
+        fs::remove_file(default.join("stash.sqlite3"))?;
+        assert!(profile.resolve().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_pointer_never_falls_back_to_default() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let profile = Location::new(tmp.path())?;
+        populate(tmp.path())?;
+        for bad in [b"".as_slice(), b"relative", b"\xff", b"/one\n/two"] {
+            fs::write(profile.pointer(), bad)?;
+            let err = profile.resolve().unwrap_err();
+            assert!(err.to_string().contains("storage.txt"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_change_preserves_pointer_and_missing_data_is_not_recreated() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let profile = Location::new(tmp.path())?;
+        let target = tmp.path().join("data");
+        populate(&target)?;
+        profile.save(&target)?;
+        let old = fs::read(profile.pointer())?;
+        assert!(profile.save(&tmp.path().join("missing")).is_err());
+        assert_eq!(fs::read(profile.pointer())?, old);
+        let files = target.join("attachments");
+        fs::remove_dir(&files)?;
+        assert!(profile
+            .resolve()
+            .unwrap_err()
+            .to_string()
+            .contains("attachments"));
+        assert!(!files.exists());
+        fs::remove_dir_all(&target)?;
+        assert!(profile.resolve().is_err());
+        assert!(!target.exists());
+        Ok(())
+    }
+}

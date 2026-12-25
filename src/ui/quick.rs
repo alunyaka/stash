@@ -19,6 +19,10 @@ pub struct Quick {
 }
 
 impl Quick {
+    pub fn rebase_files(&mut self, old: &std::path::Path, new: &std::path::Path) {
+        self.draft.rebase_files(old, new);
+    }
+
     pub fn has_draft(&self) -> bool {
         !self.draft.body.is_empty()
             || !self.draft.files.is_empty()

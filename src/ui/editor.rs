@@ -32,6 +32,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
     // Dispatch after the editor so a paste and save in one frame never lose text.
     let mut save = app.confirm.is_none()
         && !app.help
+        && !app.settings.open
         && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
     TopBottomPanel::top("composer")
         .frame(toolbar())
@@ -409,7 +410,9 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         ui.available_width() - 148.,
                     );
                     if button(ui, "Применить").clicked()
-                        || (response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                        || (!app.settings.open
+                            && response.lost_focus()
+                            && ui.input(|i| i.key_pressed(Key::Enter)))
                     {
                         app.update_tags();
                     }

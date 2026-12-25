@@ -2,12 +2,14 @@ mod editor;
 mod list;
 mod markdown;
 mod quick;
+mod settings;
 mod thumbnails;
 use crate::app::{App, Confirm, Page};
 pub use editor::Previews;
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
 pub use quick::{quick_window, Quick};
+pub use settings::{settings_window, Settings};
 use std::time::Instant;
 pub(crate) use thumbnails::Thumbnails;
 
