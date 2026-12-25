@@ -1,6 +1,6 @@
 use super::thumbnails::preview;
 use super::*;
-use crate::store::{Attachment, Incoming};
+use crate::store::{Attachment, Filter, Incoming};
 use std::{collections::HashMap, path::Path};
 
 pub type Previews = HashMap<usize, Option<TextureHandle>>;
@@ -399,8 +399,12 @@ fn empty(app: &mut App, ctx: &Context) {
             ui.add_space((ui.available_height() * 0.5 - 94.).max(0.));
             ui.vertical_centered(|ui| {
                 let searching = app.catalog.count != 0;
+                let sorted =
+                    searching && app.filter == Filter::Untagged && app.query.trim().is_empty();
                 ui.label(
-                    RichText::new(if searching {
+                    RichText::new(if sorted {
+                        icon::CHECK_CIRCLE
+                    } else if searching {
                         icon::MAGNIFYING_GLASS
                     } else {
                         icon::NOTE_PENCIL
@@ -409,7 +413,9 @@ fn empty(app: &mut App, ctx: &Context) {
                     .color(colors.accent),
                 );
                 ui.label(bold(
-                    if searching {
+                    if sorted {
+                        "У всех записей есть теги"
+                    } else if searching {
                         "Нет подходящих записей"
                     } else {
                         "Первая запись"
@@ -418,9 +424,7 @@ fn empty(app: &mut App, ctx: &Context) {
                 ));
                 if searching {
                     if button(ui, "Показать все записи").clicked() {
-                        app.query.clear();
-                        app.starred_only = false;
-                        app.filter_changed();
+                        app.select_filter(Filter::All);
                     }
                 } else {
                     ui.label(small("Перетащите файл сюда или нажмите Ctrl+Alt+Space."));

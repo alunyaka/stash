@@ -1,5 +1,5 @@
 use crate::{
-    store::{Catalog, Draft, Entry, Incoming, Store, TagMove},
+    store::{Catalog, Draft, Entry, Filter, Incoming, Store, TagMove},
     ui,
 };
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
@@ -75,7 +75,7 @@ pub struct App {
     pub rows: Vec<Entry>,
     pub selected: usize,
     pub query: String,
-    pub starred_only: bool,
+    pub filter: Filter,
     pub include_nested: bool,
     pub expanded_tags: HashSet<String>,
     pub reveal_tag: Option<String>,
@@ -127,7 +127,7 @@ impl App {
             rows: vec![],
             selected: 0,
             query: String::new(),
-            starred_only: false,
+            filter: Filter::All,
             include_nested: true,
             expanded_tags: HashSet::new(),
             reveal_tag: None,
@@ -236,9 +236,9 @@ impl App {
             return;
         }
         let selected_id = self.rows.get(self.selected).map(|e| e.id);
-        let result = self.db.lock().unwrap().search_tags(
+        let result = self.db.lock().unwrap().search_filtered(
             &self.query,
-            self.starred_only,
+            self.filter,
             self.limit + 1,
             self.include_nested,
         );
@@ -250,32 +250,51 @@ impl App {
                 if index.is_none() && self.page != Page::Compose {
                     self.navigate(Page::List);
                 }
-                self.selected = index.unwrap_or(0);
+                // Stay at the same position while sorting the untagged list.
+                let next = if self.filter == Filter::Untagged {
+                    self.selected.min(rows.len().saturating_sub(1))
+                } else {
+                    0
+                };
+                self.selected = index.unwrap_or(next);
                 self.rows = rows;
             }
             Err(e) => self.error(e),
         }
     }
 
+    pub fn select_filter(&mut self, filter: Filter) {
+        if self.editing() {
+            return;
+        }
+        self.query.clear();
+        self.filter = filter;
+        self.filter_changed();
+    }
+
     pub fn toggle_tag(&mut self, query: String) {
         if self.editing() {
             return;
         }
-        if self.query.trim().to_lowercase() == query.to_lowercase() {
+        if self.filter != Filter::Untagged
+            && self.query.trim().to_lowercase() == query.to_lowercase()
+        {
             self.query.clear();
         } else {
             self.query = query;
         }
-        self.starred_only = false;
+        self.filter = Filter::All;
         self.include_nested = true;
         self.filter_changed();
     }
 
     pub fn filtering_parent(&self) -> bool {
-        self.query
-            .split_whitespace()
-            .filter_map(|token| token.strip_prefix('#'))
-            .any(|path| self.catalog.is_parent(path))
+        self.filter != Filter::Untagged
+            && self
+                .query
+                .split_whitespace()
+                .filter_map(|token| token.strip_prefix('#'))
+                .any(|path| self.catalog.is_parent(path))
     }
 
     pub fn filter_changed(&mut self) {
@@ -479,7 +498,7 @@ impl App {
             Ok(_) => {
                 self.reset_draft(ctx);
                 self.query.clear();
-                self.starred_only = false;
+                self.filter = Filter::All;
                 self.limit = PAGE_SIZE;
                 self.navigate(Page::List);
                 self.changed();
@@ -493,7 +512,7 @@ impl App {
 
     fn open_result(&mut self, ctx: &Context, query: String, id: i64) {
         self.query = query;
-        self.starred_only = false;
+        self.filter = Filter::All;
         self.include_nested = true;
         self.filter_changed();
         if let Some(index) = self.rows.iter().position(|row| row.id == id) {
@@ -661,11 +680,7 @@ impl App {
                     self.finder.dismiss(ctx);
                     self.quick.dismiss(ctx);
                     self.show(ctx, Page::List);
-                    if !self.editing() {
-                        self.query.clear();
-                        self.starred_only = false;
-                        self.filter_changed();
-                    }
+                    self.select_filter(Filter::All);
                 }
                 Action::Capture(data) => {
                     let result = data.and_then(|draft| {

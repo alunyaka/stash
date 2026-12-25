@@ -486,9 +486,9 @@ fn finder_opens_the_requested_note_and_preserves_new_note_draft() {
     s.app.changed();
     s.key(CTRL, Key::N);
     s.event(Event::Text("Черновик".into()));
-    s.app.starred_only = true;
+    s.app.filter = Filter::Starred;
     s.app.open_result(&s.ctx, "#проект".into(), id);
-    assert!(s.app.page == Page::Detail && !s.app.starred_only);
+    assert!(s.app.page == Page::Detail && s.app.filter == Filter::All);
     assert_eq!(s.app.rows[s.app.selected].id, id);
     assert_eq!(s.app.draft.body, "Черновик");
     s.key(CTRL, Key::E);
@@ -564,7 +564,7 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
     .unwrap();
     drop(db);
     s.app.changed();
-    s.app.starred_only = true;
+    s.app.filter = Filter::Starred;
     s.app.query = "спис  #пЛАНЫ/май #важное".into();
     s.app.filter_changed();
     s.app.selected = 1;
@@ -578,7 +578,7 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
     s.app.confirm_action(&s.ctx, Confirm::MoveOrMergeTag(plan));
     assert!(s.app.errors.is_empty());
     assert_eq!(s.app.query, "спис  #Дом/сад/Планы/май #важное");
-    assert!(s.app.starred_only && s.app.page == Page::Detail);
+    assert!(s.app.filter == Filter::Starred && s.app.page == Page::Detail);
     assert_eq!(s.app.rows[s.app.selected].id, id);
     assert_eq!(s.app.rows[s.app.selected].body, "Список #Дом/сад/Планы/май");
     assert!(["дом", "дом/сад", "дом/сад/планы"]
@@ -588,6 +588,9 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
     assert_eq!(s.app.draft.body, "Неотправленная запись #планы");
 }
 
+// Sidebar coordinates shared by the drag and context-menu scenarios.
+const FIRST_TAG_Y: f32 = 250.;
+const SECOND_TAG_Y: f32 = FIRST_TAG_Y + 37.;
 fn tag_session() -> Session {
     let mut s = Session::new();
     let mut db = s.app.db.lock().unwrap();
@@ -625,8 +628,8 @@ fn drag_to(s: &mut Session, source: egui::Pos2, target: egui::Pos2, abort: bool)
 fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
     use egui::pos2;
     let mut s = tag_session();
-    let source = pos2(68., 211.);
-    let parent = pos2(68., 248.);
+    let source = pos2(68., FIRST_TAG_Y);
+    let parent = pos2(68., SECOND_TAG_Y);
     drag_to(&mut s, source, parent, true);
     assert!(s.app.confirm.is_none());
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
@@ -645,7 +648,7 @@ fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
     assert_eq!(s.app.rows[0].body, "Пример #работа/блог/макеты #работа");
     assert!(s.app.expanded_tags.contains("работа"));
     s.frame(RawInput::default());
-    drag_to(&mut s, parent, pos2(65., 181.), false);
+    drag_to(&mut s, parent, pos2(65., FIRST_TAG_Y - 30.), false);
     assert!(matches!(&s.app.confirm, Some(Confirm::MoveOrMergeTag(plan)) if plan.to()=="блог"));
     s.key(Modifiers::NONE, Key::Enter);
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
@@ -655,10 +658,10 @@ fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
 fn invalid_drop_and_ordinary_click_never_change_the_tree() {
     use egui::pos2;
     let mut s = tag_session();
-    let source = pos2(68., 211.);
+    let source = pos2(68., FIRST_TAG_Y);
     s.app.expanded_tags.insert("блог".to_owned());
     s.frame(RawInput::default());
-    drag_to(&mut s, source, pos2(70., 248.), false);
+    drag_to(&mut s, source, pos2(70., SECOND_TAG_Y), false);
     assert!(s.app.confirm.is_none());
     drag_to(&mut s, source, pos2(400., 200.), false);
     assert!(s.app.confirm.is_none());
@@ -692,10 +695,10 @@ fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
         pressed,
         modifiers: Modifiers::NONE,
     };
-    let first = pos2(70., 211.);
+    let first = pos2(70., FIRST_TAG_Y);
     s.event(Event::PointerMoved(first));
     s.event(press(first, true));
-    s.event(Event::PointerMoved(pos2(70., 265.)));
+    s.event(Event::PointerMoved(pos2(70., SECOND_TAG_Y + 17.)));
     s.event(Event::PointerMoved(pos2(70., 584.)));
     for _ in 0..110 {
         s.frame(RawInput::default());
@@ -749,14 +752,14 @@ fn context_menu_renames_a_branch_in_place_without_selecting_or_expanding_it() {
     s.app.toggle_tag("#работа".into());
     s.app.navigate(Page::Detail);
     s.frame(RawInput::default());
-    click(&mut s, pos2(28., 211.), Secondary);
+    click(&mut s, pos2(28., FIRST_TAG_Y), Secondary);
     assert!(s.app.tag_menu.is_some());
     assert!(s.app.expanded_tags.is_empty());
     s.key(Modifiers::NONE, Key::Escape);
     assert!(s.app.tag_menu.is_none() && s.app.page == Page::Detail);
     assert_eq!(s.app.query, "#работа");
 
-    click(&mut s, pos2(68., 211.), Secondary);
+    click(&mut s, pos2(68., FIRST_TAG_Y), Secondary);
     click_label(&mut s, "Переименовать");
     assert!(s.app.tag_menu.is_none());
     assert!(matches!(&s.app.confirm, Some(Confirm::RenameTag {name, ..}) if name == "блог"));
@@ -767,7 +770,7 @@ fn context_menu_renames_a_branch_in_place_without_selecting_or_expanding_it() {
     s.key(Modifiers::NONE, Key::Escape);
     s.frame(RawInput::default());
 
-    click(&mut s, pos2(68., 211.), Secondary);
+    click(&mut s, pos2(68., FIRST_TAG_Y), Secondary);
     click_label(&mut s, "Переименовать");
     s.event(Event::Paste("статьи".into()));
     s.key(Modifiers::NONE, Key::Enter);
@@ -785,14 +788,14 @@ fn context_menu_deletes_only_after_confirmation_and_keeps_the_search_usable() {
     s.app.query = "Пример #блог #блог/макеты #работа".into();
     s.app.filter_changed();
     s.frame(RawInput::default());
-    click(&mut s, pos2(68., 211.), Secondary);
+    click(&mut s, pos2(68., FIRST_TAG_Y), Secondary);
     click_label(&mut s, "Удалить");
     s.key(Modifiers::NONE, Key::Enter);
     assert!(matches!(&s.app.confirm, Some(Confirm::DeleteTag(plan)) if plan.from() == "блог"));
     click_label(&mut s, "Отмена");
     assert!(s.app.confirm.is_none());
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
-    click(&mut s, pos2(68., 211.), Secondary);
+    click(&mut s, pos2(68., FIRST_TAG_Y), Secondary);
     click_label(&mut s, "Удалить");
     click_label(&mut s, "Удалить тег");
     assert!(s.app.errors.is_empty() && s.app.confirm.is_none());
@@ -817,7 +820,7 @@ fn renaming_then_removing_the_only_subtag_keeps_the_note_visible() {
     let mut s = tag_session();
     s.app.toggle_tag("#блог/макеты".into());
     s.frame(RawInput::default());
-    click(&mut s, pos2(78., 248.), Secondary);
+    click(&mut s, pos2(78., SECOND_TAG_Y), Secondary);
     click_label(&mut s, "Переименовать");
     assert!(matches!(&s.app.confirm, Some(Confirm::RenameTag {name, ..}) if name == "макеты"));
     s.event(Event::Text("эскизы".into()));
@@ -857,12 +860,12 @@ fn rename_collision_waits_for_a_separate_confirmation_and_coalesces_filters() {
     s.app.changed();
     s.app.draft.body = "Мой черновик #блог".into();
     s.app.query = "Пример #блог #журнал".into();
-    s.app.starred_only = true;
+    s.app.filter = Filter::Starred;
     s.app.filter_changed();
     s.app.navigate(Page::Detail);
     s.frame(RawInput::default());
     let propose = |s: &mut Session| {
-        click(s, pos2(68., 211.), Secondary);
+        click(s, pos2(68., FIRST_TAG_Y), Secondary);
         click_label(s, "Переименовать");
         s.event(Event::Text("ЖУРНАЛ".into()));
     };
@@ -883,7 +886,7 @@ fn rename_collision_waits_for_a_separate_confirmation_and_coalesces_filters() {
     assert_eq!(s.app.rows[0].body, body);
     click_label(&mut s, "Объединить");
     assert!(s.app.confirm.is_none() && s.app.errors.is_empty());
-    assert!(s.app.starred_only && s.app.page == Page::Detail);
+    assert!(s.app.filter == Filter::Starred && s.app.page == Page::Detail);
     assert_eq!(s.app.query, "Пример #Журнал");
     assert_eq!(s.app.rows.len(), 2);
     let selected = &s.app.rows[s.app.selected];
@@ -913,8 +916,8 @@ fn dragging_into_a_matching_branch_can_be_cancelled_or_merged_once() {
     s.app.changed();
     s.app.toggle_tag("#блог".into());
     s.frame(RawInput::default());
-    let source = pos2(68., 211.);
-    let target = pos2(68., 248.);
+    let source = pos2(68., FIRST_TAG_Y);
+    let target = pos2(68., SECOND_TAG_Y);
     drag_to(&mut s, source, target, false);
     let Some(Confirm::MoveOrMergeTag(plan)) = &s.app.confirm else {
         panic!("Expected a merge prompt");
@@ -957,7 +960,7 @@ fn dragging_into_a_matching_branch_can_be_cancelled_or_merged_once() {
 fn changing_only_the_case_does_not_ask_to_merge() {
     use egui::{pos2, PointerButton::Secondary};
     let mut s = tag_session();
-    click(&mut s, pos2(68., 211.), Secondary);
+    click(&mut s, pos2(68., FIRST_TAG_Y), Secondary);
     click_label(&mut s, "Переименовать");
     s.event(Event::Text("Блог".into()));
     s.key(Modifiers::NONE, Key::Enter);
@@ -967,7 +970,11 @@ fn changing_only_the_case_does_not_ask_to_merge() {
 
 fn open_blog_icons(s: &mut Session) {
     s.frame(RawInput::default());
-    click(s, egui::pos2(68., 211.), egui::PointerButton::Secondary);
+    click(
+        s,
+        egui::pos2(68., FIRST_TAG_Y),
+        egui::PointerButton::Secondary,
+    );
     click_label(s, "Выбрать значок…");
     assert!(matches!(s.app.confirm, Some(Confirm::Icon(_))));
 }
@@ -1035,4 +1042,79 @@ fn icon_drop_rejects_bad_files_and_reuses_the_import_after_source_removal() {
         s.app.db.lock().unwrap().custom_icons().unwrap()[0].svg,
         svg.as_bytes()
     );
+}
+
+#[test]
+fn untagged_sidebar_search_and_switches_are_scoped_to_the_active_filter() {
+    let mut s = tag_session();
+    let extra = |body: &str, starred| Draft {
+        body: body.to_owned(),
+        starred,
+        ..Draft::default()
+    };
+    let plain;
+    {
+        let mut db = s.app.db.lock().unwrap();
+        plain = db.insert(&extra("Пример без меток", true)).unwrap();
+        db.insert(&extra("Вторая запись", false)).unwrap();
+        db.insert(&extra("Пример #срочно", true)).unwrap();
+    }
+    s.app.changed();
+    s.app.toggle_tag("#работа".into());
+    click_label(&mut s, "Без тегов");
+    assert_eq!(s.app.filter, Filter::Untagged);
+    assert!(s.app.query.is_empty());
+    assert_eq!(s.app.rows.len(), 2);
+    s.event(Event::Text("Пример".into()));
+    assert_eq!(s.app.catalog.untagged, 2);
+    assert_eq!(s.app.rows.len(), 1);
+    assert_eq!(s.app.rows[0].id, plain);
+    click_label(&mut s, "Важные");
+    assert!(s.app.query.is_empty() && s.app.filter == Filter::Starred);
+    assert_eq!(s.app.rows.len(), 2);
+    click_label(&mut s, "Без тегов");
+    click_label(&mut s, "работа");
+    assert_eq!(s.app.filter, Filter::All);
+    assert_eq!(s.app.rows.len(), 1);
+    assert_eq!(s.app.query, "#работа");
+    click_label(&mut s, "Все записи");
+    assert_eq!(s.app.rows.len(), 4);
+}
+
+#[test]
+fn sorting_untagged_notes_keeps_the_position_and_shows_when_done() {
+    let mut s = Session::new();
+    for body in ["Первая", "Вторая", "Третья"] {
+        s.app
+            .db
+            .lock()
+            .unwrap()
+            .insert(&Draft {
+                body: body.into(),
+                ..Draft::default()
+            })
+            .unwrap();
+    }
+    s.app.changed();
+    s.app.select_filter(Filter::Untagged);
+    s.app.selected = 1;
+    s.app.navigate(Page::Detail);
+    s.app.detail_tags = "работа/разобрано".into();
+    s.app.update_tags();
+    assert_eq!(s.app.catalog.untagged, 2);
+    assert_eq!(s.app.rows[s.app.selected].body, "Первая");
+    s.app.edit_selected();
+    s.app.edit.as_mut().unwrap().draft.body.push_str(" #тема");
+    s.app.save(&s.ctx);
+    assert_eq!(s.app.catalog.untagged, 1);
+    assert_eq!(s.app.rows[s.app.selected].body, "Третья");
+    s.app.detail_tags = "проект".into();
+    s.app.update_tags();
+    assert_eq!(s.app.catalog.untagged, 0);
+    assert!(s.app.rows.is_empty() && s.app.filter == Filter::Untagged);
+    click_label(&mut s, "Показать все записи");
+    assert_eq!(s.app.rows.len(), 3);
+    assert!(s.app.rows.iter().all(|e| !e.tags.is_empty()));
+    assert_eq!(s.app.filter, Filter::All);
+    assert!(s.app.errors.is_empty());
 }

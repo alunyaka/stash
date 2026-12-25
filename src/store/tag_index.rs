@@ -96,18 +96,30 @@ impl Branch {
 }
 
 pub(super) fn catalog_tags(db: &Connection) -> Result<Vec<(String, usize)>> {
+    Ok(scan_tags(db)?.paths)
+}
+
+pub(super) struct Tagged {
+    pub entries: usize,
+    pub paths: Vec<(String, usize)>,
+}
+
+pub(super) fn scan_tags(db: &Connection) -> Result<Tagged> {
     let mut tree = Branch::default();
     let mut stmt = db.prepare("SELECT rowid,tags FROM content WHERE tags <> '' ORDER BY rowid")?;
     let mut rows = stmt.query([])?;
+    let mut entries = 0;
     while let Some(row) = rows.next()? {
+        // Count each tagged entry once, regardless of how many branches it uses.
+        entries += 1;
         let id = row.get(0)?;
         for tag in row.get_ref(1)?.as_str()?.lines() {
             tree.add(id, tag);
         }
     }
-    let mut tags = Vec::new();
-    tree.flatten(&mut tags);
-    Ok(tags)
+    let mut paths = Vec::new();
+    tree.flatten(&mut paths);
+    Ok(Tagged { entries, paths })
 }
 
 impl Catalog {

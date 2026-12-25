@@ -107,7 +107,8 @@ fn rows(
         let parent = app.catalog.has_children(index);
         let expanded = app.expanded_tags.contains(&path);
         hidden_under = (parent && !expanded).then_some(depth);
-        let selected = current.strip_prefix('#') == Some(&path);
+        let selected = app.filter != crate::store::Filter::Untagged
+            && current.strip_prefix('#') == Some(&path);
         let indent = depth.min(5) as f32 * 13.;
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 33.), Sense::hover());
         if reveal.as_ref() == Some(&path) {

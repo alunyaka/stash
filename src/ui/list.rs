@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::Entry;
+use crate::store::{Entry, Filter};
 use chrono::{DateTime, Local};
 use theme::mix;
 
@@ -181,27 +181,21 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         app.collapsed = !app.collapsed;
     }
     ui.add_space(10.);
-    let is_tag = app.query.starts_with('#');
-    let all = nav(
-        ui,
-        icon::NOTEBOOK,
-        "Все записи",
-        Some(app.catalog.count),
-        !app.starred_only && !is_tag,
-        narrow,
-    );
-    let fav = nav(
-        ui,
-        icon::STAR,
-        "Важные",
-        Some(app.catalog.starred),
-        app.starred_only && !is_tag,
-        narrow,
-    );
-    if all || fav {
-        app.query.clear();
-        app.starred_only = fav;
-        app.filter_changed();
+    let is_tag = app.filter != Filter::Untagged && app.query.starts_with('#');
+    for (filter, glyph, title, count) in [
+        (Filter::All, icon::NOTEBOOK, "Все записи", app.catalog.count),
+        (Filter::Starred, icon::STAR, "Важные", app.catalog.starred),
+        (
+            Filter::Untagged,
+            icon::TRAY,
+            "Без тегов",
+            app.catalog.untagged,
+        ),
+    ] {
+        let active = app.filter == filter && !is_tag;
+        if nav(ui, glyph, title, Some(count), active, narrow) {
+            app.select_filter(filter);
+        }
     }
     if narrow {
         app.tag_menu.take();
@@ -367,6 +361,9 @@ pub fn show(app: &mut App, ctx: &Context) {
                         ui.vertical_centered(|ui| {
                             ui.label(small(if app.catalog.count == 0 {
                                 "Здесь появятся записи"
+                            } else if app.filter == Filter::Untagged && app.query.trim().is_empty()
+                            {
+                                "Нет записей без тегов"
                             } else {
                                 "Ничего не найдено"
                             }));

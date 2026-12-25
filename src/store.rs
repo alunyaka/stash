@@ -75,10 +75,19 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    Starred,
+    Untagged,
+}
+
 #[derive(Default)]
 pub struct Catalog {
     pub count: usize,
     pub starred: usize,
+    pub untagged: usize,
     /// Complete paths in preorder, including implicit ancestors. Counts are
     /// distinct entries in the whole subtree, independent of the current query.
     pub tags: Vec<(String, usize)>,
@@ -292,14 +301,33 @@ impl Store {
         limit: usize,
         include_nested: bool,
     ) -> Result<Vec<Entry>> {
+        let filter = if starred_only {
+            Filter::Starred
+        } else {
+            Filter::All
+        };
+        self.search_filtered(q, filter, limit, include_nested)
+    }
+
+    /// Apply the scope before pagination. The indexed labels combine manual
+    /// and inline tags, including all nested paths.
+    pub fn search_filtered(
+        &self,
+        q: &str,
+        filter: Filter,
+        limit: usize,
+        include_nested: bool,
+    ) -> Result<Vec<Entry>> {
         let mut sql = String::from(
             "SELECT e.id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count
              FROM entries e JOIN content c ON c.rowid=e.id WHERE 1",
         );
         let mut args = Vec::<Value>::new();
         let mut words = Vec::new();
-        if starred_only {
-            sql.push_str(" AND e.starred=1");
+        match filter {
+            Filter::All => {}
+            Filter::Starred => sql.push_str(" AND e.starred=1"),
+            Filter::Untagged => sql.push_str(" AND c.tags=''"),
         }
         for token in q.split_whitespace() {
             if let Some(tag) = token.strip_prefix('#').filter(|t| !t.is_empty()) {
@@ -348,15 +376,17 @@ impl Store {
 
     /// Navigation counts cover the entire library, independent of search and pagination.
     pub fn catalog(&self) -> Result<Catalog> {
-        let (count, starred) = self.db.query_row(
+        let (count, starred): (usize, usize) = self.db.query_row(
             "SELECT count(*), coalesce(sum(starred),0) FROM entries",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let tagged = tag_index::scan_tags(&self.db)?;
         Ok(Catalog {
             count,
             starred,
-            tags: tag_index::catalog_tags(&self.db)?,
+            untagged: count.saturating_sub(tagged.entries),
+            tags: tagged.paths,
             icons: tag_icons::assignments(&self.db)?,
         })
     }
@@ -541,6 +571,102 @@ fn index_file(path: &Path, budget: &mut usize, text: &mut String) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untagged_counts_notes_once_and_filters_before_limit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        assert_eq!(store.catalog()?.untagged, 0);
+        let first = store.insert(&Draft {
+            body: "Ошибка `#код`".into(),
+            starred: true,
+            ..Draft::default()
+        })?;
+        let second = store.insert(&Draft {
+            body: "Заметка".into(),
+            ..Draft::default()
+        })?;
+        store.insert(&Draft {
+            body: "Ошибка #Работа/Сеть #Проект".into(),
+            starred: true,
+            ..Draft::default()
+        })?;
+        let newest = store.insert(&Draft {
+            body: "Ошибка".into(),
+            tags: vec!["ручной".into()],
+            ..Draft::default()
+        })?;
+        let c = store.catalog()?;
+        assert_eq!((c.count, c.starred, c.untagged), (4, 2, 2));
+        assert_eq!(
+            store.search_filtered("", Filter::All, 1, true)?[0].id,
+            newest
+        );
+        assert_eq!(
+            store.search_filtered("", Filter::Starred, 10, true)?.len(),
+            2
+        );
+        let untagged = |query, limit| store.search_filtered(query, Filter::Untagged, limit, true);
+        assert_eq!(untagged("", 1)?[0].id, second);
+        assert_eq!(untagged("оши", 1)?[0].id, first);
+        assert!(untagged("#работа", 10)?.is_empty());
+        assert!(untagged("", 0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn file_only_notes_without_tags_stay_searchable_by_name_and_content() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let log = root.path().join("Server.log");
+        fs::write(&log, "timeout #insidefile")?;
+        let mut draft = Draft {
+            files: vec![Incoming::File(log)],
+            ..Draft::default()
+        };
+        let untagged = store.insert(&draft)?;
+        draft.tags.push("работа/логи".into());
+        store.insert(&draft)?;
+        assert_eq!(store.catalog()?.untagged, 1);
+        let hits = store.search_filtered("serv time", Filter::Untagged, 5, false)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, untagged);
+        assert!(hits[0].body.is_empty());
+        assert_eq!(hits[0].files[0].name, "Server.log");
+        Ok(())
+    }
+
+    #[test]
+    fn untagged_tracks_manual_and_inline_changes_as_well_as_deletion() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let check = |store: &Store, expected| -> Result<()> {
+            assert_eq!(store.catalog()?.untagged, expected);
+            assert_eq!(
+                store.search_filtered("", Filter::Untagged, 5, true)?.len(),
+                expected
+            );
+            Ok(())
+        };
+        let mut draft = Draft {
+            body: "План".into(),
+            ..Draft::default()
+        };
+        let id = store.insert(&draft)?;
+        check(&store, 1)?;
+        store.set_tags(id, &["проект".into()])?;
+        check(&store, 0)?;
+        store.set_tags(id, &[])?;
+        check(&store, 1)?;
+        draft.body.push_str(" #работа");
+        store.update(id, &draft)?;
+        check(&store, 0)?;
+        let plan = store.catalog()?.tag_delete("работа")?;
+        store.apply_tag_change(&plan)?;
+        check(&store, 1)?;
+        store.delete(id)?;
+        check(&store, 0)
+    }
 
     #[test]
     fn tag_tree_groups_siblings_and_counts_each_entry_once_per_branch() -> Result<()> {
