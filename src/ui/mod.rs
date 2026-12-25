@@ -5,6 +5,7 @@ mod markdown;
 mod quick;
 mod settings;
 mod suggest;
+mod tag_actions;
 mod tag_tree;
 mod theme;
 mod thumbnails;
@@ -128,6 +129,19 @@ fn primary(ui: &mut Ui, text: impl Into<String>) -> Response {
             .corner_radius(8),
     )
 }
+fn destructive(ui: &mut Ui, text: &str, colors: Palette) -> Response {
+    let ink = if colors.dark {
+        colors.panel
+    } else {
+        Color32::WHITE
+    };
+    ui.add(
+        Button::new(RichText::new(text).color(ink))
+            .fill(colors.red)
+            .corner_radius(8)
+            .min_size(vec2(0., 34.)),
+    )
+}
 fn tool(ui: &mut Ui, glyph: &str, hint: &str, color: Color32) -> Response {
     ui.add(
         Button::new(RichText::new(glyph).size(20.).color(color))
@@ -222,6 +236,8 @@ pub fn render(app: &mut App, ctx: &Context) {
     if let Some(confirm) = app.confirm.clone() {
         let (title, body, action) = match confirm {
             Confirm::MoveTag(plan) => return tag_tree::confirm(app, ctx, plan),
+            Confirm::RenameTag { source, name, focus } => return tag_actions::rename(app, ctx, source, name, focus),
+            Confirm::DeleteTag(plan) => return tag_actions::delete(app, ctx, plan),
             Confirm::Delete => ("Удалить запись?", "Запись и копии вложений будут удалены без возможности восстановления. Исходные файлы останутся на месте.", "Удалить"),
             Confirm::DiscardEdit => ("Отменить изменения?", "Правки будут потеряны. Сохранённая запись останется прежней.", "Отменить изменения"),
             Confirm::Clear => ("Очистить черновик?", "Текст и вложения будут убраны из этой записи.", "Очистить"),
@@ -244,19 +260,7 @@ pub fn render(app: &mut App, ctx: &Context) {
                 {
                     app.confirm = None;
                 }
-                if ui
-                    .add(
-                        Button::new(RichText::new(action).color(if colors.dark {
-                            colors.panel
-                        } else {
-                            Color32::WHITE
-                        }))
-                        .fill(colors.red)
-                        .corner_radius(8)
-                        .min_size(vec2(0., 34.)),
-                    )
-                    .clicked()
-                {
+                if destructive(ui, action, colors).clicked() {
                     app.confirm_action(ctx, confirm);
                 }
             });

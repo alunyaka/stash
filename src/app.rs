@@ -22,6 +22,12 @@ pub enum Page {
 #[derive(PartialEq, Eq, Clone)]
 pub enum Confirm {
     MoveTag(TagMove),
+    RenameTag {
+        source: String,
+        name: String,
+        focus: bool,
+    },
+    DeleteTag(TagMove),
     Delete,
     Clear,
     DiscardEdit,
@@ -72,6 +78,7 @@ pub struct App {
     pub include_nested: bool,
     pub expanded_tags: HashSet<String>,
     pub reveal_tag: Option<String>,
+    pub tag_menu: egui::menu::MenuRootManager,
     pub limit: usize,
     pub more: bool,
     pub draft: Draft,
@@ -121,6 +128,7 @@ impl App {
             include_nested: true,
             expanded_tags: HashSet::new(),
             reveal_tag: None,
+            tag_menu: Default::default(),
             limit: PAGE_SIZE,
             more: false,
             draft: Draft::default(),
@@ -174,13 +182,17 @@ impl App {
     }
 
     fn changed(&mut self) {
+        self.reload_catalog();
+        self.refresh();
+    }
+
+    fn reload_catalog(&mut self) {
         self.finder.invalidate();
         let result = self.db.lock().unwrap().catalog();
         match result {
             Ok(catalog) => self.catalog = catalog,
             Err(e) => self.error(e),
         }
-        self.refresh();
     }
 
     pub fn refresh(&mut self) {
@@ -481,6 +493,7 @@ impl App {
 
     fn hide(&mut self, ctx: &Context) {
         self.notice = None;
+        self.tag_menu.take();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
 
@@ -500,15 +513,16 @@ impl App {
         }
     }
 
-    fn move_tag(&mut self, plan: TagMove) {
+    fn apply_tag_change(&mut self, plan: TagMove, message: &str) {
         if self.editing() || self.edit_tags || self.moving() {
             return;
         }
-        let result = self.db.lock().unwrap().move_tag(&plan);
+        let result = self.db.lock().unwrap().apply_tag_change(&plan);
         match result {
             Ok(count) => {
                 // Keep unrelated filters, the selected record and draft fields intact.
-                self.query = remap_query(&self.query, &plan);
+                self.reload_catalog();
+                self.query = remap_query(&self.query, &plan, &self.catalog);
                 self.expanded_tags = self
                     .expanded_tags
                     .drain()
@@ -517,22 +531,33 @@ impl App {
                             .map(|new| new.to_lowercase())
                             .unwrap_or(path)
                     })
+                    .filter(|path| !path.is_empty())
                     .collect();
                 expand_ancestors(&mut self.expanded_tags, plan.to());
-                self.reveal_tag = Some(plan.to().to_lowercase());
-                self.changed();
+                self.reveal_tag = (!plan.to().is_empty()).then(|| plan.to().to_lowercase());
                 self.expanded_tags
                     .retain(|path| self.catalog.is_parent(path));
-                self.say(&format!("Тег перенесён. Обновлено записей — {count}"));
+                if !self.filtering_parent() {
+                    self.include_nested = true;
+                }
+                self.refresh();
+                self.say(&format!("{message}. Обновлено записей — {count}"));
             }
-            Err(err) => self.error(format!("Не удалось перенести тег. {err:#}")),
+            Err(err) => self.error(format!("Не удалось изменить тег. {err:#}")),
         }
     }
 
     pub fn confirm_action(&mut self, ctx: &Context, action: Confirm) {
         self.confirm = None;
         match action {
-            Confirm::MoveTag(plan) => self.move_tag(plan),
+            Confirm::MoveTag(plan) => self.apply_tag_change(plan, "Тег перенесён"),
+            Confirm::RenameTag { source, name, .. } => {
+                match self.catalog.tag_rename(&source, &name) {
+                    Ok(plan) => self.apply_tag_change(plan, "Тег переименован"),
+                    Err(err) => self.error(err),
+                }
+            }
+            Confirm::DeleteTag(plan) => self.apply_tag_change(plan, "Тег удалён"),
             Confirm::Delete => {
                 if self.page == Page::Compose || self.rows.is_empty() {
                     return;
@@ -727,7 +752,7 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &Context) {
-        if self.settings.open {
+        if self.settings.open || self.tag_menu.is_some() {
             return;
         }
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
@@ -870,17 +895,38 @@ fn expand_ancestors(expanded: &mut HashSet<String>, path: &str) {
 }
 
 // Search tokens are whitespace-delimited, unlike hashtags in Markdown.
-fn remap_query(query: &str, plan: &TagMove) -> String {
+fn remap_query(query: &str, plan: &TagMove, catalog: &Catalog) -> String {
+    let source = plan.from().to_lowercase();
+    let remap = |path: &str| {
+        // Removing the last child also removes any purely implicit ancestors.
+        if plan.is_delete()
+            && source
+                .strip_prefix(&path.to_lowercase())
+                .is_some_and(|rest| rest.starts_with('/'))
+            && !catalog.contains_tag(path)
+        {
+            return Some(String::new());
+        }
+        plan.remap(path)
+    };
     let mut result = String::with_capacity(query.len());
+    let mut removed = false;
     for chunk in query.split_inclusive(char::is_whitespace) {
         let token = chunk.trim_end();
-        if let Some(new) = token.strip_prefix('#').and_then(|path| plan.remap(path)) {
+        if let Some(new) = token.strip_prefix('#').and_then(remap) {
+            if new.is_empty() {
+                removed = true;
+                continue;
+            }
             result.push('#');
             result.push_str(&new);
             result.push_str(&chunk[token.len()..]);
         } else {
             result.push_str(chunk);
         }
+    }
+    if removed {
+        result.truncate(result.trim_end().len());
     }
     result
 }

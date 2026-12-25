@@ -122,6 +122,10 @@ impl Catalog {
             .is_some_and(|suffix| suffix.starts_with('/'))
     }
 
+    pub fn contains_tag(&self, path: &str) -> bool {
+        self.tag_position(path).is_ok()
+    }
+
     pub fn is_parent(&self, path: &str) -> bool {
         self.tag_position(path).is_ok_and(|i| self.has_children(i))
     }

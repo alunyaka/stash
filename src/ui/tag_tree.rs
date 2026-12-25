@@ -10,7 +10,7 @@ struct Target {
     rect: Rect,
 }
 
-fn can_move(app: &App) -> bool {
+fn can_change(app: &App) -> bool {
     !app.editing()
         && !app.edit_tags
         && !app.help
@@ -75,7 +75,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
         app.toggle_tag(query);
     }
     if let Some(source) = DragAndDrop::payload::<DragTag>(ui.ctx()) {
-        if can_move(app) {
+        if can_change(app) {
             drag(app, ui, &source.0, target, colors);
         } else {
             DragAndDrop::clear_payload(ui.ctx());
@@ -92,6 +92,9 @@ fn rows(
     target: &mut Option<Target>,
 ) -> Option<String> {
     let mut tag = None;
+    let mut action = None;
+    let mut menu_shown = false;
+    let enabled = can_change(app);
     let mut hidden_under = None;
     let reveal = app.reveal_tag.take();
     let current = app.query.trim().to_lowercase();
@@ -120,6 +123,7 @@ fn rows(
             });
         }
         let mut label = area;
+        let mut arrow_response = None;
         let mut glyph = icon::HASH;
         if parent {
             label.min.x += indent + 32.;
@@ -143,6 +147,7 @@ fn rows(
             if arrow.clicked() && !app.expanded_tags.remove(&path) {
                 app.expanded_tags.insert(path);
             }
+            arrow_response = Some(arrow);
         }
         let row = ui
             .interact(
@@ -151,7 +156,7 @@ fn rows(
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::PointingHand);
-        if row.drag_started_by(PointerButton::Primary) && can_move(app) {
+        if row.drag_started_by(PointerButton::Primary) && enabled {
             ui.ctx()
                 .data_mut(|data| data.remove::<(String, f64)>(Id::new("tag-drag-hover")));
             DragAndDrop::set_payload(ui.ctx(), DragTag(name.clone()));
@@ -159,15 +164,28 @@ fn rows(
         if row.clicked() {
             tag = Some(format!("#{name}"));
         }
+        let mut menu_here = false;
         if !DragAndDrop::has_payload_of_type::<DragTag>(ui.ctx()) {
+            if enabled {
+                for part in std::iter::once(&row).chain(arrow_response.as_ref()) {
+                    if let Some(choice) = tag_actions::context_menu(&mut app.tag_menu, part, colors)
+                    {
+                        action = Some((choice, name.clone()));
+                    }
+                    menu_here |= app.tag_menu.as_ref().is_some_and(|root| root.id == part.id);
+                }
+                menu_shown |= menu_here;
+            }
             if app.edit_tags {
-                row.on_hover_text("Для переноса тега сначала завершите правку тегов записи");
-            } else {
-                row.on_hover_text(format!("#{name}\nПеретащите на другой тег или в корень"));
+                row.on_hover_text("Для изменения тега сначала завершите правку тегов записи");
+            } else if app.tag_menu.is_none() {
+                row.on_hover_text(format!(
+                    "#{name}\nПеретащите для переноса или нажмите правой кнопкой для изменения"
+                ));
             }
         }
         let p = ui.painter();
-        if selected || ui.rect_contains_pointer(area) {
+        if selected || menu_here || ui.rect_contains_pointer(area) {
             p.rect_filled(
                 area,
                 7,
@@ -212,6 +230,13 @@ fn rows(
             FontId::proportional(12.),
             colors.rail_muted,
         );
+    }
+    // Drop menus whose row scrolled away or is no longer available.
+    if !menu_shown {
+        app.tag_menu.take();
+    }
+    if let Some((choice, source)) = action {
+        choice.open(app, source);
     }
     tag
 }

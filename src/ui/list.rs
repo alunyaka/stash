@@ -138,7 +138,9 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         app.starred_only = fav;
         app.filter_changed();
     }
-    if !narrow {
+    if narrow {
+        app.tag_menu.take();
+    } else {
         tag_tree::show(app, ui, colors);
     }
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {

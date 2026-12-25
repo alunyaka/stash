@@ -39,7 +39,9 @@ pub fn inline(text: &str) -> Vec<String> {
 }
 
 /// Replace recognized paths in one pass over the original note. Both the input
-/// and replacement paths omit '#'. Returning None preserves that occurrence.
+/// and replacement paths omit '#'. None preserves the occurrence, while an
+/// empty replacement removes the whole hashtag. Callers moving a branch should
+/// validate the resulting occurrences before committing a Markdown change.
 pub fn rewrite(text: &str, remap: impl Fn(&str) -> Option<String>) -> String {
     if !text.contains('#') {
         return text.to_owned();
@@ -47,10 +49,53 @@ pub fn rewrite(text: &str, remap: impl Fn(&str) -> Option<String>) -> String {
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;
     for span in occurrences(text) {
-        if let Some(replacement) = remap(&text[span.clone()]) {
-            output.push_str(&text[copied..span.start]);
+        let Some(replacement) = remap(&text[span.clone()]) else {
+            continue;
+        };
+        output.push_str(&text[copied..span.start - 1]);
+        copied = span.end;
+        if replacement.is_empty() {
+            copied += remove_separator(&mut output, &text[copied..]);
+        } else {
+            output.push('#');
             output.push_str(&replacement);
-            copied = span.end;
+        }
+    }
+    output.push_str(&text[copied..]);
+    output
+}
+
+/// Drop at most one ASCII separator. Leave indentation, tabs, line endings,
+/// and deliberate runs of spaces (including Markdown hard breaks) intact.
+fn remove_separator(before: &mut String, after: &str) -> usize {
+    if after.starts_with(' ')
+        && !after.starts_with("  ")
+        && (before.is_empty() || before.ends_with(char::is_whitespace))
+    {
+        return 1;
+    }
+    if (after.is_empty()
+        || after.starts_with([
+            ' ', '\t', '\r', '\n', '.', ',', ';', ':', '!', '?', '…', ')', ']', '}', '»',
+        ]))
+        && before
+            .strip_suffix(' ')
+            .is_some_and(|s| !s.is_empty() && !s.ends_with(char::is_whitespace))
+    {
+        before.pop();
+    }
+    0
+}
+
+/// For a note that would otherwise become empty, keep the original spelling
+/// and whitespace, removing just the '#' from each matching occurrence.
+pub(crate) fn demote(text: &str, matches: impl Fn(&str) -> bool) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    for span in occurrences(text) {
+        if matches(&text[span.clone()]) {
+            output.push_str(&text[copied..span.start - 1]);
+            copied = span.start;
         }
     }
     output.push_str(&text[copied..]);
@@ -216,6 +261,62 @@ C# C#sharp ##метка слово#нет \#экранирован #_ #-
         });
         assert_eq!(moved, "#второй #третий #третий");
         assert_eq!(rewrite(text, |_| None), text);
+    }
+
+    #[test]
+    fn removal_handles_repeats_and_promotes_descendants_in_one_pass() {
+        let remove = |text: &str| {
+            rewrite(text, |tag| {
+                let (name, child) = tag.split_once('/').unwrap_or((tag, ""));
+                (name.to_lowercase() == "дела").then(|| child.to_owned())
+            })
+        };
+        assert_eq!(remove("#Дела Один #дела #ДЕЛА два #Дела"), "Один два");
+        assert_eq!(
+            remove("Пункт #дела, #дела/Дом/Ремонт #Дела!"),
+            "Пункт, #Дом/Ремонт!"
+        );
+        assert_eq!(remove("#дела #дела #Дела"), "");
+        assert_eq!(
+            remove("#делать #рабочие/дела #дела/дом"),
+            "#делать #рабочие/дела #дом"
+        );
+        assert_eq!(remove("См. «#дела» (#дела)."), "См. «» ().");
+    }
+
+    #[test]
+    fn removal_respects_markdown_whitespace_and_protected_text() {
+        let text = concat!(
+            "  #тег Две строки #тег  \r\n",
+            "Таб\t#тег\tтаб #тег\r\n",
+            "Пробелы  #тег  здесь\r\n",
+            "  #тег\r\n",
+            r"\#тег `#тег` [#тег](#тег) https://example.org/#тег",
+            "\r\n~~~\r\n#тег\r\n~~~\r\n"
+        );
+        assert_eq!(
+            rewrite(text, |_| Some(String::new())),
+            concat!(
+                "  Две строки  \r\n",
+                "Таб\t\tтаб\r\n",
+                "Пробелы    здесь\r\n",
+                "  \r\n",
+                r"\#тег `#тег` [#тег](#тег) https://example.org/#тег",
+                "\r\n~~~\r\n#тег\r\n~~~\r\n"
+            )
+        );
+    }
+
+    #[test]
+    fn demoting_a_tag_only_note_keeps_the_words() {
+        assert_eq!(
+            demote("#Дом/Сад #ДОМ/сад\r\n#дом/сад", |_| true),
+            "Дом/Сад ДОМ/сад\r\nдом/сад"
+        );
+        assert_eq!(
+            demote("#дом #план `#дом`", |tag| tag == "дом"),
+            "дом #план `#дом`"
+        );
     }
 
     #[test]

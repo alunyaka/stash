@@ -572,7 +572,7 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
     s.app.draft.body = "Неотправленная запись #планы".into();
     let plan = s.app.catalog.tag_move("Планы", "Дом/сад").unwrap();
     assert_eq!(
-        remap_query("#планы\t#планы/май  планы #планы2", &plan),
+        remap_query("#планы\t#планы/май  планы #планы2", &plan, &s.app.catalog),
         "#Дом/сад/Планы\t#Дом/сад/Планы/май  планы #планы2"
     );
     s.app.confirm_action(&s.ctx, Confirm::MoveTag(plan));
@@ -710,4 +710,123 @@ fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
         parent > "tag10",
         "Target {parent} should have scrolled into view"
     );
+}
+
+fn click(s: &mut Session, pos: egui::Pos2, button: egui::PointerButton) {
+    s.event(Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        s.event(Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    s.frame(RawInput::default());
+}
+
+fn click_label(s: &mut Session, label: &str) {
+    let output = s.frame(RawInput::default());
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|item| match &item.shape {
+            egui::Shape::Text(text) if text.galley.text().ends_with(label) => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("Missing button {label}"));
+    click(s, pos, egui::PointerButton::Primary);
+}
+
+#[test]
+fn context_menu_renames_a_branch_in_place_without_selecting_or_expanding_it() {
+    use egui::{pos2, PointerButton::Secondary};
+    let mut s = tag_session();
+    s.app.toggle_tag("#работа".into());
+    s.app.navigate(Page::Detail);
+    s.frame(RawInput::default());
+    click(&mut s, pos2(28., 211.), Secondary);
+    assert!(s.app.tag_menu.is_some());
+    assert!(s.app.expanded_tags.is_empty());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.tag_menu.is_none() && s.app.page == Page::Detail);
+    assert_eq!(s.app.query, "#работа");
+
+    click(&mut s, pos2(68., 211.), Secondary);
+    click_label(&mut s, "Переименовать");
+    assert!(s.app.tag_menu.is_none());
+    assert!(matches!(&s.app.confirm, Some(Confirm::RenameTag {name, ..}) if name == "блог"));
+    s.event(Event::Text("РАБОТА".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(matches!(&s.app.confirm, Some(Confirm::RenameTag {name, ..}) if name == "РАБОТА"));
+    assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
+    s.key(Modifiers::NONE, Key::Escape);
+    s.frame(RawInput::default());
+
+    click(&mut s, pos2(68., 211.), Secondary);
+    click_label(&mut s, "Переименовать");
+    s.event(Event::Paste("статьи".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.confirm.is_none() && s.app.page == Page::Detail);
+    assert_eq!(s.app.query, "#работа");
+    assert_eq!(s.app.rows[0].body, "Пример #статьи/макеты #работа");
+    assert!(s.app.errors.is_empty());
+}
+
+#[test]
+fn context_menu_deletes_only_after_confirmation_and_keeps_the_search_usable() {
+    use egui::{pos2, PointerButton::Secondary};
+    let mut s = tag_session();
+    let id = s.app.rows[0].id;
+    s.app.query = "Пример #блог #блог/макеты #работа".into();
+    s.app.filter_changed();
+    s.frame(RawInput::default());
+    click(&mut s, pos2(68., 211.), Secondary);
+    click_label(&mut s, "Удалить");
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(matches!(&s.app.confirm, Some(Confirm::DeleteTag(plan)) if plan.from() == "блог"));
+    click_label(&mut s, "Отмена");
+    assert!(s.app.confirm.is_none());
+    assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
+    click(&mut s, pos2(68., 211.), Secondary);
+    click_label(&mut s, "Удалить");
+    click_label(&mut s, "Удалить тег");
+    assert!(s.app.errors.is_empty() && s.app.confirm.is_none());
+    assert_eq!(s.app.query, "Пример #макеты #работа");
+    assert_eq!(s.app.rows[s.app.selected].id, id);
+    assert_eq!(s.app.rows[0].body, "Пример #макеты #работа");
+    assert!(s.app.expanded_tags.is_empty());
+    let plan = s.app.catalog.tag_delete("работа").unwrap();
+    assert_eq!(remap_query("#Работа", &plan, &s.app.catalog), "");
+    assert_eq!(
+        remap_query("Пример #работа", &plan, &s.app.catalog),
+        "Пример"
+    );
+    s.app.confirm_action(&s.ctx, Confirm::DeleteTag(plan));
+    assert_eq!(s.app.query, "Пример #макеты");
+    assert_eq!(s.app.rows[0].body, "Пример #макеты");
+}
+
+#[test]
+fn renaming_then_removing_the_only_subtag_keeps_the_note_visible() {
+    use egui::{pos2, PointerButton::Secondary};
+    let mut s = tag_session();
+    s.app.toggle_tag("#блог/макеты".into());
+    s.frame(RawInput::default());
+    click(&mut s, pos2(78., 248.), Secondary);
+    click_label(&mut s, "Переименовать");
+    assert!(matches!(&s.app.confirm, Some(Confirm::RenameTag {name, ..}) if name == "макеты"));
+    s.event(Event::Text("эскизы".into()));
+    click_label(&mut s, "Переименовать");
+    assert_eq!(s.app.query, "#блог/эскизы");
+    assert_eq!(s.app.rows[0].body, "Пример #блог/эскизы #работа");
+    s.app.query = "#Блог Пример #работа".into();
+    s.app.filter_changed();
+    let plan = s.app.catalog.tag_delete("блог/эскизы").unwrap();
+    s.app.confirm_action(&s.ctx, Confirm::DeleteTag(plan));
+    assert_eq!(s.app.query, "Пример #работа");
+    assert_eq!(s.app.rows[0].body, "Пример #работа");
+    assert!(s.app.expanded_tags.is_empty());
 }
