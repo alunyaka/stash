@@ -293,6 +293,178 @@ fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
     }
 }
 
+pub(super) fn note_count(count: usize) -> String {
+    let word = match (count % 100, count % 10) {
+        (11..=14, _) => "записей",
+        (_, 1) => "запись",
+        (_, 2..=4) => "записи",
+        _ => "записей",
+    };
+    format!("{count} {word}")
+}
+
+fn checkmark(ui: &Ui, hit: Rect, id: Id, checked: bool, mixed: bool, hint: &str) -> Response {
+    let center = hit.left_center() + vec2(14., 0.);
+    let rect = Rect::from_center_size(center, Vec2::splat(18.));
+    let response = ui.interact(hit, id, Sense::click_and_drag());
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), checked, hint));
+    let c = palette(ui.ctx());
+    let p = ui.painter();
+    let hot = response.hovered() || response.has_focus();
+    if hot {
+        p.rect_filled(rect.expand(4.), 8, mix(c.list, c.accent, 15));
+    }
+    if checked || mixed {
+        p.rect_filled(rect, 5, c.fill);
+        p.text(
+            center,
+            Align2::CENTER_CENTER,
+            if mixed { icon::MINUS } else { icon::CHECK },
+            FontId::proportional(15.),
+            c.on_fill,
+        );
+    } else {
+        p.rect_stroke(
+            rect,
+            5,
+            Stroke::new(1.5_f32, if hot { c.accent } else { c.muted }),
+            StrokeKind::Inside,
+        );
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint)
+}
+
+fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
+    if app.rows.is_empty() {
+        return;
+    }
+    let total = app.rows.len();
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
+    let selecting = app.selection.is_some();
+    let label = if selecting {
+        "Готово"
+    } else {
+        "Выбрать"
+    };
+    let action = Rect::from_min_max(
+        bar.right_top() - vec2(if selecting { 72. } else { 100. }, 0.),
+        bar.max,
+    );
+    let button = ui.interact(action, Id::new("select-notes"), Sense::click());
+    button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    let p = ui.painter();
+    if button.hovered() || button.has_focus() {
+        p.rect_filled(action, 7, colors.tint);
+    }
+    if !selecting {
+        p.text(
+            action.left_center() + vec2(15., 0.),
+            Align2::CENTER_CENTER,
+            icon::CHECK_SQUARE_OFFSET,
+            FontId::proportional(17.),
+            colors.accent,
+        );
+    }
+    p.text(
+        action.right_center() - vec2(8., 0.),
+        Align2::RIGHT_CENTER,
+        label,
+        bold_font(13.5),
+        colors.accent,
+    );
+    let mut area = bar;
+    area.max.x = action.min.x - 3.;
+    area.min.x += 8.;
+    let caption = if let Some(ids) = &mut app.selection {
+        let all = ids.len() == total;
+        let hint = if all {
+            "Снять все отметки"
+        } else if app.more {
+            "Выбрать все загруженные записи"
+        } else {
+            "Выбрать все записи в списке"
+        };
+        let mut hit = Rect::from_center_size(bar.left_center() + vec2(17., 0.), Vec2::splat(28.));
+        // Keep the same click target when the caption changes to a count.
+        let width = if app.more { 128. } else { 93. };
+        hit.max.x = (hit.max.x + width).min(area.right());
+        let mark = checkmark(
+            ui,
+            hit,
+            Id::new("select-all-notes"),
+            all,
+            !all && !ids.is_empty(),
+            hint,
+        );
+        if mark.clicked() {
+            if all {
+                ids.clear();
+            } else {
+                ids.extend(app.rows.iter().map(|e| e.id));
+            }
+        }
+        area.min.x += 28.;
+        if ids.is_empty() {
+            if app.more {
+                "Все загруженные".to_owned()
+            } else {
+                "Выбрать все".to_owned()
+            }
+        } else {
+            format!("Выбрано {}", ids.len())
+        }
+    } else if app.more {
+        format!("Загружено {total}")
+    } else {
+        note_count(total)
+    };
+    line(p, area, &caption, FontId::proportional(13.), colors.muted);
+    let hint = if selecting {
+        "Завершить выбор · Esc"
+    } else {
+        "Отметить несколько записей · Ctrl + щелчок"
+    };
+    if button
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint)
+        .clicked()
+    {
+        if selecting {
+            app.selection = None;
+        } else {
+            if app.page == Page::Compose {
+                app.navigate(Page::List);
+            }
+            app.selection = Some(Default::default());
+        }
+        ui.memory_mut(|m| m.surrender_focus(Id::new("query")));
+    }
+}
+
+// Windows can deliver Ctrl-up before mouse-up, even within the same frame.
+// Keep the modifier from the button event without changing anything on a drag.
+fn selection_modifier(ctx: &Context) -> bool {
+    let key = Id::new("select-on-click");
+    let (pressed, released, ctrl) = ctx.input(|i| {
+        let ctrl = i.modifiers.ctrl || i.modifiers.command || i.events.iter().any(|event| {
+            matches!(event, Event::PointerButton { button: PointerButton::Primary, modifiers, .. }
+                if modifiers.ctrl || modifiers.command)
+        });
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_released(),
+            ctrl,
+        )
+    });
+    if pressed {
+        ctx.data_mut(|d| d.insert_temp(key, ctrl));
+    }
+    ctrl || (released && ctx.data(|d| d.get_temp(key).unwrap_or(false)))
+}
+
 pub fn show(app: &mut App, ctx: &Context) {
     let colors = palette(ctx);
     let bounds = ctx.available_rect();
@@ -369,7 +541,11 @@ pub fn show(app: &mut App, ctx: &Context) {
                     {
                         app.navigate(Page::Compose);
                     }
+                    ui.add_enabled_ui(!app.edit_tags && !app.rows.is_empty(), |ui| {
+                        selection_bar(app, ui, colors);
+                    });
                 });
+            let toggle = selection_modifier(ctx);
             let mut star_index = None;
             let mut open = None;
             ScrollArea::vertical()
@@ -392,18 +568,31 @@ pub fn show(app: &mut App, ctx: &Context) {
                     }
                     let selected =
                         (app.page != Page::Compose || app.editing()).then_some(app.selected);
+                    let dragging = tag_tree::dragging_notes(ctx);
                     for (i, item) in app.rows.iter().enumerate() {
                         let chosen = selected == Some(i);
-                        let divider = selected != Some(i + 1);
-                        let (response, star) = row(ui, item, chosen, divider, &mut app.thumbnails);
-                        tag_tree::note_source(app, item.id, &response, &star);
+                        let state = RowState {
+                            current: chosen,
+                            checked: app.selection.as_ref().map(|ids| ids.contains(&item.id)),
+                            dragging: dragging
+                                .as_ref()
+                                .is_some_and(|ids| ids.binary_search(&item.id).is_ok()),
+                            divider: selected != Some(i + 1) || app.selection.is_some(),
+                        };
+                        let (response, star, check) = row(ui, item, state, &mut app.thumbnails);
+                        if !check
+                            .as_ref()
+                            .is_some_and(Response::is_pointer_button_down_on)
+                        {
+                            tag_tree::note_source(app, item.id, &response, &star);
+                        }
                         if chosen && app.scroll {
                             response.scroll_to_me(None);
                             app.scroll = false;
                         }
                         if star.clicked() {
                             star_index = Some(i);
-                        } else if response.clicked() {
+                        } else if response.clicked() || check.is_some_and(|c| c.clicked()) {
                             open = Some(i);
                         }
                     }
@@ -420,8 +609,12 @@ pub fn show(app: &mut App, ctx: &Context) {
             if let Some(i) = star_index {
                 app.star(i);
             } else if let Some(i) = open {
-                app.selected = i;
-                app.navigate(Page::Detail);
+                if app.selection.is_some() || toggle {
+                    app.toggle_note(i);
+                } else {
+                    app.selected = i;
+                    app.navigate(Page::Detail);
+                }
                 ctx.memory_mut(|m| m.surrender_focus(Id::new("query")));
             }
         });
@@ -501,13 +694,19 @@ fn summary(p: &Painter, item: &Entry, area: Rect, colors: Palette) {
     }
 }
 
+struct RowState {
+    current: bool,
+    checked: Option<bool>,
+    dragging: bool,
+    divider: bool,
+}
+
 fn row(
     ui: &mut Ui,
     item: &Entry,
-    selected: bool,
-    divider: bool,
+    state: RowState,
     cache: &mut Thumbnails,
-) -> (Response, Response) {
+) -> (Response, Response, Option<Response>) {
     let photo = item.files.iter().find(|f| editor::is_image(&f.name));
     let body = item.body.trim();
     let width = ui.available_width();
@@ -540,13 +739,14 @@ fn row(
             "Отметить важной"
         });
     if !ui.is_rect_visible(rect) {
-        return (row, star);
+        return (row, star, None);
     }
     let colors = palette(ui.ctx());
     let p = ui.painter();
     let star_hot = star.hovered() || star.has_focus() || star.is_pointer_button_down_on();
     let hovered = row.hovered() || row.has_focus() || star_hot;
-    let left = card.left() + 13.;
+    let selected = state.checked.unwrap_or(state.current);
+    let left = card.left() + if state.checked.is_some() { 40. } else { 13. };
     let right = card.right() - 13.;
     if selected || hovered {
         let fill = match (selected, hovered) {
@@ -555,12 +755,12 @@ fn row(
             _ => colors.hover,
         };
         p.rect_filled(card, 8, fill);
-        if selected {
+        if selected && state.checked.is_none() {
             let strip = Rect::from_min_size(card.min, vec2(4., card.height()));
             p.with_clip_rect(p.clip_rect().intersect(strip))
                 .rect_filled(card, 8, colors.accent);
         }
-    } else if divider {
+    } else if state.divider {
         p.hline(
             left..=right,
             rect.bottom() - 0.5,
@@ -568,8 +768,21 @@ fn row(
         );
     }
 
-    if row.dragged_by(PointerButton::Primary) && tag_tree::dragging_note(ui.ctx()) == Some(item.id)
-    {
+    let check = state.checked.map(|checked| {
+        checkmark(
+            ui,
+            Rect::from_center_size(card.left_top() + vec2(21., 20.), Vec2::splat(28.)),
+            Id::new(("check-note", item.id)),
+            checked,
+            false,
+            if checked {
+                "Снять отметку"
+            } else {
+                "Выбрать запись"
+            },
+        )
+    });
+    if state.dragging {
         p.rect_stroke(
             card,
             8,
@@ -627,5 +840,5 @@ fn row(
             },
         );
     }
-    (row, star)
+    (row, star, check)
 }

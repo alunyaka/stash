@@ -643,12 +643,16 @@ fn drag_to(s: &mut Session, source: egui::Pos2, target: egui::Pos2, abort: bool)
     s.frame(RawInput::default());
 }
 
-fn card_pos(s: &Session, index: usize, part: &str) -> egui::Pos2 {
+fn widget_pos(s: &Session, id: impl std::hash::Hash) -> egui::Pos2 {
     s.ctx
-        .read_response(egui::Id::new((part, s.app.rows[index].id)))
-        .expect("visible note card")
+        .read_response(egui::Id::new(id))
+        .expect("visible control")
         .rect
         .center()
+}
+
+fn card_pos(s: &Session, index: usize, part: &str) -> egui::Pos2 {
+    widget_pos(s, (part, s.app.rows[index].id))
 }
 
 #[test]
@@ -770,6 +774,140 @@ fn note_drop_tracks_the_source_id_across_a_refresh() {
 }
 
 #[test]
+fn batch_checkboxes_sort_nonadjacent_untagged_notes_and_keep_the_search() {
+    let mut s = tag_session();
+    for body in ["Кадр 1", "Кадр 2", "Кадр 3"] {
+        insert_note(&mut s, body, vec![]);
+    }
+    click_label(&mut s, "Без тегов");
+    s.event(Event::Text("Кадр".into()));
+    click_label(&mut s, "Выбрать");
+    assert_eq!(s.app.selection, Some(HashSet::new()));
+    click_card(&mut s, 0, "check-note", Modifiers::NONE);
+    click_card(&mut s, 2, "check-note", Modifiers::NONE);
+    let source = card_pos(&s, 2, "open");
+    let target = egui::pos2(68., FIRST_TAG_Y);
+    drag_to(&mut s, source, target, false);
+    assert_eq!(s.app.catalog.untagged, 1);
+    assert_eq!(s.app.rows[0].body, "Кадр 2");
+    assert_eq!(s.app.selection, Some(HashSet::new()));
+    assert_eq!(s.app.query, "Кадр");
+    click_card(&mut s, 0, "open", Modifiers::NONE);
+    let remaining = card_pos(&s, 0, "open");
+    drag_to(&mut s, remaining, target, false);
+    assert_eq!(s.app.catalog.untagged, 0);
+    assert!(s.app.rows.is_empty() && s.app.selection.is_none());
+    assert!(s.app.filter == Filter::Untagged && s.app.errors.is_empty());
+}
+
+#[test]
+fn batch_ctrl_click_tracks_ids_across_refresh_and_skips_inline_duplicates() {
+    let mut s = tag_session();
+    insert_note(&mut s, "Оставить", vec![]);
+    insert_note(&mut s, "Добавить", vec!["работа".into()]);
+    s.app.expanded_tags.insert("блог".into());
+    s.frame(RawInput::default());
+    let ids = HashSet::from([s.app.rows[0].id, s.app.rows[2].id]);
+    click_card(&mut s, 0, "open", CTRL);
+    click_card(&mut s, 2, "open", CTRL);
+    assert_eq!(s.app.selection.as_ref(), Some(&ids));
+    let source = card_pos(&s, 2, "open");
+    press_at(&mut s, source);
+    insert_note(&mut s, "Новая запись", vec![]);
+    move_and_release(&mut s, egui::pos2(68., SECOND_TAG_Y));
+    assert_eq!(s.app.selection.as_ref(), Some(&ids));
+    assert!(s.app.rows[0].tags.is_empty() && s.app.rows[2].tags.is_empty());
+    assert_eq!(s.app.rows[1].manual_tags(), ["работа", "блог/макеты"]);
+    assert!(s.app.rows[3].manual_tags().is_empty());
+    assert_eq!(s.app.rows[3].body, "Пример #блог/макеты #работа");
+    click_card(&mut s, 3, "open", CTRL);
+    assert_eq!(s.app.selection, Some(HashSet::from([s.app.rows[1].id])));
+    click_label(&mut s, "Готово");
+    assert!(s.app.selection.is_none() && s.app.errors.is_empty());
+}
+
+#[test]
+fn batch_ctrl_on_mouse_down_is_enough_and_sorting_skips_no_notes() {
+    let mut s = tag_session();
+    for body in ["Четвёртая", "Третья", "Вторая", "Первая"] {
+        insert_note(&mut s, body, vec![]);
+    }
+    click_label(&mut s, "Без тегов");
+    let pos = card_pos(&s, 0, "open");
+    s.event(Event::PointerMoved(pos));
+    s.event(Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: CTRL,
+    });
+    s.event(primary_button(pos, false));
+    s.frame(RawInput::default());
+    assert_eq!(s.app.selection, Some(HashSet::from([s.app.rows[0].id])));
+    click_card(&mut s, 1, "open", Modifiers::NONE);
+    let source = card_pos(&s, 0, "open");
+    drag_to(&mut s, source, egui::pos2(68., FIRST_TAG_Y), false);
+    assert_eq!(s.app.rows.len(), 2);
+    assert_eq!(s.app.rows[s.app.selected].body, "Третья");
+    click_label(&mut s, "Выбрать все");
+    assert_eq!(s.app.selection.as_ref().unwrap().len(), 2);
+}
+
+#[test]
+fn batch_escape_cancels_only_the_drag_and_unchecked_cards_move_alone() {
+    let mut s = tag_session();
+    insert_note(&mut s, "Первая", vec![]);
+    insert_note(&mut s, "Вторая", vec![]);
+    s.frame(RawInput::default());
+    click_card(&mut s, 0, "open", CTRL);
+    click_card(&mut s, 1, "check-note", Modifiers::NONE);
+    let ids = HashSet::from([s.app.rows[0].id, s.app.rows[1].id]);
+    click_card(&mut s, 1, "star", Modifiers::NONE);
+    assert!(s.app.rows[1].starred);
+    let source = card_pos(&s, 0, "open");
+    let target = egui::pos2(68., FIRST_TAG_Y);
+    drag_to(&mut s, source, target, true);
+    assert_eq!(s.app.selection.as_ref(), Some(&ids));
+    assert_eq!(s.app.catalog.untagged, 2);
+    let unmarked = card_pos(&s, 2, "open");
+    drag_to(&mut s, unmarked, target, false);
+    assert_eq!(s.app.rows[2].manual_tags(), ["блог"]);
+    assert_eq!(s.app.catalog.untagged, 2);
+    assert_eq!(s.app.selection.as_ref(), Some(&ids));
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.selection.is_none());
+}
+
+#[test]
+fn batch_select_all_is_limited_to_loaded_results_and_clears_on_filter_change() {
+    let mut s = tag_session();
+    insert_note(&mut s, "Первая", vec![]);
+    insert_note(&mut s, "Вторая", vec![]);
+    s.app.limit = 2;
+    s.app.refresh();
+    click_label(&mut s, "Выбрать");
+    let all = widget_pos(&s, "select-all-notes");
+    click(&mut s, all, egui::PointerButton::Primary);
+    let ids = HashSet::from([s.app.rows[0].id, s.app.rows[1].id]);
+    assert_eq!(s.app.selection.as_ref(), Some(&ids));
+    click(&mut s, all, egui::PointerButton::Primary);
+    assert_eq!(s.app.selection, Some(HashSet::new()));
+    click(&mut s, all, egui::PointerButton::Primary);
+    click_label(&mut s, "Показать ещё");
+    assert_eq!(s.app.rows.len(), 3);
+    assert_eq!(s.app.selection.as_ref(), Some(&ids));
+    click_label(&mut s, "Без тегов");
+    assert!(s.app.selection.is_none());
+    click_card(&mut s, 0, "open", CTRL);
+    assert_eq!(s.app.selection, Some(HashSet::from([s.app.rows[0].id])));
+    let query = widget_pos(&s, "query");
+    click(&mut s, query, egui::PointerButton::Primary);
+    s.event(Event::Text("Первая".into()));
+    assert_eq!(s.app.query, "Первая");
+    assert!(s.app.selection.is_none());
+}
+
+#[test]
 fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
     use egui::pos2;
     let mut s = tag_session();
@@ -856,13 +994,26 @@ fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
 }
 
 fn click(s: &mut Session, pos: egui::Pos2, button: egui::PointerButton) {
+    click_with(s, pos, button, Modifiers::NONE);
+}
+
+fn click_card(s: &mut Session, index: usize, part: &str, modifiers: Modifiers) {
+    let pos = card_pos(s, index, part);
+    click_with(s, pos, egui::PointerButton::Primary, modifiers);
+}
+
+fn click_with(s: &mut Session, pos: egui::Pos2, button: egui::PointerButton, modifiers: Modifiers) {
     s.event(Event::PointerMoved(pos));
     for pressed in [true, false] {
-        s.event(Event::PointerButton {
-            pos,
-            button,
-            pressed,
-            modifiers: Modifiers::NONE,
+        s.frame(RawInput {
+            modifiers,
+            events: vec![Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            }],
+            ..Default::default()
         });
     }
     s.frame(RawInput::default());

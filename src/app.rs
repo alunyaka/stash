@@ -74,6 +74,8 @@ pub struct App {
     pub page: Page,
     pub rows: Vec<Entry>,
     pub selected: usize,
+    // The reader has one current row. Checkmarks follow entry IDs independently.
+    pub selection: Option<HashSet<i64>>,
     pub query: String,
     pub filter: Filter,
     pub include_nested: bool,
@@ -126,6 +128,7 @@ impl App {
             page: Page::List,
             rows: vec![],
             selected: 0,
+            selection: None,
             query: String::new(),
             filter: Filter::All,
             include_nested: true,
@@ -250,13 +253,24 @@ impl App {
                 if index.is_none() && self.page != Page::Compose {
                     self.navigate(Page::List);
                 }
-                // Stay at the same position while sorting the untagged list.
+                // Results are newest first. After dropping several untagged notes,
+                // stay on the next one even when earlier rows also disappeared.
                 let next = if self.filter == Filter::Untagged {
-                    self.selected.min(rows.len().saturating_sub(1))
+                    selected_id
+                        .map_or(0, |id| rows.partition_point(|e| e.id > id))
+                        .min(rows.len().saturating_sub(1))
                 } else {
                     0
                 };
                 self.selected = index.unwrap_or(next);
+                if let Some(checked) = self.selection.take().filter(|_| !rows.is_empty()) {
+                    self.selection = Some(
+                        rows.iter()
+                            .map(|row| row.id)
+                            .filter(|id| checked.contains(id))
+                            .collect(),
+                    );
+                }
                 self.rows = rows;
             }
             Err(e) => self.error(e),
@@ -304,6 +318,7 @@ impl App {
         if !self.filtering_parent() {
             self.include_nested = true;
         }
+        self.selection = None;
         // Reveal a selected subtag even when it was chosen outside the sidebar.
         for path in self
             .query
@@ -336,6 +351,9 @@ impl App {
         self.previews.clear();
         self.edit_tags = false;
         self.raw_view = false;
+        if page == Page::Compose {
+            self.selection = None;
+        }
         self.page = page;
         self.focus = true;
         self.scroll = true;
@@ -453,17 +471,41 @@ impl App {
         }
     }
 
-    pub(crate) fn add_tag_to_entry(&mut self, id: i64, path: &str) {
-        if self.editing() || self.edit_tags || self.moving() {
+    pub(crate) fn toggle_note(&mut self, index: usize) {
+        if self.editing() || self.edit_tags {
             return;
         }
-        let result = self.db.lock().unwrap().add_tag(id, path);
+        if self.page == Page::Compose {
+            self.navigate(Page::List);
+        }
+        let id = self.rows[index].id;
+        let checked = self.selection.get_or_insert_with(HashSet::new);
+        if !checked.remove(&id) {
+            checked.insert(id);
+            self.selected = index;
+            self.previews.clear();
+        }
+    }
+
+    pub(crate) fn add_tag_to_entries(&mut self, ids: &[i64], path: &str) {
+        if self.editing() || self.edit_tags || self.moving() || ids.is_empty() {
+            return;
+        }
+        let result = self.db.lock().unwrap().add_tag_to_entries(ids, path);
         match result {
-            Ok(true) => {
+            Ok(0) if ids.len() == 1 => self.say(&format!("У записи уже есть тег #{path}")),
+            Ok(0) => self.say(&format!("У всех выбранных записей уже есть тег #{path}")),
+            Ok(count) => {
                 self.changed();
-                self.say(&format!("Добавлен тег #{path}"));
+                if ids.len() == 1 {
+                    self.say(&format!("Добавлен тег #{path}"));
+                } else {
+                    self.say(&format!(
+                        "Добавлен тег #{path} · Обновлено {count} из {}",
+                        ids.len()
+                    ));
+                }
             }
-            Ok(false) => self.say(&format!("У записи уже есть тег #{path}")),
             Err(err) => self.error(format!("Не удалось добавить тег. {err:#}")),
         }
     }
@@ -576,6 +618,8 @@ impl App {
             }
         } else if self.edit_tags {
             self.edit_tags = false;
+        } else if self.selection.is_some() {
+            self.selection = None;
         } else if self.page != Page::List {
             self.navigate(Page::List);
         } else if self.tray {

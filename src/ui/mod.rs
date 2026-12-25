@@ -193,7 +193,8 @@ pub fn render(app: &mut App, ctx: &Context) {
                     ("Ctrl + E", "Редактировать запись"),
                     ("Ctrl + 0", "Оформление"),
                     ("Ctrl + Enter", "Сохранить"),
-                    ("Esc", "Назад или скрыть окно"),
+                    ("Ctrl + щелчок", "Отметить запись или снять отметку"),
+                    ("Esc", "Отменить выбор или вернуться назад"),
                 ] { ui.monospace(keys); ui.label(action); ui.end_row(); }
             });
             ui.add_space(6.);

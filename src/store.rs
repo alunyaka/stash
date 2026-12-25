@@ -12,7 +12,7 @@ pub use tag_move::TagMove;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, params_from_iter, types::Value, Connection};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -415,36 +415,52 @@ impl Store {
     /// Assign one sidebar tag without turning existing inline tags into
     /// manual ones. A repeated drop, including onto an inline tag, is a no-op.
     pub fn add_tag(&mut self, id: i64, path: &str) -> Result<bool> {
+        Ok(self.add_tag_to_entries(&[id], path)? != 0)
+    }
+
+    /// Assign the same tag to the whole selection in one transaction. Return
+    /// the number of distinct notes changed. A missing note cancels the drop.
+    pub fn add_tag_to_entries(&mut self, ids: &[i64], path: &str) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (body, labels, manual_count): (String, String, Option<usize>) = tx
-            .query_row(
-                "SELECT c.body, c.tags, e.manual_tag_count
-                 FROM entries e JOIN content c ON c.rowid=e.id WHERE e.id=?",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .context("Запись не найдена")?;
-        let key = path.to_lowercase();
-        if labels.lines().any(|tag| tag.to_lowercase() == key) {
-            return Ok(false);
-        }
-
-        // Re-resolve the drop target, including implicit parents, in the
-        // same snapshot as the note. Never recreate a removed tag.
+        // Resolve the sidebar spelling and implicit parents once for the batch.
         let catalog = Catalog {
             tags: tag_index::catalog_tags(&tx)?,
             ..Default::default()
         };
         let position = catalog.tag_position(path).ok().context("Тег не найден")?;
-        let count = manual_count.unwrap_or_else(|| labels.lines().count());
-        let mut manual: Vec<_> = labels.lines().take(count).map(str::to_owned).collect();
-        ensure!(manual.len() == count, "Повреждены данные тегов");
-        manual.push(catalog.tags[position].0.clone());
-        TagIndex::new(&body, &manual).apply(&tx, id, &body)?;
+        let target = &catalog.tags[position].0;
+        let key = target.to_lowercase();
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut changed = 0;
+        let mut note = tx.prepare(
+            "SELECT c.body, c.tags, e.manual_tag_count
+             FROM entries e JOIN content c ON c.rowid=e.id WHERE e.id=?",
+        )?;
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let (body, labels, manual_count): (String, String, Option<usize>) = note
+                .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .context("Запись не найдена")?;
+            if labels.lines().any(|tag| tag.to_lowercase() == key) {
+                continue;
+            }
+            let count = manual_count.unwrap_or_else(|| labels.lines().count());
+            let mut manual: Vec<_> = labels.lines().take(count).map(str::to_owned).collect();
+            ensure!(manual.len() == count, "Повреждены данные тегов");
+            manual.push(target.clone());
+            TagIndex::new(&body, &manual).apply(&tx, id, &body)?;
+            changed += 1;
+        }
+        drop(note);
         tx.commit()?;
-        Ok(true)
+        Ok(changed)
     }
 
     pub fn delete(&mut self, id: i64) -> Result<()> {
@@ -825,7 +841,84 @@ mod tests {
     }
 
     #[test]
-    fn add_tag_moves_file_only_note_out_of_untagged_without_reimporting() -> Result<()> {
+    fn batch_tag_counts_distinct_changes_and_keeps_inline_tags_inline() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let inline = store.insert(&Draft {
+            body: "Сводка #Проект/Логи".into(),
+            ..Draft::default()
+        })?;
+        let manual = store.insert(&Draft {
+            tags: vec!["проект/логи".into()],
+            body: "Готово".into(),
+            ..Draft::default()
+        })?;
+        let mixed = store.insert(&Draft {
+            tags: vec!["важное".into()],
+            body: "Ошибка #сервер".into(),
+            ..Draft::default()
+        })?;
+        let fresh = store.insert(&Draft {
+            body: "Новая запись".into(),
+            ..Draft::default()
+        })?;
+        let outside = store.insert(&Draft {
+            body: "Вне выделения".into(),
+            ..Draft::default()
+        })?;
+
+        let ids = [inline, mixed, manual, fresh, mixed];
+        assert_eq!(store.add_tag_to_entries(&ids, "ПРОЕКТ/ЛОГИ")?, 2);
+        assert_eq!(store.add_tag_to_entries(&ids, "проект/логи")?, 0);
+        assert_eq!(store.add_tag_to_entries(&[], "Проект/Логи")?, 0);
+        let rows = store.search("#проект/логи", false, 10)?;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].manual_tags(), ["Проект/Логи"]);
+        assert_eq!(rows[1].manual_tags(), ["важное", "Проект/Логи"]);
+        assert_eq!(rows[1].tags, ["важное", "Проект/Логи", "сервер"]);
+        assert_eq!(rows[1].body, "Ошибка #сервер");
+        assert_eq!(rows[2].manual_tags(), ["проект/логи"]);
+        assert!(rows[3].manual_tags().is_empty());
+        assert_eq!(store.catalog()?.untagged, 1);
+        assert_eq!(
+            store.search_filtered("", Filter::Untagged, 1, false)?[0].id,
+            outside
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_tag_rolls_back_earlier_notes_when_one_disappears() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let source = store.insert(&Draft {
+            body: "#Работа/Логи".into(),
+            ..Draft::default()
+        })?;
+        let first = store.insert(&Draft {
+            body: "Ответ #задача".into(),
+            ..Draft::default()
+        })?;
+        let missing = store.insert(&Draft {
+            body: "Лишнее".into(),
+            ..Draft::default()
+        })?;
+        store.delete(missing)?;
+        let before = store.catalog()?.tags;
+        assert!(store
+            .add_tag_to_entries(&[first, missing, source], "работа")
+            .is_err());
+        assert!(store.search("#работа", false, 5)?.is_empty());
+        assert!(store.search("Ответ", false, 1)?[0].manual_tags().is_empty());
+        assert_eq!(store.catalog()?.tags, before);
+        // The same implicit parent can still be assigned after rolling back.
+        assert_eq!(store.add_tag_to_entries(&[first, source], "работа")?, 2);
+        assert_eq!(store.search("#работа", false, 5)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_tag_moves_file_only_note_out_of_untagged_without_reimporting() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut store = Store::open(root.path())?;
         store.insert(&Draft {
@@ -843,11 +936,16 @@ mod tests {
         let before = store
             .search_filtered("", Filter::Untagged, 1, false)?
             .remove(0);
-        assert!(store.add_tag(id, "Работа/Сеть")?);
+        let other = store.insert(&Draft {
+            body: "Проверить сеть".into(),
+            ..Draft::default()
+        })?;
+        assert_eq!(store.add_tag_to_entries(&[id, other], "Работа/Сеть")?, 2);
         drop(store);
 
         let store = Store::open(root.path())?;
         assert_eq!(store.catalog()?.untagged, 0);
+        assert_eq!(store.search("#работа/сеть", false, 3)?.len(), 3);
         let row = store
             .search("timeout server #работа/сеть", true, 1)?
             .remove(0);

@@ -1,10 +1,11 @@
 //! Dropping a note adds one tag. Moving a tag branch requires confirmation.
 use super::*;
 use crate::store::TagMove;
+use std::sync::Arc;
 
 enum Drag {
     Tag(String),
-    Note { id: i64, peek: bool },
+    Notes { ids: Arc<[i64]>, peek: bool },
 }
 
 fn begin(ctx: &Context, source: Drag) {
@@ -13,7 +14,7 @@ fn begin(ctx: &Context, source: Drag) {
 }
 
 pub(super) fn note_source(app: &App, id: i64, card: &Response, star: &Response) {
-    // Capture the id at press time. A refresh can reorder the list mid-drag,
+    // Capture the IDs at press time. A refresh can reorder the list mid-drag,
     // and a fast gesture can move and release before the next list frame.
     if card.is_pointer_button_down_on()
         && !star.is_pointer_button_down_on()
@@ -23,14 +24,21 @@ pub(super) fn note_source(app: &App, id: i64, card: &Response, star: &Response) 
         && app.tag_menu.is_none()
         && !app.catalog.tags.is_empty()
     {
-        begin(&card.ctx, Drag::Note { id, peek: false });
+        let ids = if let Some(checked) = app.selection.as_ref().filter(|set| set.contains(&id)) {
+            let mut ids: Vec<_> = checked.iter().copied().collect();
+            ids.sort_unstable();
+            ids.into()
+        } else {
+            Arc::from([id])
+        };
+        begin(&card.ctx, Drag::Notes { ids, peek: false });
     }
 }
 
-pub(super) fn dragging_note(ctx: &Context) -> Option<i64> {
+pub(super) fn dragging_notes(ctx: &Context) -> Option<Arc<[i64]>> {
     match DragAndDrop::payload::<Drag>(ctx).as_deref() {
-        Some(Drag::Note { id, .. }) if ctx.input(|i| i.pointer.is_decidedly_dragging()) => {
-            Some(*id)
+        Some(Drag::Notes { ids, .. }) if ctx.input(|i| i.pointer.is_decidedly_dragging()) => {
+            Some(ids.clone())
         }
         _ => None,
     }
@@ -40,7 +48,7 @@ pub(super) fn dragging_note(ctx: &Context) -> Option<i64> {
 // over its tag labels. The flag lives only for the duration of this drag.
 pub(super) fn peek_sidebar(app: &App, ctx: &Context, rail: f32) -> bool {
     let source = DragAndDrop::payload::<Drag>(ctx);
-    let Some(Drag::Note { id, peek }) = source.as_deref() else {
+    let Some(Drag::Notes { ids, peek }) = source.as_deref() else {
         return false;
     };
     if !can_change(app) || !ctx.input(|i| i.focused) {
@@ -54,8 +62,8 @@ pub(super) fn peek_sidebar(app: &App, ctx: &Context, rail: f32) -> bool {
         if ctx.pointer_hover_pos().is_some_and(|p| p.x < rail) {
             DragAndDrop::set_payload(
                 ctx,
-                Drag::Note {
-                    id: *id,
+                Drag::Notes {
+                    ids: ids.clone(),
                     peek: true,
                 },
             );
@@ -93,7 +101,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
         DragAndDrop::payload::<Drag>(ui.ctx()).as_deref(),
         Some(Drag::Tag(_))
     );
-    let assigning = dragging_note(ui.ctx()).is_some();
+    let assigning = dragging_notes(ui.ctx()).is_some();
     ui.add_space(9.);
     let (header, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
@@ -160,7 +168,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
         }
         match source.as_ref() {
             Drag::Tag(name) => drag(app, ui, name, target, colors),
-            Drag::Note { id, .. } => drag_note(app, ui, *id, target, colors),
+            Drag::Notes { ids, .. } => drag_notes(app, ui, ids, target, colors),
         }
     }
 }
@@ -252,7 +260,7 @@ fn rows(
         let hovered = row.hovered()
             || row.has_focus()
             || arrow_hot
-            || (over && dragging_note(ui.ctx()).is_some());
+            || (over && dragging_notes(ui.ctx()).is_some());
         let mut menu_here = false;
         if !DragAndDrop::has_payload_of_type::<Drag>(ui.ctx()) {
             if enabled {
@@ -369,21 +377,26 @@ fn scroll_at_edge(ui: &Ui) {
     }
 }
 
-fn drag_note(app: &mut App, ui: &Ui, id: i64, target: Option<Target>, colors: Palette) {
+fn drag_notes(app: &mut App, ui: &Ui, ids: &[i64], target: Option<Target>, colors: Palette) {
     let ctx = ui.ctx();
     let released = ctx.input(|i| i.pointer.primary_released());
     if released {
         if let Some(index) = target.and_then(|t| t.row) {
             let path = app.catalog.tags[index].0.clone();
-            app.add_tag_to_entry(id, &path);
+            app.add_tag_to_entries(ids, &path);
             ctx.request_repaint();
         }
         return;
     }
-    if dragging_note(ctx).is_none() {
+    if dragging_notes(ctx).is_none() {
         return;
     }
-    let mut text = "Перетащите на тег".to_owned();
+    let total = ids.len();
+    let mut text = if total > 1 {
+        format!("Выбрано {total}  ·  Перетащите на тег")
+    } else {
+        "Перетащите на тег".to_owned()
+    };
     let mut expand = None;
     if let Some(Target {
         row: Some(index),
@@ -392,18 +405,26 @@ fn drag_note(app: &mut App, ui: &Ui, id: i64, target: Option<Target>, colors: Pa
     {
         let path = &app.catalog.tags[index].0;
         let key = path.to_lowercase();
-        let duplicate = app
+        let existing = app
             .rows
             .iter()
-            .find(|e| e.id == id)
-            .is_some_and(|e| e.tags.iter().any(|tag| tag.to_lowercase() == key));
-        let outline = if duplicate {
+            .filter(|e| ids.binary_search(&e.id).is_ok())
+            .filter(|e| e.tags.iter().any(|tag| tag.to_lowercase() == key))
+            .count();
+        let outline = if existing == total {
             text = format!("{}  Уже есть #{path}", icon::CHECK);
             colors.rail_muted
         } else {
             text = format!("{}  Добавить #{path}", icon::PLUS);
             colors.rail_accent
         };
+        if total > 1 {
+            if existing > 0 && existing < total {
+                text.push_str(&format!("  ·  {} из {total}", total - existing));
+            } else {
+                text.push_str(&format!("  ·  {}", list::note_count(total)));
+            }
+        }
         ui.painter()
             .rect_stroke(rect, 7, Stroke::new(1.5_f32, outline), StrokeKind::Inside);
         if app.catalog.has_children(index) && !app.expanded_tags.contains(&key) {
