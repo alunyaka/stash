@@ -5,6 +5,7 @@ use crate::{
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
 use stash::location::Location;
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -50,7 +51,7 @@ impl Edit {
     fn dirty(&self) -> bool {
         self.draft.body != self.original.body
             || self.draft.starred != self.original.starred
-            || self.tags != self.original.tags.join(" ")
+            || self.tags != self.original.manual_tags().join(" ")
             || self.files_changed()
     }
 }
@@ -67,6 +68,8 @@ pub struct App {
     pub selected: usize,
     pub query: String,
     pub starred_only: bool,
+    pub include_nested: bool,
+    pub expanded_tags: HashSet<String>,
     pub limit: usize,
     pub more: bool,
     pub draft: Draft,
@@ -81,6 +84,7 @@ pub struct App {
     pub help: bool,
     pub errors: Vec<String>,
     pub quick: ui::Quick,
+    pub finder: ui::Finder,
     pub catalog: Catalog,
     pub thumbnails: ui::Thumbnails,
     pub edit_tags: bool,
@@ -112,6 +116,8 @@ impl App {
             selected: 0,
             query: String::new(),
             starred_only: false,
+            include_nested: true,
+            expanded_tags: HashSet::new(),
             limit: PAGE_SIZE,
             more: false,
             draft: Draft::default(),
@@ -126,6 +132,7 @@ impl App {
             help: false,
             errors: vec![],
             quick: ui::Quick::default(),
+            finder: ui::Finder::default(),
             catalog: Catalog::default(),
             thumbnails: ui::Thumbnails::default(),
             edit_tags: false,
@@ -164,6 +171,7 @@ impl App {
     }
 
     fn changed(&mut self) {
+        self.finder.invalidate();
         let result = self.db.lock().unwrap().catalog();
         match result {
             Ok(catalog) => self.catalog = catalog,
@@ -177,11 +185,12 @@ impl App {
             return;
         }
         let selected_id = self.rows.get(self.selected).map(|e| e.id);
-        let result = self
-            .db
-            .lock()
-            .unwrap()
-            .search(&self.query, self.starred_only, self.limit + 1);
+        let result = self.db.lock().unwrap().search_tags(
+            &self.query,
+            self.starred_only,
+            self.limit + 1,
+            self.include_nested,
+        );
         match result {
             Ok(mut rows) => {
                 self.more = rows.len() > self.limit;
@@ -197,9 +206,43 @@ impl App {
         }
     }
 
+    pub fn toggle_tag(&mut self, query: String) {
+        if self.editing() {
+            return;
+        }
+        if self.query.trim().to_lowercase() == query.to_lowercase() {
+            self.query.clear();
+        } else {
+            self.query = query;
+        }
+        self.starred_only = false;
+        self.include_nested = true;
+        self.filter_changed();
+    }
+
+    pub fn filtering_parent(&self) -> bool {
+        self.query
+            .split_whitespace()
+            .filter_map(|token| token.strip_prefix('#'))
+            .any(|path| self.catalog.is_parent(path))
+    }
+
     pub fn filter_changed(&mut self) {
         if self.editing() {
             return;
+        }
+        if !self.filtering_parent() {
+            self.include_nested = true;
+        }
+        // Reveal a selected subtag even when it was chosen outside the sidebar.
+        for path in self
+            .query
+            .split_whitespace()
+            .filter_map(|token| token.strip_prefix('#'))
+        {
+            for (end, _) in path.match_indices('/').take(stash::tags::MAX_DEPTH - 1) {
+                self.expanded_tags.insert(path[..end].to_lowercase());
+            }
         }
         self.navigate(Page::List);
         self.limit = PAGE_SIZE;
@@ -261,7 +304,7 @@ impl App {
         let tags = if self.edit_tags {
             self.detail_tags.clone()
         } else {
-            original.tags.join(" ")
+            original.manual_tags().join(" ")
         };
         self.navigate(Page::Compose);
         self.edit = Some(Edit {
@@ -399,22 +442,30 @@ impl App {
         }
     }
 
+    fn open_result(&mut self, ctx: &Context, query: String, id: i64) {
+        self.query = query;
+        self.starred_only = false;
+        self.include_nested = true;
+        self.filter_changed();
+        if let Some(index) = self.rows.iter().position(|row| row.id == id) {
+            self.selected = index;
+            self.navigate(Page::Detail);
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("query")));
+        } else {
+            self.error("Запись больше не найдена");
+        }
+        #[cfg(windows)]
+        self.show(ctx, self.page);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
     pub fn copy_selected(&mut self, ctx: &Context) {
         let Some(entry) = self.rows.get(self.selected) else {
             return;
         };
-        if !entry.body.is_empty() {
-            ctx.copy_text(entry.body.clone());
-            self.say("Текст скопирован");
-        } else {
-            #[cfg(windows)]
-            {
-                let files: Vec<_> = entry.files.iter().map(|f| &f.path).collect();
-                match arboard::Clipboard::new().and_then(|mut c| c.set().file_list(&files)) {
-                    Ok(()) => self.say("Файлы скопированы"),
-                    Err(_) => self.error("Не удалось скопировать файлы"),
-                }
-            }
+        match copy_entry(ctx, entry) {
+            Ok(msg) => self.say(msg),
+            Err(err) => self.error(err),
         }
     }
 
@@ -493,8 +544,16 @@ impl App {
         use crate::shell::Action;
         while let Some(action) = self.shell.as_ref().and_then(|s| s.rx.try_recv().ok()) {
             match action {
-                Action::Compose => self.quick.open(),
+                Action::Compose => {
+                    self.finder.dismiss(ctx);
+                    self.quick.open();
+                }
                 Action::Search => {
+                    self.quick.dismiss(ctx);
+                    self.finder.open();
+                }
+                Action::Library => {
+                    self.finder.dismiss(ctx);
                     self.quick.dismiss(ctx);
                     self.show(ctx, Page::List);
                     if !self.editing() {
@@ -529,6 +588,7 @@ impl App {
                 }
                 Action::Available => self.tray = true,
                 Action::Quit => {
+                    self.finder.dismiss(ctx);
                     self.quick.dismiss(ctx);
                     if self.any_draft() {
                         self.show(ctx, self.page);
@@ -642,7 +702,10 @@ impl App {
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, k));
         if key(Key::Escape) {
-            if self.confirm.take().is_none() && !std::mem::take(&mut self.help) {
+            if self.confirm.take().is_none()
+                && !std::mem::take(&mut self.help)
+                && !ui::dismiss_suggestions(ctx)
+            {
                 self.back(ctx);
             }
             return;
@@ -730,9 +793,27 @@ impl eframe::App for App {
         // Closing the modal, including via Esc or the tray, drops the preview.
         self.settings.preview.unwrap_or(self.theme).apply(ctx);
         if self.moving() {
+            self.finder.dismiss(ctx);
             self.quick.dismiss(ctx);
             ctx.request_repaint();
-        } else if ui::quick_window(&mut self.quick, &mut self.db.lock().unwrap(), ctx) {
+        } else if self.finder.visible() {
+            let blocked = self.editing() || self.edit_tags || self.confirm.is_some();
+            let chosen = self.finder.show(
+                ctx,
+                &self.db.lock().unwrap(),
+                &self.catalog.tags,
+                &mut self.thumbnails,
+                blocked,
+            );
+            if let Some((query, id)) = chosen {
+                self.open_result(ctx, query, id);
+            }
+        } else if ui::quick_window(
+            &mut self.quick,
+            &mut self.db.lock().unwrap(),
+            ctx,
+            &self.catalog.tags,
+        ) {
             self.changed();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
@@ -749,6 +830,23 @@ impl eframe::App for App {
             },
         );
     }
+}
+
+pub(crate) fn copy_entry(ctx: &Context, entry: &Entry) -> Result<&'static str, &'static str> {
+    if !entry.body.is_empty() {
+        ctx.copy_text(entry.body.clone());
+        return Ok("Текст скопирован");
+    }
+    #[cfg(windows)]
+    {
+        let files: Vec<_> = entry.files.iter().map(|f| &f.path).collect();
+        arboard::Clipboard::new()
+            .and_then(|mut c| c.set().file_list(&files))
+            .map(|()| "Файлы скопированы")
+            .map_err(|_| "Не удалось скопировать файлы")
+    }
+    #[cfg(not(windows))]
+    Err("Копирование файлов доступно в Windows")
 }
 
 pub fn parse_tags(tags: &str) -> Vec<String> {

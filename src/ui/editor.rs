@@ -22,16 +22,10 @@ pub(super) fn tag_field(
     buffer: &mut String,
     width: f32,
     colors: Palette,
+    tags: &[(String, usize)],
 ) -> Response {
     ui.label(RichText::new(icon::TAG).size(19.).color(colors.muted));
-    ui.add_sized(
-        [width, 30.],
-        TextEdit::singleline(buffer)
-            .id(id)
-            .frame(false)
-            .hint_text("Теги через пробел")
-            .font(FontId::proportional(14.)),
-    )
+    suggest::tags(ui, id, buffer, width, tags)
 }
 
 pub fn compose(app: &mut App, ctx: &Context) {
@@ -157,15 +151,14 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     .max_height(text_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let response = ui.add_sized(
-                            [ui.available_width(), text_height],
-                            TextEdit::multiline(&mut draft.body)
-                                .id(Id::new(if editing { "edit-body" } else { "draft" }))
-                                .font(TextStyle::Monospace)
-                                .frame(false)
-                                .desired_rows(3)
-                                .hint_text("Введите текст или вставьте скриншот, код, файлы…")
-                                .desired_width(f32::INFINITY),
+                        let response = suggest::body(
+                            ui,
+                            Id::new(if editing { "edit-body" } else { "draft" }),
+                            &mut draft.body,
+                            text_height,
+                            FontId::monospace(14.),
+                            "Введите текст или вставьте скриншот, код, файлы…",
+                            &app.catalog.tags,
                         );
                         if app.focus && app.page == Page::Compose {
                             response.request_focus();
@@ -190,6 +183,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                         tags,
                         ui.available_width() - 38.,
                         colors,
+                        &app.catalog.tags,
                     );
                 });
             });
@@ -462,7 +456,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                     .clicked()
                     {
                         app.edit_tags = !app.edit_tags;
-                        app.detail_tags = app.rows[idx].tags.join(" ");
+                        app.detail_tags = app.rows[idx].manual_tags().join(" ");
                         if app.edit_tags {
                             ctx.memory_mut(|m| {
                                 m.request_focus(Id::new(("entry_tags", app.rows[idx].id)))
@@ -497,6 +491,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         &mut app.detail_tags,
                         ui.available_width() - 148.,
                         colors,
+                        &app.catalog.tags,
                     );
                     if button(ui, "Применить").clicked()
                         || (!app.settings.open
@@ -571,8 +566,6 @@ pub fn detail(app: &mut App, ctx: &Context) {
         app.error(err);
     }
     if let Some(query) = query {
-        app.query = query;
-        app.starred_only = false;
-        app.filter_changed();
+        app.toggle_tag(query);
     }
 }

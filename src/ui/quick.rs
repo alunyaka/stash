@@ -67,8 +67,11 @@ impl Quick {
         true
     }
 
-    fn draw(&mut self, ctx: &Context, db: &mut Store) -> bool {
-        if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
+    fn draw(&mut self, ctx: &Context, db: &mut Store, tags: &[(String, usize)]) -> bool {
+        if ctx.input(|i| i.viewport().close_requested())
+            || (ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                && !suggest::dismiss_suggestions(ctx))
+        {
             self.dismiss(ctx);
             return false;
         }
@@ -98,17 +101,20 @@ impl Quick {
         let mut submit = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
         let mut cancel = false;
         CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(colors.panel)
-                    .stroke(Stroke::new(1_f32, colors.line))
-                    .inner_margin(Margin::symmetric(15, 10)),
-            )
+            .frame(popup_frame(ctx, colors))
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 5.;
+                ui.spacing_mut().item_spacing.y = 6.;
                 ui.horizontal(|ui| {
-                    ui.colored_label(colors.accent, RichText::new(icon::NOTE_PENCIL).size(21.));
-                    ui.label(bold("Быстрая запись", 15.));
+                    let (badge, _) = ui.allocate_exact_size(vec2(33., 33.), Sense::hover());
+                    ui.painter().rect_filled(badge, 10, colors.tint);
+                    ui.painter().text(
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        icon::NOTE_PENCIL,
+                        FontId::proportional(21.),
+                        colors.accent,
+                    );
+                    ui.label(bold("Быстрая запись", 17.));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if tool(
                             ui,
@@ -153,20 +159,20 @@ impl Quick {
                     ui.add(Label::new(RichText::new(msg).size(13.).color(colors.red)).truncate());
                 }
                 let files = !self.draft.files.is_empty();
-                let h = (ui.available_height() - if files { 109. } else { 58. }).max(44.);
+                ui.add_space(6.);
+                let h = (ui.available_height() - if files { 113. } else { 61. }).max(44.);
                 ScrollArea::vertical()
                     .max_height(h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.add_sized(
-                            [ui.available_width(), h],
-                            TextEdit::multiline(&mut self.draft.body)
-                                .id(Id::new("quick-body"))
-                                .frame(false)
-                                .desired_width(f32::INFINITY)
-                                .font(FontId::proportional(17.))
-                                .desired_rows(2)
-                                .hint_text("Текст, код или скриншот…"),
+                        suggest::body(
+                            ui,
+                            Id::new("quick-body"),
+                            &mut self.draft.body,
+                            h,
+                            FontId::proportional(18.),
+                            "Текст, #тег или скриншот…",
+                            tags,
                         );
                     });
                 if files {
@@ -194,8 +200,9 @@ impl Quick {
                         ui,
                         Id::new("quick-tags"),
                         &mut self.tags,
-                        ui.available_width() - 255.,
+                        ui.available_width() - 278.,
                         colors,
+                        tags,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let valid =
@@ -204,7 +211,10 @@ impl Quick {
                             .add_enabled_ui(valid, |ui| primary(ui, "Сохранить"))
                             .inner
                             .clicked();
-                        ui.label(small("Ctrl + Enter"));
+                        submit |= ui
+                            .add_enabled_ui(valid, |ui| keycap(ui, "Ctrl + Enter", colors))
+                            .inner
+                            .clicked();
                     });
                 });
             });
@@ -216,7 +226,12 @@ impl Quick {
     }
 }
 
-pub fn quick_window(quick: &mut Quick, db: &mut Store, ctx: &Context) -> bool {
+pub fn quick_window(
+    quick: &mut Quick,
+    db: &mut Store,
+    ctx: &Context,
+    tags: &[(String, usize)],
+) -> bool {
     if !quick.visible {
         return false;
     }
@@ -228,9 +243,9 @@ pub fn quick_window(quick: &mut Quick, db: &mut Store, ctx: &Context) -> bool {
         .with_visible(false)
         .with_always_on_top()
         .with_drag_and_drop(true)
-        .with_inner_size([570., 242.]);
+        .with_inner_size([620., 262.]);
     ctx.show_viewport_immediate(ViewportId::from_hash_of("quick"), builder, |ctx, _| {
-        quick.draw(ctx, db)
+        quick.draw(ctx, db, tags)
     })
 }
 

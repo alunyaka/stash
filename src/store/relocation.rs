@@ -243,7 +243,7 @@ mod tests {
         let log = dir.join("Сервер.log");
         fs::write(&log, "connection timeout")?;
         db.insert(&Draft {
-            body: "# Заметка".into(),
+            body: "# Заметка #Проект/Тест".into(),
             tags: vec!["Код".into()],
             starred: true,
             files: vec![Incoming::File(log), Incoming::Png(vec![42; 95_000])],
@@ -272,7 +272,10 @@ mod tests {
         assert_eq!(fs::read_to_string(to.join("unrelated.txt"))?, "other");
         assert_eq!(profile.resolve()?, to);
         assert_eq!(db.root(), to);
-        let after = db.search("connection #код", true, 10)?.remove(0);
+        let after = db
+            .search("connection #код #проект/тест", true, 10)?
+            .remove(0);
+        assert_eq!(after.manual_tags(), ["Код"]);
         assert_eq!(
             (after.id, after.created_at, after.body, after.tags),
             (before.id, before.created_at, before.body, before.tags)

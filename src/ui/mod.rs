@@ -1,17 +1,21 @@
 mod editor;
+mod finder;
 mod list;
 mod markdown;
 mod quick;
 mod settings;
+mod suggest;
 mod theme;
 mod thumbnails;
 use crate::app::{App, Confirm, Page};
 pub use editor::Previews;
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
+pub use finder::Finder;
 pub use quick::{quick_window, Quick};
 pub use settings::{settings_window, Settings};
 use std::time::Instant;
+pub(crate) use suggest::dismiss_suggestions;
 pub use theme::{by_id, Preset};
 use theme::{palette, Palette};
 pub(crate) use thumbnails::Thumbnails;
@@ -198,7 +202,7 @@ pub fn render(app: &mut App, ctx: &Context) {
                 for (keys, action) in [
                     ("Ctrl + Alt + Space", "Быстрая запись"),
                     ("Ctrl + Alt + C", "Скопировать и сохранить"),
-                    ("Ctrl + Alt + F", "Открыть поиск"),
+                    ("Ctrl + Alt + F", "Быстрый поиск"),
                     ("Ctrl + N", "Новая запись в библиотеке"),
                     ("Ctrl + E", "Редактировать запись"),
                     ("Ctrl + 0", "Оформление"),
@@ -259,4 +263,26 @@ pub fn render(app: &mut App, ctx: &Context) {
             app.confirm = None;
         }
     }
+}
+
+// Native corner clipping is applied in desktop.rs at the window's actual DPI.
+fn popup_frame(ctx: &Context, colors: Palette) -> Frame {
+    // The Win32 region and egui stroke round at slightly different pixel boundaries.
+    ctx.layer_painter(LayerId::background())
+        .rect_filled(ctx.screen_rect(), 0, colors.line);
+    Frame::new()
+        .fill(colors.panel)
+        .stroke(Stroke::new(1_f32, colors.line))
+        .corner_radius(16)
+        .inner_margin(Margin::symmetric(18, 12))
+}
+
+fn keycap(ui: &mut Ui, label: &str, colors: Palette) -> Response {
+    ui.add(
+        Button::new(RichText::new(label).size(12.).color(colors.muted))
+            .stroke(Stroke::new(1_f32, colors.line))
+            .fill(colors.list)
+            .min_size(vec2(0., 24.))
+            .corner_radius(6),
+    )
 }

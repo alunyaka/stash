@@ -18,6 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub enum Action {
     Compose,
     Search,
+    Library,
     Capture(Result<crate::store::Draft, String>),
     Quit,
     Warning(String),
@@ -33,9 +34,11 @@ pub struct Shell {
 }
 
 const COMPOSE: usize = 1;
-const SEARCH: usize = 2;
+// Earlier EXEs also post command 2 when launching a second instance.
+const LIBRARY: usize = 2;
 const CAPTURE: usize = 3;
 const QUIT: usize = 4;
+const SEARCH: usize = 5;
 const HOTKEYS: [(usize, u32, &str); 3] = [
     (COMPOSE, VK_SPACE as u32, "Ctrl+Alt+Space"),
     (SEARCH, b'F' as u32, "Ctrl+Alt+F"),
@@ -51,7 +54,7 @@ const CLASS: *const u16 = w!("Stash.Tray");
 pub fn show_running_instance() -> bool {
     unsafe {
         let hwnd = FindWindowW(CLASS, null());
-        !hwnd.is_null() && PostMessageW(hwnd, MENU, SEARCH, 0) != 0
+        !hwnd.is_null() && PostMessageW(hwnd, MENU, LIBRARY, 0) != 0
     }
 }
 static TASKBAR_CREATED: LazyLock<u32> =
@@ -79,7 +82,7 @@ pub fn start(ctx: egui::Context, icon: egui::IconData, main_hwnd: isize) -> io::
                     // winit explicitly so capture and exit also work while hidden.
                     let main = main_hwnd as HWND;
                     unsafe {
-                        if !main.is_null() && IsWindowVisible(main) == 0 {
+                        if !main.is_null() && (IsWindowVisible(main) == 0 || IsIconic(main) != 0) {
                             PostMessageW(main, WM_PAINT, 0, 0);
                             // egui delivers ViewportCommand::Close on the next frame.
                             if quit {
@@ -192,7 +195,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     match msg {
         TRAY => {
             let command = match lp as u32 {
-                WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => SEARCH,
+                WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => LIBRARY,
                 WM_RBUTTONUP => menu(hwnd),
                 _ => 0,
             };
@@ -221,11 +224,11 @@ unsafe fn menu(hwnd: HWND) -> usize {
     if popup.is_null() {
         return 0;
     }
+    AppendMenuW(popup, MF_STRING, LIBRARY, w!("Открыть Stash"));
     AppendMenuW(popup, MF_STRING, COMPOSE, w!("Быстрая запись"));
-    AppendMenuW(popup, MF_STRING, SEARCH, w!("Поиск"));
     AppendMenuW(popup, MF_SEPARATOR, 0, null());
     AppendMenuW(popup, MF_STRING, QUIT, w!("Выйти"));
-    SetMenuDefaultItem(popup, SEARCH as u32, 0);
+    SetMenuDefaultItem(popup, LIBRARY as u32, 0);
     SetForegroundWindow(hwnd);
     let id = TrackPopupMenu(
         popup,
@@ -290,7 +293,8 @@ fn run(hwnd: HWND, icon: egui::IconData, balloons: mpsc::Receiver<String>, send:
         match msg.message {
             WM_HOTKEY | MENU if msg.hwnd == hwnd => match msg.wParam {
                 COMPOSE => send(Action::Compose),
-                SEARCH => send(Action::Search),
+                SEARCH if msg.message == WM_HOTKEY => send(Action::Search),
+                LIBRARY if msg.message == MENU => send(Action::Library),
                 CAPTURE if msg.message == WM_HOTKEY => {
                     send(Action::Capture(crate::capture::selection()))
                 }

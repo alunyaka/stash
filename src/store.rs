@@ -1,11 +1,14 @@
 //! Local SQLite store. External files are imported only on explicit saves.
 
 mod relocation;
+mod tag_index;
+
+use tag_index::TagIndex;
 
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, params_from_iter, types::Value, Connection};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -58,12 +61,22 @@ pub struct Entry {
     pub tags: Vec<String>,
     pub starred: bool,
     pub files: Vec<Attachment>,
+    manual_tag_count: usize,
+}
+
+impl Entry {
+    /// Only the tags from the separate input should be fed back into Draft::tags.
+    pub fn manual_tags(&self) -> &[String] {
+        &self.tags[..self.manual_tag_count.min(self.tags.len())]
+    }
 }
 
 #[derive(Default)]
 pub struct Catalog {
     pub count: usize,
     pub starred: usize,
+    /// Complete paths in preorder, including implicit ancestors. Counts are
+    /// distinct entries in the whole subtree, independent of the current query.
     pub tags: Vec<(String, usize)>,
 }
 
@@ -101,7 +114,8 @@ impl Store {
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 starred INTEGER NOT NULL,
-                folder TEXT UNIQUE
+                folder TEXT UNIQUE,
+                manual_tag_count INTEGER
              );
              CREATE TABLE IF NOT EXISTS files (
                 entry_id INTEGER REFERENCES entries ON DELETE CASCADE,
@@ -125,7 +139,7 @@ impl Store {
             "Не найдена папка вложений {}",
             attachments.display()
         );
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             root.join("stash.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
@@ -136,6 +150,7 @@ impl Store {
              JOIN content c ON e.id=c.rowid JOIN files f ON f.entry_id=e.id LIMIT 0",
         )
         .context("Файл не содержит базу данных Stash")?;
+        tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
         let store = Self { db, attachments };
         store.retry_removals()?;
         Ok(store)
@@ -182,19 +197,19 @@ impl Store {
             staged = StagedFiles::copy(&self.attachments, &draft.files, &originals)?;
             staged.folder()
         };
-        let (tags, keys) = tag_fields(&draft.tags);
+        let tags = TagIndex::new(&draft.body, &draft.tags);
         let tx = self.db.transaction()?;
         let id = if let Some(id) = id {
             // Refuse to replace a folder if another writer changed it during staging.
             let n = tx.execute(
-                "UPDATE entries SET starred=?,folder=? WHERE id=? AND folder IS ?",
-                params![draft.starred, folder, id, previous],
+                "UPDATE entries SET starred=?,folder=?,manual_tag_count=? WHERE id=? AND folder IS ?",
+                params![draft.starred, folder, tags.manual_count, id, previous],
             )?;
             ensure!(n == 1, "Запись была удалена или изменена");
             let file_text = (!unchanged).then_some(&staged.file_text);
             let n = tx.execute(
                 "UPDATE content SET body=?,tags=?,tag_keys=?,file_text=coalesce(?,file_text) WHERE rowid=?",
-                params![draft.body, tags, keys, file_text, id],
+                params![draft.body, tags.labels, tags.keys, file_text, id],
             )?;
             ensure!(n == 1, "Не удалось обновить содержимое записи");
             if !unchanged {
@@ -206,13 +221,13 @@ impl Store {
             id
         } else {
             tx.execute(
-                "INSERT INTO entries(starred,folder) VALUES (?,?)",
-                params![draft.starred, folder],
+                "INSERT INTO entries(starred,folder,manual_tag_count) VALUES (?,?,?)",
+                params![draft.starred, folder, tags.manual_count],
             )?;
             let id = tx.last_insert_rowid();
             tx.execute(
                 "INSERT INTO content(rowid,body,tags,file_text,tag_keys) VALUES (?,?,?,?,?)",
-                params![id, draft.body, tags, staged.file_text, keys],
+                params![id, draft.body, tags.labels, staged.file_text, tags.keys],
             )?;
             id
         };
@@ -256,8 +271,20 @@ impl Store {
 
     /// Unqualified words are prefix matches. Each #tag requires an exact, case-insensitive match.
     pub fn search(&self, q: &str, starred_only: bool, limit: usize) -> Result<Vec<Entry>> {
+        self.search_tags(q, starred_only, limit, false)
+    }
+
+    /// Optionally include descendants of each #tag. Use literal separators so
+    /// #work finds work/logs but never workshop or project/work.
+    pub fn search_tags(
+        &self,
+        q: &str,
+        starred_only: bool,
+        limit: usize,
+        include_nested: bool,
+    ) -> Result<Vec<Entry>> {
         let mut sql = String::from(
-            "SELECT e.id,e.created_at,e.starred,e.folder,c.body,c.tags
+            "SELECT e.id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count
              FROM entries e JOIN content c ON c.rowid=e.id WHERE 1",
         );
         let mut args = Vec::<Value>::new();
@@ -267,8 +294,14 @@ impl Store {
         }
         for token in q.split_whitespace() {
             if let Some(tag) = token.strip_prefix('#').filter(|t| !t.is_empty()) {
-                sql.push_str(" AND instr(c.tag_keys, ?) > 0");
-                args.push(format!("\n{}\n", tag.to_lowercase()).into());
+                let tag = tag.to_lowercase();
+                args.push(format!("\n{tag}\n").into());
+                if include_nested {
+                    sql.push_str(" AND (instr(c.tag_keys, ?) > 0 OR instr(c.tag_keys, ?) > 0)");
+                    args.push(format!("\n{tag}/").into());
+                } else {
+                    sql.push_str(" AND instr(c.tag_keys, ?) > 0");
+                }
             } else {
                 // Do not interpret snippets or user text as FTS5 expressions.
                 words.push(format!("\"{}\"*", token.replace('"', "\"\"")));
@@ -286,16 +319,18 @@ impl Store {
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
             let folder: Option<String> = row.get(3)?;
+            let tags: Vec<_> = row
+                .get::<_, String>(5)?
+                .lines()
+                .map(str::to_owned)
+                .collect();
             result.push(Entry {
                 id,
                 created_at: row.get(1)?,
                 starred: row.get(2)?,
                 body: row.get(4)?,
-                tags: row
-                    .get::<_, String>(5)?
-                    .lines()
-                    .map(str::to_owned)
-                    .collect(),
+                manual_tag_count: row.get::<_, Option<usize>>(6)?.unwrap_or(tags.len()),
+                tags,
                 files: self.read_files(id, folder.as_deref())?,
             });
         }
@@ -309,22 +344,10 @@ impl Store {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let mut groups = std::collections::BTreeMap::new();
-        let mut statement = self
-            .db
-            .prepare("SELECT tags FROM content WHERE tags <> ''")?;
-        for tags in statement.query_map([], |row| row.get::<_, String>(0))? {
-            for tag in tags?.lines() {
-                let group = groups
-                    .entry(tag.to_lowercase())
-                    .or_insert_with(|| (tag.to_owned(), 0));
-                group.1 += 1;
-            }
-        }
         Ok(Catalog {
             count,
             starred,
-            tags: groups.into_values().collect(),
+            tags: tag_index::catalog_tags(&self.db)?,
         })
     }
 
@@ -337,13 +360,14 @@ impl Store {
         Ok(())
     }
 
+    /// Change only explicitly assigned tags, retaining all tags in the text.
     pub fn set_tags(&self, id: i64, tags: &[String]) -> Result<()> {
-        let (tags, keys) = tag_fields(tags);
-        let n = self.db.execute(
-            "UPDATE content SET tags=?,tag_keys=? WHERE rowid=?",
-            params![tags, keys, id],
-        )?;
-        ensure!(n == 1, "Запись не найдена");
+        let tx = self.db.unchecked_transaction()?;
+        let body: String = tx
+            .query_row("SELECT body FROM content WHERE rowid=?", [id], |r| r.get(0))
+            .context("Не удалось найти запись")?;
+        TagIndex::new(&body, tags).apply(&tx, id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -388,19 +412,6 @@ impl Store {
         );
         Ok(self.attachments.join(folder))
     }
-}
-
-fn tag_fields(tags: &[String]) -> (String, String) {
-    let mut seen = HashSet::new();
-    let tags = tags
-        .iter()
-        .flat_map(|s| s.split_whitespace())
-        .map(|t| t.trim_start_matches('#'))
-        .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let keys = format!("\n{}\n", tags.to_lowercase());
-    (tags, keys)
 }
 
 // Original names are display data. An extension may be copied but never a user path.
@@ -518,6 +529,176 @@ fn index_file(path: &Path, budget: &mut usize, text: &mut String) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tag_tree_groups_siblings_and_counts_each_entry_once_per_branch() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        for body in [
+            "#Работа/Сеть/Тест #работа/сеть/Логи #РАБОТА",
+            "#РАБОТА/СЕТЬ/логи #Работа/Код",
+            "#работа-вчера #Запас",
+        ] {
+            store.insert(&Draft {
+                body: body.into(),
+                ..Draft::default()
+            })?;
+        }
+        let tree = store.catalog()?;
+        assert_eq!(
+            tree.tags,
+            [
+                ("Запас".to_owned(), 1),
+                ("Работа".to_owned(), 2),
+                ("Работа/Код".to_owned(), 1),
+                ("Работа/Сеть".to_owned(), 2),
+                ("Работа/Сеть/Логи".to_owned(), 2),
+                ("Работа/Сеть/Тест".to_owned(), 1),
+                ("работа-вчера".to_owned(), 1),
+            ]
+        );
+        assert!(!tree.has_children(usize::MAX));
+        assert!(tree.is_parent("РАБОТА/сеть"));
+        assert!(!tree.is_parent("работ"));
+        for (i, (path, count)) in tree.tags.iter().enumerate() {
+            assert_eq!(tree.has_children(i), matches!(i, 1 | 3));
+            assert_eq!(tree.is_parent(path), tree.has_children(i));
+            assert_eq!(
+                store
+                    .search_tags(&format!("#{path}"), false, 20, true)?
+                    .len(),
+                *count
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_search_requires_each_tag_at_a_segment_boundary() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let expected = store.insert(&Draft {
+            body: "Timeout #work/api/http".into(),
+            tags: vec!["Logs/Server".into()],
+            starred: true,
+            ..Draft::default()
+        })?;
+        for body in [
+            "Timeout #work/api #logs",
+            "Timeout #work/apix #logs",
+            "Timeout #workshop/api #logs",
+            "Timeout #other/work/api #logs",
+            "Timeout #work/api #logs-extra",
+        ] {
+            store.insert(&Draft {
+                body: body.into(),
+                ..Draft::default()
+            })?;
+        }
+        let q = "time #WORK/api #logs";
+        assert_eq!(store.search(q, false, 20)?.len(), 1);
+        assert_eq!(store.search_tags(q, false, 20, false)?.len(), 1);
+        assert_eq!(store.search_tags(q, false, 20, true)?.len(), 2);
+        assert_eq!(store.search_tags(q, true, 1, true)?[0].id, expected);
+        assert!(store.search("#work", false, 20)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn pathological_depth_keeps_the_full_tag_without_unbounded_expansion() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let tag = format!("{}tail", "x/".repeat(5000));
+        let id = store.insert(&Draft {
+            body: format!("#{tag}"),
+            ..Draft::default()
+        })?;
+        let tree = store.catalog()?;
+        assert_eq!(tree.tags.len(), crate::tags::MAX_DEPTH);
+        assert_eq!(tree.tags.last().unwrap().0, tag);
+        assert_eq!(store.search(&format!("#{tag}"), false, 1)?[0].id, id);
+        Ok(())
+    }
+
+    #[test]
+    fn editing_tags_and_text_preserves_each_source_independently() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let draft = Draft {
+            body: "Сводка #Дежурство, #логи #ЛОГИ".into(),
+            tags: vec!["дежурство".into(), "#явный".into()],
+            ..Draft::default()
+        };
+        let id = store.insert(&draft)?;
+        let row = store.search("#дежурство #Логи", false, 1)?.remove(0);
+        assert_eq!(row.body, draft.body);
+        assert_eq!(row.tags, ["дежурство", "явный", "логи"]);
+        assert_eq!(row.manual_tags(), ["дежурство", "явный"]);
+        assert!(store.catalog()?.tags.iter().all(|(_, n)| *n == 1));
+
+        store.set_tags(id, &["Логи".into()])?;
+        let row = store.search("#дежурство #логи", false, 1)?.remove(0);
+        assert_eq!(row.tags, ["Логи", "Дежурство"]);
+        assert_eq!(row.manual_tags(), ["Логи"]);
+        store.update(
+            id,
+            &Draft {
+                body: "Новая сводка #База/Данные".into(),
+                tags: row.manual_tags().to_owned(),
+                ..Draft::default()
+            },
+        )?;
+        assert!(store.search("#дежурство", false, 1)?.is_empty());
+        assert_eq!(store.search("#база/данные #логи", false, 1)?[0].id, id);
+        store.set_tags(id, &[])?;
+        assert_eq!(
+            store.catalog()?.tags,
+            [("База".to_owned(), 1), ("База/Данные".to_owned(), 1)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upgrades_legacy_tags_atomically_without_changing_notes_or_file_index() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut store = Store::open(tmp.path())?;
+        let log = tmp.path().join("test.log");
+        fs::write(&log, "timeout #insidefile")?;
+        let id = store.insert(&Draft {
+            tags: vec!["Работа".into()],
+            files: vec![Incoming::File(log)],
+            ..Draft::default()
+        })?;
+        let old = store.search("timeout", false, 1)?.remove(0);
+        // Reproduce a 0.1.3 database with an unindexed hashtag in its body.
+        let body = "Ошибка #сеть #работа";
+        store
+            .db
+            .execute("UPDATE content SET body=? WHERE rowid=?", params![body, id])?;
+        store.db.execute_batch(
+            "ALTER TABLE entries DROP COLUMN manual_tag_count;
+             CREATE TRIGGER failed_upgrade BEFORE UPDATE ON entries
+             BEGIN SELECT RAISE(ABORT, 'simulated error'); END;",
+        )?;
+        drop(store);
+        assert!(Store::open(tmp.path()).is_err());
+        let db = Connection::open(tmp.path().join("stash.sqlite3"))?;
+        assert!(db.prepare("SELECT manual_tag_count FROM entries").is_err());
+        db.execute_batch("DROP TRIGGER failed_upgrade")?;
+        drop(db);
+
+        for _ in 0..2 {
+            let store = Store::open(tmp.path())?;
+            let entry = store.search("timeout #сеть #работа", false, 1)?.remove(0);
+            assert_eq!(entry.manual_tags(), ["Работа"]);
+            assert_eq!(entry.tags, ["Работа", "сеть"]);
+            assert_eq!(entry.body, body);
+            assert_eq!((entry.id, entry.created_at), (id, old.created_at));
+            assert_eq!(entry.files[0].path, old.files[0].path);
+            assert!(store.search("#insidefile", false, 1)?.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn persistence_tags_stars_and_search() -> Result<()> {

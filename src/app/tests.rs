@@ -466,3 +466,75 @@ fn bad_theme_preferences_never_block_notes_or_claim_to_be_saved() {
     app.save(&ctx);
     assert_eq!(app.rows[0].body, "Текст");
 }
+
+#[test]
+fn finder_opens_the_requested_note_and_preserves_new_note_draft() {
+    let mut s = Session::new();
+    let mut db = s.app.db.lock().unwrap();
+    let id = db
+        .insert(&Draft {
+            body: "Готово #проект".into(),
+            ..Draft::default()
+        })
+        .unwrap();
+    db.insert(&Draft {
+        body: "В работе #проект".into(),
+        ..Draft::default()
+    })
+    .unwrap();
+    drop(db);
+    s.app.changed();
+    s.key(CTRL, Key::N);
+    s.event(Event::Text("Черновик".into()));
+    s.app.starred_only = true;
+    s.app.open_result(&s.ctx, "#проект".into(), id);
+    assert!(s.app.page == Page::Detail && !s.app.starred_only);
+    assert_eq!(s.app.rows[s.app.selected].id, id);
+    assert_eq!(s.app.draft.body, "Черновик");
+    s.key(CTRL, Key::E);
+    let edit = s.app.edit.as_mut().unwrap();
+    assert!(edit.tags.is_empty());
+    edit.draft.body = "Готово #новый".into();
+    s.key(CTRL, Key::Enter);
+    assert_eq!(s.app.rows.len(), 1);
+    assert_eq!(
+        s.app.db.lock().unwrap().search("#новый", false, 1).unwrap()[0].id,
+        id
+    );
+}
+
+#[test]
+fn a_parent_filter_can_include_or_exclude_descendants_and_reveal_the_child() {
+    let mut s = Session::new();
+    for body in [
+        "Родитель #дом",
+        "Список #дом/ремонт #дом/ремонт/покупки",
+        "Другое #домик",
+    ] {
+        s.app
+            .db
+            .lock()
+            .unwrap()
+            .insert(&Draft {
+                body: body.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    s.app.changed();
+    s.app.toggle_tag("#дом".into());
+    assert!(s.app.filtering_parent() && s.app.include_nested);
+    assert_eq!(s.app.rows.len(), 2);
+    s.app.include_nested = false;
+    s.app.filter_changed();
+    assert_eq!(s.app.rows.len(), 1);
+    assert_eq!(s.app.rows[0].body, "Родитель #дом");
+    s.app.toggle_tag("#ДОМ/ремонт/покупки".into());
+    assert!(s.app.expanded_tags.contains("дом"));
+    assert!(s.app.expanded_tags.contains("дом/ремонт"));
+    assert!(!s.app.filtering_parent());
+    assert_eq!(s.app.rows.len(), 1);
+    s.app.toggle_tag("#дом/ремонт/покупки".into());
+    assert!(s.app.query.is_empty());
+    assert_eq!(s.app.rows.len(), 3);
+}

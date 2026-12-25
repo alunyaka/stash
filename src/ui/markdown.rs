@@ -11,8 +11,28 @@ fn parse(body: &str) -> Parser<'_> {
     )
 }
 
+/// The list and the finder already show tags on their own line. Suppress a
+/// trailing group of hashtags there without touching the editor or raw text.
+pub(super) fn entry_summary(entry: &crate::store::Entry) -> (String, String) {
+    let text = entry.body.trim_end();
+    if entry.tags.is_empty() || text.len() > 4096 {
+        return summary(text);
+    }
+    let mut body = text;
+    for token in text.split_whitespace().rev() {
+        let Some(tag) = token.strip_prefix('#') else {
+            break;
+        };
+        if !entry.tags.iter().any(|name| name == tag) {
+            break;
+        }
+        body = body[..body.len() - token.len()].trim_end();
+    }
+    summary(if body.is_empty() { text } else { body })
+}
+
 /// Bound the work per visible list item, even for a pasted log.
-pub(super) fn summary(body: &str) -> (String, String) {
+fn summary(body: &str) -> (String, String) {
     let body = body.trim_start();
     let mut plain = String::new();
     for event in parse(&body[..body.floor_char_boundary(4096)]) {

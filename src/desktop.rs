@@ -1,4 +1,4 @@
-//! Additional handling for the Windows editor. egui-winit only emits Paste for text.
+//! Native quick windows and file/image pasting for the Windows editors.
 use crate::{capture, shell, store::Incoming};
 use std::{
     cell::{Cell, RefCell},
@@ -10,11 +10,12 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, POINT, RECT},
         Graphics::Gdi::{
-            GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
-            MONITOR_DEFAULTTONEAREST,
+            CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
+            SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
         System::Threading::GetCurrentThreadId,
         UI::{
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_V},
             WindowsAndMessaging::*,
         },
@@ -33,6 +34,9 @@ thread_local! {
     static WAKE_PENDING: Cell<bool> = const { Cell::new(false) };
     static EDITOR: Cell<isize> = const { Cell::new(0) };
     static QUICK: Cell<isize> = const { Cell::new(0) };
+    static SEARCH: Cell<isize> = const { Cell::new(0) };
+    static PREVIOUS: Cell<Option<(isize, u32)>> = const { Cell::new(None) };
+    static SHAPE: Cell<Option<(isize, i32, i32, u32)>> = const { Cell::new(None) };
     static PASTE: RefCell<Option<Paste>> = const { RefCell::new(None) };
     static QUICK_PASTE: RefCell<Option<Paste>> = const { RefCell::new(None) };
 }
@@ -62,21 +66,32 @@ pub fn take_quick_paste() -> Option<Paste> {
 
 #[derive(Default)]
 pub struct QuickWindow {
-    previous: Option<(isize, u32)>,
+    search: bool,
     work_area: Option<RECT>,
 }
 
 impl QuickWindow {
+    pub fn search() -> Self {
+        Self {
+            search: true,
+            ..Self::default()
+        }
+    }
+
     /// Sample the foreground window before creating the native viewport.
     pub fn prepare(&mut self) {
         unsafe {
             let active = GetForegroundWindow();
             let visible = !active.is_null() && IsWindowVisible(active) != 0;
-            if visible && active as isize != QUICK.get() {
-                self.previous = Some((
-                    active as isize,
-                    GetWindowThreadProcessId(active, null_mut()),
-                ));
+            // Both popups share the return target. When switching between
+            // them the dismissed viewport may still be the foreground HWND.
+            if visible {
+                let thread = GetWindowThreadProcessId(active, null_mut());
+                if thread != GetCurrentThreadId() || active as isize == MAIN.get() {
+                    PREVIOUS.set(Some((active as isize, thread)));
+                }
+            } else {
+                PREVIOUS.set(None);
             }
             let monitor = if visible {
                 MonitorFromWindow(active, MONITOR_DEFAULTTONEAREST)
@@ -97,9 +112,14 @@ impl QuickWindow {
     pub fn activate(&mut self) {
         unsafe {
             // Only accept a top-level window belonging to our UI thread.
+            let title = if self.search {
+                w!("Stash — Поиск")
+            } else {
+                w!("Stash — Быстрая запись")
+            };
             let mut window = null_mut();
             loop {
-                window = FindWindowExW(null_mut(), window, null(), w!("Stash — Быстрая запись"));
+                window = FindWindowExW(null_mut(), window, null(), title);
                 if window.is_null() {
                     return;
                 }
@@ -107,7 +127,11 @@ impl QuickWindow {
                     break;
                 }
             }
-            QUICK.set(window as isize);
+            if self.search {
+                SEARCH.set(window as isize);
+            } else {
+                QUICK.set(window as isize);
+            }
             if IsIconic(window) != 0 {
                 ShowWindow(window, SW_RESTORE);
             }
@@ -121,8 +145,14 @@ impl QuickWindow {
                     }
                     let x =
                         work.left + (work.right - work.left - (rect.right - rect.left)).max(0) / 2;
-                    let y =
-                        work.top + (work.bottom - work.top - (rect.bottom - rect.top)).max(0) / 2;
+                    // Reserve the expanded search height once. Changing the
+                    // result count then resizes downward without recentering.
+                    let height = if self.search {
+                        scaled(410, window)
+                    } else {
+                        rect.bottom - rect.top
+                    };
+                    let y = work.top + (work.bottom - work.top - height).max(0) / 2;
                     if (x, y) == (rect.left, rect.top) {
                         break;
                     }
@@ -137,14 +167,20 @@ impl QuickWindow {
                     );
                 }
             }
+            round_corners(window);
             shell::activate(window as isize);
         }
     }
 
     pub fn close(&mut self) {
-        let quick = QUICK.replace(0);
-        QUICK_PASTE.take();
-        if let Some((previous, thread)) = self.previous.take() {
+        let quick = if self.search {
+            SEARCH.replace(0)
+        } else {
+            QUICK_PASTE.take();
+            QUICK.replace(0)
+        };
+        SHAPE.set(None);
+        if let Some((previous, thread)) = PREVIOUS.get() {
             let previous = previous as HWND;
             unsafe {
                 // Leave focus alone if the user has already switched away.
@@ -159,6 +195,40 @@ impl QuickWindow {
             }
         }
         wake_hidden_main();
+    }
+}
+
+unsafe fn scaled(logical: i32, window: HWND) -> i32 {
+    let dpi = GetDpiForWindow(window);
+    if dpi == 0 {
+        logical
+    } else {
+        (logical * dpi as i32 + 48) / 96
+    }
+}
+
+// A real window region clips both painting and hit testing on Windows 10/11.
+// winit invalidates the client area after every InnerSize change. Refresh
+// the mask at the first paint of the new size, never on unchanged frames.
+unsafe fn round_corners(window: HWND) {
+    let mut rect: RECT = zeroed();
+    if GetWindowRect(window, &mut rect) == 0 {
+        return;
+    }
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let diameter = scaled(32, window);
+    let shape = Some((window as isize, w, h, diameter as u32));
+    if w <= 0 || h <= 0 || SHAPE.get() == shape {
+        return;
+    }
+    let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, diameter, diameter);
+    if !region.is_null() {
+        if SetWindowRgn(window, region, 1) == 0 {
+            DeleteObject(region);
+        } else {
+            // Windows owns the region on success.
+            SHAPE.set(shape);
+        }
     }
 }
 
@@ -187,7 +257,8 @@ pub fn install_paste_handler(builder: &mut eframe::EventLoopBuilder<eframe::User
         if msg.message == WM_PAINT {
             if target == MAIN.get() {
                 WAKE_PENDING.set(false);
-            } else if target == QUICK.get() {
+            } else if target == QUICK.get() || target == SEARCH.get() {
+                round_corners(msg.hwnd);
                 wake_hidden_main();
             }
             return false;
