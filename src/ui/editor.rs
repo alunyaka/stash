@@ -16,8 +16,14 @@ pub fn is_image(name: &str) -> bool {
     )
 }
 
-pub(super) fn tag_field(ui: &mut Ui, id: Id, buffer: &mut String, width: f32) -> Response {
-    ui.label(RichText::new(icon::TAG).size(19.).color(MUTED));
+pub(super) fn tag_field(
+    ui: &mut Ui,
+    id: Id,
+    buffer: &mut String,
+    width: f32,
+    colors: Palette,
+) -> Response {
+    ui.label(RichText::new(icon::TAG).size(19.).color(colors.muted));
     ui.add_sized(
         [width, 30.],
         TextEdit::singleline(buffer)
@@ -29,26 +35,46 @@ pub(super) fn tag_field(ui: &mut Ui, id: Id, buffer: &mut String, width: f32) ->
 }
 
 pub fn compose(app: &mut App, ctx: &Context) {
+    let colors = palette(ctx);
+    let editing = app.editing();
+    let mut cancel = false;
     // Dispatch after the editor so a paste and save in one frame never lose text.
     let mut save = app.confirm.is_none()
         && !app.help
         && !app.settings.open
         && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
     TopBottomPanel::top("composer")
-        .frame(toolbar())
+        .frame(toolbar(colors))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if tool(ui, icon::ARROW_LEFT, "Назад, оставить черновик", MUTED).clicked()
+                if !editing
+                    && tool(
+                        ui,
+                        icon::ARROW_LEFT,
+                        "Назад, оставить черновик",
+                        colors.muted,
+                    )
+                    .clicked()
                 {
                     app.navigate(Page::List);
                 }
-                ui.label(RichText::new("Новая запись").strong().size(20.));
+                let title = if editing {
+                    "Правка записи"
+                } else {
+                    "Новая запись"
+                };
+                ui.label(RichText::new(title).strong().size(20.));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if star(ui, app.draft.starred).clicked() {
-                        app.draft.starred = !app.draft.starred;
+                    let draft = app.active_draft();
+                    if star(ui, draft.starred).clicked() {
+                        draft.starred = !draft.starred;
                     }
-                    if app.has_draft()
-                        && tool(ui, icon::TRASH, "Очистить черновик", MUTED).clicked()
+                    if editing {
+                        cancel = button(ui, "Отмена")
+                            .on_hover_text("Отменить изменения · Esc")
+                            .clicked();
+                    } else if app.has_draft()
+                        && tool(ui, icon::TRASH, "Очистить черновик", colors.muted).clicked()
                     {
                         app.confirm = Some(Confirm::Clear);
                     }
@@ -56,7 +82,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
             });
         });
     TopBottomPanel::bottom("compose_actions")
-        .frame(toolbar())
+        .frame(toolbar(colors))
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 #[cfg(windows)]
@@ -66,7 +92,13 @@ pub fn compose(app: &mut App, ctx: &Context) {
                             app.attach(files.into_iter().map(Incoming::File).collect());
                         }
                     }
-                    if tool(ui, icon::CLIPBOARD, "Вставить из буфера обмена", MUTED).clicked()
+                    if tool(
+                        ui,
+                        icon::CLIPBOARD,
+                        "Вставить из буфера обмена",
+                        colors.muted,
+                    )
+                    .clicked()
                     {
                         match crate::capture::paste_files_or_image() {
                             Ok(files) if files.is_empty() => {
@@ -81,7 +113,8 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 #[cfg(not(windows))]
                 ui.label(small("Перетащите файлы сюда"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let valid = !app.draft.body.trim().is_empty() || !app.draft.files.is_empty();
+                    let draft = app.active_draft();
+                    let valid = !draft.body.trim().is_empty() || !draft.files.is_empty();
                     if ui
                         .add_enabled_ui(valid, |ui| primary(ui, "Сохранить"))
                         .inner
@@ -98,28 +131,36 @@ pub fn compose(app: &mut App, ctx: &Context) {
     CentralPanel::default()
         .frame(
             Frame::new()
-                .fill(WHITE)
+                .fill(colors.panel)
                 .inner_margin(Margin::symmetric(20, 6)),
         )
         .show(ctx, |ui| {
             let height = ui.available_height();
-            border().show(ui, |ui| {
+            border(colors).show(ui, |ui| {
                 ui.set_min_height(height - 27.);
-                let files_height = if app.draft.files.is_empty() {
+                let (draft, tags, original_files) = match &mut app.edit {
+                    Some(edit) => (
+                        &mut edit.draft,
+                        &mut edit.tags,
+                        edit.original.files.as_slice(),
+                    ),
+                    None => (&mut app.draft, &mut app.draft_tags, &[][..]),
+                };
+                let files_height = if draft.files.is_empty() {
                     0.
                 } else {
                     (height * 0.32).min(134.)
                 };
                 let text_height = (height - files_height - 96.).max(60.);
                 ScrollArea::vertical()
-                    .id_salt("text")
+                    .id_salt(("text", editing))
                     .max_height(text_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let response = ui.add_sized(
                             [ui.available_width(), text_height],
-                            TextEdit::multiline(&mut app.draft.body)
-                                .id(Id::new("draft"))
+                            TextEdit::multiline(&mut draft.body)
+                                .id(Id::new(if editing { "edit-body" } else { "draft" }))
                                 .font(TextStyle::Monospace)
                                 .frame(false)
                                 .desired_rows(3)
@@ -132,20 +173,30 @@ pub fn compose(app: &mut App, ctx: &Context) {
                         }
                     });
                 if files_height > 0. {
-                    incoming(ui, &mut app.draft.files, &mut app.previews, files_height);
+                    incoming(
+                        ui,
+                        &mut draft.files,
+                        original_files,
+                        &mut app.previews,
+                        files_height,
+                        colors,
+                    );
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
                     tag_field(
                         ui,
-                        Id::new("draft_tags"),
-                        &mut app.draft_tags,
+                        Id::new(if editing { "edit-tags" } else { "draft_tags" }),
+                        tags,
                         ui.available_width() - 38.,
+                        colors,
                     );
                 });
             });
         });
-    if save && app.page == Page::Compose {
+    if cancel {
+        app.back(ctx);
+    } else if save && app.page == Page::Compose {
         app.save(ctx);
         ctx.request_repaint();
     }
@@ -154,8 +205,10 @@ pub fn compose(app: &mut App, ctx: &Context) {
 pub(super) fn incoming(
     ui: &mut Ui,
     files: &mut Vec<Incoming>,
+    original_files: &[Attachment],
     previews: &mut Previews,
     files_height: f32,
+    colors: Palette,
 ) {
     ScrollArea::vertical()
         .id_salt("incoming")
@@ -164,15 +217,20 @@ pub(super) fn incoming(
             let mut remove = None;
             for (i, file) in files.iter().enumerate() {
                 let name = match file {
-                    Incoming::File(p) => p
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
+                    Incoming::File(p) => original_files
+                        .iter()
+                        .find(|file| &file.path == p)
+                        .map(|file| file.name.clone())
+                        .unwrap_or_else(|| {
+                            p.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
+                        }),
                     Incoming::Png(_) => format!("Снимок-{}.png", i + 1),
                 };
                 Frame::new()
-                    .fill(PALE)
+                    .fill(colors.pale)
                     .corner_radius(8)
                     .inner_margin(6)
                     .show(ui, |ui| {
@@ -191,10 +249,11 @@ pub(super) fn incoming(
                                     texture.size_vec2() * (42. / texture.size_vec2().max_elem()),
                                 ));
                             } else {
-                                ui.label(RichText::new(icon::FILE).size(20.).color(ACCENT));
+                                ui.label(RichText::new(icon::FILE).size(20.).color(colors.accent));
                             }
                             file_label(ui, &name, 62.);
-                            if tool(ui, icon::X, "Убрать вложение", MUTED).clicked() {
+                            if tool(ui, icon::X, "Убрать вложение", colors.muted).clicked()
+                            {
                                 remove = Some(i);
                             }
                         });
@@ -230,19 +289,30 @@ fn attachment(
     i: usize,
     file: &Attachment,
     previews: &mut Previews,
+    colors: Palette,
 ) -> std::io::Result<()> {
     let mut result = Ok(());
     Frame::new()
-        .fill(PALE)
+        .fill(colors.pale)
         .inner_margin(10)
         .corner_radius(9)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(icon::PAPERCLIP).size(18.).color(ACCENT));
+                ui.label(
+                    RichText::new(icon::PAPERCLIP)
+                        .size(18.)
+                        .color(colors.accent),
+                );
                 file_label(ui, &file.name, 194.);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     #[cfg(windows)]
-                    if tool(ui, icon::ARROW_LINE_DOWN, "Сохранить копию как…", ACCENT).clicked()
+                    if tool(
+                        ui,
+                        icon::ARROW_LINE_DOWN,
+                        "Сохранить копию как…",
+                        colors.accent,
+                    )
+                    .clicked()
                     {
                         if let Some(path) =
                             rfd::FileDialog::new().set_file_name(&file.name).save_file()
@@ -250,7 +320,7 @@ fn attachment(
                             result = std::fs::copy(&file.path, path).map(|_| ());
                         }
                     }
-                    if tool(ui, icon::FOLDER_OPEN, "Показать в папке", MUTED).clicked()
+                    if tool(ui, icon::FOLDER_OPEN, "Показать в папке", colors.muted).clicked()
                     {
                         result = reveal(&file.path);
                     }
@@ -289,8 +359,9 @@ fn reveal(path: &Path) -> std::io::Result<()> {
 }
 
 fn empty(app: &mut App, ctx: &Context) {
+    let colors = palette(ctx);
     CentralPanel::default()
-        .frame(Frame::new().fill(WHITE).inner_margin(22))
+        .frame(Frame::new().fill(colors.panel).inner_margin(22))
         .show(ctx, |ui| {
             ui.add_space((ui.available_height() * 0.5 - 94.).max(0.));
             ui.vertical_centered(|ui| {
@@ -302,7 +373,7 @@ fn empty(app: &mut App, ctx: &Context) {
                         icon::NOTE_PENCIL
                     })
                     .size(45.)
-                    .color(ACCENT),
+                    .color(colors.accent),
                 );
                 ui.label(bold(
                     if searching {
@@ -330,18 +401,20 @@ fn empty(app: &mut App, ctx: &Context) {
 }
 
 pub fn detail(app: &mut App, ctx: &Context) {
-    if app.rows.is_empty() {
+    let idx = app.selected;
+    let Some(entry) = app.rows.get(idx) else {
         empty(app, ctx);
         return;
-    }
-    let idx = app.selected;
-    let starred = app.rows[idx].starred;
-    let date = list::date(app.rows[idx].created_at);
+    };
+    let colors = palette(ctx);
+    let starred = entry.starred;
+    let date = list::date(entry.created_at);
     let mut toggle = false;
+    let mut edit = false;
     TopBottomPanel::top("reader_header")
         .frame(
             Frame::new()
-                .fill(WHITE)
+                .fill(colors.panel)
                 .inner_margin(Margin::symmetric(14, 10)),
         )
         .show(ctx, |ui| {
@@ -351,10 +424,10 @@ pub fn detail(app: &mut App, ctx: &Context) {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
-                    if tool(ui, icon::TRASH, "Удалить", MUTED).clicked() {
+                    if tool(ui, icon::TRASH, "Удалить", colors.muted).clicked() {
                         app.confirm = Some(Confirm::Delete);
                     }
-                    if tool(ui, icon::COPY, "Скопировать оригинал", MUTED).clicked()
+                    if tool(ui, icon::COPY, "Скопировать оригинал", colors.muted).clicked()
                     {
                         app.copy_selected(ctx);
                     }
@@ -366,7 +439,11 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         } else {
                             "Показать исходный текст"
                         },
-                        if app.raw_view { ACCENT } else { MUTED },
+                        if app.raw_view {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        },
                     )
                     .clicked()
                     {
@@ -376,7 +453,11 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         ui,
                         icon::TAG,
                         "Изменить теги",
-                        if app.edit_tags { ACCENT } else { MUTED },
+                        if app.edit_tags {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        },
                     )
                     .clicked()
                     {
@@ -388,19 +469,26 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             });
                         }
                     }
+                    edit =
+                        tool(ui, icon::PENCIL, "Редактировать · Ctrl+E", colors.accent).clicked();
                     if star(ui, starred).clicked() {
                         toggle = true;
                     }
                 });
             });
         });
+    if edit {
+        app.edit_selected();
+        ctx.request_repaint();
+        return;
+    }
     if toggle {
         app.star(idx);
         return;
     }
     if app.edit_tags {
         TopBottomPanel::bottom("detail_tags")
-            .frame(toolbar())
+            .frame(toolbar(colors))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let response = tag_field(
@@ -408,6 +496,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         Id::new(("entry_tags", app.rows[idx].id)),
                         &mut app.detail_tags,
                         ui.available_width() - 148.,
+                        colors,
                     );
                     if button(ui, "Применить").clicked()
                         || (!app.settings.open
@@ -428,7 +517,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
     CentralPanel::default()
         .frame(
             Frame::new()
-                .fill(WHITE)
+                .fill(colors.panel)
                 .inner_margin(Margin::symmetric(margin, 20)),
         )
         .show(ctx, |ui| {
@@ -454,7 +543,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         ui.add_space(12.);
                     }
                     for (i, file) in entry.files.iter().enumerate() {
-                        if let Err(err) = attachment(ui, i, file, &mut app.previews) {
+                        if let Err(err) = attachment(ui, i, file, &mut app.previews, colors) {
                             error = Some(err);
                         }
                     }
@@ -464,9 +553,11 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             let name = format!("#{tag}");
                             if ui
                                 .add(
-                                    Button::new(RichText::new(&name).size(13.).color(ACCENT))
-                                        .fill(TINT)
-                                        .corner_radius(5),
+                                    Button::new(
+                                        RichText::new(&name).size(13.).color(colors.accent),
+                                    )
+                                    .fill(colors.tint)
+                                    .corner_radius(5),
                                 )
                                 .clicked()
                             {

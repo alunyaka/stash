@@ -2,12 +2,6 @@ use super::*;
 use crate::store::Entry;
 use chrono::{DateTime, Local};
 
-const RAIL: Color32 = Color32::from_rgb(45, 46, 51);
-const SILVER: Color32 = Color32::from_rgb(205, 205, 211);
-const FADED: Color32 = Color32::from_rgb(154, 155, 164);
-const ACTIVE: Color32 = Color32::from_rgb(78, 78, 85);
-const CORAL: Color32 = Color32::from_rgb(255, 119, 108);
-
 pub fn date(ts: i64) -> String {
     let Some(time) = DateTime::from_timestamp(ts, 0).map(|t| t.with_timezone(&Local)) else {
         return String::new();
@@ -23,10 +17,19 @@ pub fn date(ts: i64) -> String {
 }
 
 fn nav(ui: &mut Ui, glyph: &str, title: &str, count: usize, on: bool, narrow: bool) -> bool {
+    let colors = palette(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
     let p = ui.painter();
     if on || response.hovered() {
-        p.rect_filled(rect, 7, if on { ACTIVE } else { Color32::from_gray(60) });
+        p.rect_filled(
+            rect,
+            7,
+            if on {
+                colors.rail_active
+            } else {
+                colors.rail_hover
+            },
+        );
     }
     let icon_pos = if narrow {
         rect.center()
@@ -38,7 +41,11 @@ fn nav(ui: &mut Ui, glyph: &str, title: &str, count: usize, on: bool, narrow: bo
         Align2::CENTER_CENTER,
         glyph,
         FontId::proportional(19.),
-        if on { CORAL } else { SILVER },
+        if on {
+            colors.rail_accent
+        } else {
+            colors.rail_text
+        },
     );
     if !narrow {
         let area = Rect::from_min_max(rect.min + vec2(37., 0.), rect.max - vec2(39., 0.));
@@ -47,14 +54,18 @@ fn nav(ui: &mut Ui, glyph: &str, title: &str, count: usize, on: bool, narrow: bo
             Align2::LEFT_CENTER,
             title,
             FontId::proportional(14.5),
-            if on { WHITE } else { SILVER },
+            if on {
+                colors.rail_title
+            } else {
+                colors.rail_text
+            },
         );
         p.text(
             rect.right_center() - vec2(10., 0.),
             Align2::RIGHT_CENTER,
             count,
             FontId::proportional(12.),
-            FADED,
+            colors.rail_muted,
         );
     }
     response
@@ -64,6 +75,7 @@ fn nav(ui: &mut Ui, glyph: &str, title: &str, count: usize, on: bool, narrow: bo
 }
 
 fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
+    let colors = palette(ui.ctx());
     ui.spacing_mut().item_spacing.y = 4.;
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
     let p = ui.painter();
@@ -77,7 +89,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         Align2::CENTER_CENTER,
         icon::STACK,
         FontId::proportional(28.),
-        CORAL,
+        colors.rail_accent,
     );
     if !narrow {
         p.text(
@@ -85,14 +97,14 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
             Align2::LEFT_CENTER,
             "Stash",
             bold_font(21.),
-            WHITE,
+            colors.rail_title,
         );
         p.text(
             r.right_center() - vec2(9., 0.),
             Align2::RIGHT_CENTER,
             icon::SIDEBAR,
             FontId::proportional(18.),
-            FADED,
+            colors.rail_muted,
         );
     }
     if can_expand
@@ -130,7 +142,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         ui.add_space(22.);
         ui.horizontal(|ui| {
             ui.add_space(3.);
-            ui.label(RichText::new("ТЕГИ").size(11.5).color(FADED));
+            ui.label(RichText::new("ТЕГИ").size(11.5).color(colors.rail_muted));
         });
         let mut tag = None;
         ScrollArea::vertical()
@@ -144,7 +156,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
                         ui.label(
                             RichText::new("Теги появятся здесь, когда вы добавите их к записи.")
                                 .size(13.)
-                                .color(FADED),
+                                .color(colors.rail_muted),
                         );
                     });
                 }
@@ -179,10 +191,11 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
 }
 
 fn sidebar_action(ui: &mut Ui, glyph: &str, title: &str, narrow: bool) -> bool {
+    let colors = palette(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(r, 7, Color32::from_gray(60));
+        p.rect_filled(r, 7, colors.rail_hover);
     }
     let center = if narrow {
         r.center()
@@ -194,7 +207,7 @@ fn sidebar_action(ui: &mut Ui, glyph: &str, title: &str, narrow: bool) -> bool {
         Align2::CENTER_CENTER,
         glyph,
         FontId::proportional(21.),
-        SILVER,
+        colors.rail_text,
     );
     if !narrow {
         p.text(
@@ -202,7 +215,7 @@ fn sidebar_action(ui: &mut Ui, glyph: &str, title: &str, narrow: bool) -> bool {
             Align2::LEFT_CENTER,
             title,
             FontId::proportional(13.),
-            SILVER,
+            colors.rail_text,
         );
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -211,6 +224,7 @@ fn sidebar_action(ui: &mut Ui, glyph: &str, title: &str, narrow: bool) -> bool {
 }
 
 pub fn show(app: &mut App, ctx: &Context) {
+    let colors = palette(ctx);
     let width = ctx.available_rect().width();
     let narrow = width < 910. || app.collapsed;
     let rail = if narrow { 56. } else { 195. };
@@ -218,8 +232,11 @@ pub fn show(app: &mut App, ctx: &Context) {
         .exact_width(rail)
         .resizable(false)
         .show_separator_line(false)
-        .frame(Frame::new().fill(RAIL))
+        .frame(Frame::new().fill(colors.rail))
         .show(ctx, |ui| {
+            if app.editing() {
+                ui.disable();
+            }
             Frame::new()
                 .inner_margin(10)
                 .show(ui, |ui| sidebar(app, ui, narrow, width >= 910.));
@@ -228,8 +245,11 @@ pub fn show(app: &mut App, ctx: &Context) {
     SidePanel::left("results")
         .exact_width(width)
         .resizable(false)
-        .frame(Frame::new().fill(Color32::from_rgb(249, 249, 249)))
+        .frame(Frame::new().fill(colors.list))
         .show(ctx, |ui| {
+            if app.editing() {
+                ui.disable();
+            }
             Frame::new()
                 .inner_margin(Margin::symmetric(13, 12))
                 .show(ui, |ui| {
@@ -237,15 +257,11 @@ pub fn show(app: &mut App, ctx: &Context) {
                         let id = Id::new("query");
                         let focused = ctx.memory(|m| m.has_focus(id));
                         Frame::new()
-                            .fill(WHITE)
+                            .fill(colors.panel)
                             .corner_radius(8)
                             .stroke(Stroke::new(
                                 1_f32,
-                                if focused {
-                                    Color32::from_rgb(222, 158, 150)
-                                } else {
-                                    LINE
-                                },
+                                if focused { colors.accent } else { colors.line },
                             ))
                             .inner_margin(Margin::symmetric(8, 4))
                             .show(ui, |ui| {
@@ -255,7 +271,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                                     ui.label(
                                         RichText::new(icon::MAGNIFYING_GLASS)
                                             .size(17.)
-                                            .color(MUTED),
+                                            .color(colors.muted),
                                     );
                                     let response = ui.add_sized(
                                         [ui.available_width() - 24., 25.],
@@ -285,7 +301,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                         } else {
                             "Новая запись · Ctrl+N"
                         };
-                        if tool(ui, icon::NOTE_PENCIL, hint, ACCENT).clicked() {
+                        if tool(ui, icon::NOTE_PENCIL, hint, colors.accent).clicked() {
                             app.navigate(Page::Compose);
                         }
                     });
@@ -293,8 +309,10 @@ pub fn show(app: &mut App, ctx: &Context) {
                         && app.page != Page::Compose
                         && ui
                             .add(
-                                Button::new(RichText::new("Продолжить черновик").color(ACCENT))
-                                    .frame(false),
+                                Button::new(
+                                    RichText::new("Продолжить черновик").color(colors.accent),
+                                )
+                                .frame(false),
                             )
                             .clicked()
                     {
@@ -319,7 +337,8 @@ pub fn show(app: &mut App, ctx: &Context) {
                         });
                     }
                     for (i, item) in app.rows.iter().enumerate() {
-                        let chosen = i == app.selected && app.page != Page::Compose;
+                        let chosen =
+                            i == app.selected && (app.page != Page::Compose || app.editing());
                         let (response, star) = row(ui, item, chosen, &mut app.thumbnails);
                         if chosen && app.scroll {
                             response.scroll_to_me(None);
@@ -359,6 +378,7 @@ fn line(p: &Painter, area: Rect, text: &str, font: FontId, color: Color32) {
 }
 
 fn row(ui: &mut Ui, item: &Entry, selected: bool, cache: &mut Thumbnails) -> (Response, Response) {
+    let colors = palette(ui.ctx());
     let photo = item.files.iter().find(|f| editor::is_image(&f.name));
     let image_only = photo.is_some() && item.body.trim().is_empty();
     let height = if image_only {
@@ -385,14 +405,18 @@ fn row(ui: &mut Ui, item: &Entry, selected: bool, cache: &mut Thumbnails) -> (Re
             rect,
             0,
             if selected {
-                TINT
+                colors.selected
             } else {
-                Color32::from_gray(240)
+                colors.hover
             },
         );
     }
     if selected {
-        p.rect_filled(Rect::from_min_size(rect.min, vec2(3., height)), 0, ACCENT);
+        p.rect_filled(
+            Rect::from_min_size(rect.min, vec2(3., height)),
+            0,
+            colors.accent,
+        );
     }
     let left = rect.left() + 16.;
     let top = rect.top();
@@ -427,7 +451,7 @@ fn row(ui: &mut Ui, item: &Entry, selected: bool, cache: &mut Thumbnails) -> (Re
             Rect::from_min_max(pos2(left, top + 8.), pos2(right - 23., top + 33.)),
             &title,
             bold_font(16.),
-            INK,
+            colors.ink,
         );
         let snippet = if desc.is_empty() {
             item.files
@@ -445,7 +469,7 @@ fn row(ui: &mut Ui, item: &Entry, selected: bool, cache: &mut Thumbnails) -> (Re
             ),
             &snippet,
             FontId::proportional(13.5),
-            MUTED,
+            colors.muted,
         );
     }
     let when = date(item.created_at);
@@ -478,7 +502,11 @@ fn row(ui: &mut Ui, item: &Entry, selected: bool, cache: &mut Thumbnails) -> (Re
         ),
         &meta,
         FontId::proportional(12.5),
-        if selected { ACCENT } else { MUTED },
+        if selected {
+            colors.accent
+        } else {
+            colors.muted
+        },
     );
     if item.starred || star.hovered() || row.hovered() {
         p.text(
@@ -486,12 +514,16 @@ fn row(ui: &mut Ui, item: &Entry, selected: bool, cache: &mut Thumbnails) -> (Re
             Align2::CENTER_CENTER,
             if item.starred { "★" } else { icon::STAR },
             FontId::proportional(18.),
-            if item.starred { GOLD } else { MUTED },
+            if item.starred {
+                colors.gold
+            } else {
+                colors.muted
+            },
         );
     }
     p.line_segment(
         [pos2(left, bottom - 0.5), pos2(right, bottom - 0.5)],
-        Stroke::new(1_f32, LINE),
+        Stroke::new(1_f32, colors.line),
     );
     (row, star)
 }

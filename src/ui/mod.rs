@@ -3,6 +3,7 @@ mod list;
 mod markdown;
 mod quick;
 mod settings;
+mod theme;
 mod thumbnails;
 use crate::app::{App, Confirm, Page};
 pub use editor::Previews;
@@ -11,20 +12,13 @@ use egui_phosphor::regular as icon;
 pub use quick::{quick_window, Quick};
 pub use settings::{settings_window, Settings};
 use std::time::Instant;
+pub use theme::{by_id, Preset};
+use theme::{palette, Palette};
 pub(crate) use thumbnails::Thumbnails;
-
-const INK: Color32 = Color32::from_rgb(46, 47, 51);
-const MUTED: Color32 = Color32::from_rgb(119, 119, 125);
-const LINE: Color32 = Color32::from_rgb(233, 231, 231);
-const PALE: Color32 = Color32::from_rgb(247, 247, 247);
-const ACCENT: Color32 = Color32::from_rgb(213, 70, 68);
-const TINT: Color32 = Color32::from_rgb(252, 234, 231);
-const RED: Color32 = Color32::from_rgb(179, 47, 65);
-const GOLD: Color32 = Color32::from_rgb(204, 128, 8);
-const WHITE: Color32 = Color32::WHITE;
 
 // Three stacked sheets, also used for the notification area icon.
 pub fn logo() -> IconData {
+    const ACCENT: Color32 = Color32::from_rgb(213, 70, 68);
     let mut rgba = Vec::with_capacity(64 * 64 * 4);
     for y in 0i32..64 {
         for x in 0i32..64 {
@@ -38,7 +32,7 @@ pub fn logo() -> IconData {
             for (cy, sheet) in [
                 (41, Color32::from_rgb(247, 159, 136)),
                 (32, Color32::from_rgb(255, 207, 184)),
-                (23, WHITE),
+                (23, Color32::WHITE),
             ] {
                 let dist = dx + 2 * (y - cy).abs();
                 if dist <= 24 {
@@ -86,20 +80,9 @@ pub fn setup(ctx: &Context) {
         .families
         .insert(FontFamily::Name("bold".into()), bold_faces);
     ctx.set_fonts(fonts);
-    ctx.set_theme(Theme::Light);
-    ctx.style_mut_of(Theme::Light, |style| {
-        style.visuals.override_text_color = Some(INK);
-        style.visuals.panel_fill = WHITE;
-        style.visuals.window_fill = WHITE;
-        style.visuals.selection.bg_fill = Color32::from_rgb(252, 207, 197);
-        style.visuals.selection.stroke = Stroke::new(1_f32, ACCENT);
-        style.visuals.widgets.inactive.weak_bg_fill = PALE;
-        style.visuals.widgets.hovered.weak_bg_fill = LINE;
-        style.visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-        style.visuals.widgets.active.bg_stroke = Stroke::NONE;
+    ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = vec2(8., 8.);
         style.spacing.button_padding = vec2(10., 5.);
-        style.visuals.widgets.noninteractive.bg_stroke.color = LINE;
         style
             .text_styles
             .insert(TextStyle::Body, FontId::proportional(15.));
@@ -122,19 +105,20 @@ fn bold(text: impl Into<String>, size: f32) -> RichText {
 }
 
 fn small(text: impl Into<String>) -> RichText {
-    RichText::new(text).size(13.).color(MUTED)
+    RichText::new(text).size(13.).weak()
 }
 fn button(ui: &mut Ui, text: impl Into<String>) -> Response {
     ui.add(
-        Button::new(RichText::new(text).color(INK))
+        Button::new(text.into())
             .min_size(vec2(0., 34.))
             .corner_radius(8),
     )
 }
 fn primary(ui: &mut Ui, text: impl Into<String>) -> Response {
+    let colors = palette(ui.ctx());
     ui.add(
-        Button::new(RichText::new(text).color(WHITE).strong())
-            .fill(ACCENT)
+        Button::new(RichText::new(text).color(colors.on_fill))
+            .fill(colors.fill)
             .min_size(vec2(0., 35.))
             .corner_radius(8),
     )
@@ -148,42 +132,40 @@ fn tool(ui: &mut Ui, glyph: &str, hint: &str, color: Color32) -> Response {
     .on_hover_text(hint)
 }
 fn star(ui: &mut Ui, on: bool) -> Response {
+    let colors = palette(ui.ctx());
     if on {
-        tool(ui, "★", "Убрать из важных", GOLD)
+        tool(ui, "★", "Убрать из важных", colors.gold)
     } else {
-        tool(ui, icon::STAR, "Отметить важной", MUTED)
+        tool(ui, icon::STAR, "Отметить важной", colors.muted)
     }
 }
 
-fn border() -> Frame {
+fn border(colors: Palette) -> Frame {
     Frame::new()
-        .fill(WHITE)
-        .stroke(Stroke::new(1_f32, LINE))
+        .fill(colors.panel)
+        .stroke(Stroke::new(1_f32, colors.line))
         .corner_radius(10)
         .inner_margin(12)
 }
 
-fn toolbar() -> Frame {
+fn toolbar(colors: Palette) -> Frame {
     Frame::new()
-        .fill(WHITE)
+        .fill(colors.panel)
         .inner_margin(Margin::symmetric(20, 12))
 }
 
 pub fn render(app: &mut App, ctx: &Context) {
+    let colors = palette(ctx);
     if !app.errors.is_empty() {
         TopBottomPanel::top("errors")
-            .frame(
-                Frame::new()
-                    .fill(Color32::from_rgb(255, 244, 244))
-                    .inner_margin(10),
-            )
+            .frame(Frame::new().fill(colors.pale).inner_margin(10))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if tool(ui, icon::X, "Закрыть", RED).clicked() {
+                    if tool(ui, icon::X, "Закрыть", colors.red).clicked() {
                         app.errors.remove(0);
                     }
                     if let Some(msg) = app.errors.first() {
-                        ui.colored_label(RED, msg);
+                        ui.colored_label(colors.red, msg);
                     }
                 });
             });
@@ -195,9 +177,9 @@ pub fn render(app: &mut App, ctx: &Context) {
         } else {
             ctx.request_repaint_after(duration);
             TopBottomPanel::bottom("notice")
-                .frame(Frame::new().fill(TINT).inner_margin(8))
+                .frame(Frame::new().fill(colors.tint).inner_margin(8))
                 .show(ctx, |ui| {
-                    ui.colored_label(ACCENT, msg);
+                    ui.colored_label(colors.accent, msg);
                 });
         }
     }
@@ -218,6 +200,8 @@ pub fn render(app: &mut App, ctx: &Context) {
                     ("Ctrl + Alt + C", "Скопировать и сохранить"),
                     ("Ctrl + Alt + F", "Открыть поиск"),
                     ("Ctrl + N", "Новая запись в библиотеке"),
+                    ("Ctrl + E", "Редактировать запись"),
+                    ("Ctrl + 0", "Оформление"),
                     ("Ctrl + Enter", "Сохранить"),
                     ("Esc", "Назад или скрыть окно"),
                 ] { ui.monospace(keys); ui.label(action); ui.end_row(); }
@@ -233,6 +217,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     if let Some(confirm) = app.confirm {
         let (title, body, action) = match confirm {
             Confirm::Delete => ("Удалить запись?", "Запись и копии вложений будут удалены без возможности восстановления. Исходные файлы останутся на месте.", "Удалить"),
+            Confirm::DiscardEdit => ("Отменить изменения?", "Правки будут потеряны. Сохранённая запись останется прежней.", "Отменить изменения"),
             Confirm::Clear => ("Очистить черновик?", "Текст и вложения будут убраны из этой записи.", "Очистить"),
             Confirm::Quit => ("Выйти из Stash?", "При выходе все несохранённые черновики будут потеряны.", "Выйти без сохранения"),
         };
@@ -241,15 +226,28 @@ pub fn render(app: &mut App, ctx: &Context) {
             ui.heading(title);
             ui.label(body);
             ui.horizontal(|ui| {
-                if button(ui, "Отмена").clicked() {
+                if button(
+                    ui,
+                    if confirm == Confirm::DiscardEdit {
+                        "К правкам"
+                    } else {
+                        "Отмена"
+                    },
+                )
+                .clicked()
+                {
                     app.confirm = None;
                 }
                 if ui
                     .add(
-                        Button::new(RichText::new(action).color(WHITE))
-                            .fill(RED)
-                            .corner_radius(8)
-                            .min_size(vec2(0., 34.)),
+                        Button::new(RichText::new(action).color(if colors.dark {
+                            colors.panel
+                        } else {
+                            Color32::WHITE
+                        }))
+                        .fill(colors.red)
+                        .corner_radius(8)
+                        .min_size(vec2(0., 34.)),
                     )
                     .clicked()
                 {

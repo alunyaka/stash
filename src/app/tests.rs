@@ -270,3 +270,199 @@ fn background_move_updates_rows_and_preserves_search_selection_and_draft() {
     assert!(s.app.rows[0].files[0].path.is_file());
     assert!(s.app.errors.is_empty());
 }
+
+#[test]
+fn edit_updates_selected_entry_with_files_and_preserves_new_note_draft() {
+    let mut s = Session::new();
+    let original = s.dir.path().join("отладка.log");
+    std::fs::write(&original, "old log").unwrap();
+    s.app.draft = Draft {
+        body: "Первая версия".into(),
+        files: vec![Incoming::Png(vec![1]), Incoming::File(original.clone())],
+        ..Default::default()
+    };
+    s.app.save(&s.ctx);
+    let id = s.app.rows[0].id;
+    std::fs::remove_file(original).unwrap();
+    s.key(CTRL, Key::N);
+    s.event(Event::Text("Независимый черновик".into()));
+    s.app.draft_tags = "черновик".into();
+    s.app.attach(vec![Incoming::Png(vec![4])]);
+    s.key(Modifiers::NONE, Key::Escape);
+
+    s.key(CTRL, Key::E);
+    assert!(s.app.editing());
+    s.key(CTRL, Key::A);
+    s.event(Event::Paste("Новая версия".into()));
+    let edit = s.app.edit.as_mut().unwrap();
+    assert_eq!(edit.draft.body, "Новая версия");
+    edit.draft.files.remove(0);
+    edit.draft.starred = true;
+    edit.tags = "#работа, rust".into();
+    s.app.attach(vec![Incoming::Png(vec![3, 4])]);
+    s.key(CTRL, Key::Enter);
+
+    assert!(!s.app.editing(), "{:?}", s.app.errors);
+    assert!(s.app.page == Page::Detail);
+    assert_eq!(s.app.catalog.count, 1);
+    assert_eq!(s.app.rows.len(), 1);
+    let after = &s.app.rows[s.app.selected];
+    assert_eq!(after.id, id);
+    assert_eq!(after.body, "Новая версия");
+    assert!(after.starred);
+    assert_eq!(after.tags, ["работа", "rust"]);
+    assert_eq!(after.files.len(), 2);
+    assert_eq!(after.files[0].name, "отладка.log");
+    assert_eq!(
+        std::fs::read_to_string(&after.files[0].path).unwrap(),
+        "old log"
+    );
+    assert_eq!(std::fs::read(&after.files[1].path).unwrap(), [3, 4]);
+
+    s.key(CTRL, Key::N);
+    assert_eq!(s.app.draft.body, "Независимый черновик");
+    assert_eq!(s.app.draft_tags, "черновик");
+    assert!(matches!(&s.app.draft.files[..], [Incoming::Png(bytes)] if bytes == &[4]));
+}
+
+#[test]
+fn escape_confirms_changed_edit_and_does_not_leak_undo_into_future_edits() {
+    let mut s = Session::new();
+    s.app.draft.body = "Исходная".into();
+    s.app.save(&s.ctx);
+    s.key(CTRL, Key::E);
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(!s.app.editing() && s.app.confirm.is_none());
+
+    s.key(CTRL, Key::E);
+    s.event(Event::Text("!".into()));
+    let changed = s.app.active_draft().body.clone();
+    assert_ne!(changed, "Исходная");
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.confirm == Some(Confirm::DiscardEdit));
+    s.key(CTRL, Key::Enter);
+    assert!(s.app.editing());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.confirm.is_none());
+    assert_eq!(s.app.active_draft().body, changed);
+    s.key(Modifiers::NONE, Key::Escape);
+    s.app.confirm_action(&s.ctx, Confirm::DiscardEdit);
+    assert!(!s.app.editing());
+    assert_eq!(s.app.rows[0].body, "Исходная");
+    s.key(CTRL, Key::E);
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.app.active_draft().body, "Исходная");
+}
+
+#[test]
+fn captures_and_navigation_cannot_redirect_an_edit_or_start_a_move() {
+    let mut s = Session::new();
+    s.app.draft.body = "Запись".into();
+    s.app.save(&s.ctx);
+    let id = s.app.rows[0].id;
+    s.app.query = "запись".into();
+    s.key(CTRL, Key::E);
+    s.app.active_draft().body = "Запись с изменениями".into();
+    s.key(CTRL, Key::F);
+    s.key(CTRL, Key::N);
+    s.app.open_settings();
+    assert!(!s.app.settings.open);
+    let target = tempfile::tempdir().unwrap();
+    s.app.settings.destination = Some(target.path().to_owned());
+    s.app.start_move();
+    assert!(!s.app.moving());
+
+    // A tray capture or quick save can arrive while the main editor is open.
+    s.app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: "Новая запись".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    s.app.changed();
+    assert!(s.app.editing());
+    s.key(CTRL, Key::Enter);
+    assert_eq!(s.app.rows.len(), 2);
+    assert_eq!(s.app.query, "запись");
+    assert_eq!(s.app.rows[s.app.selected].id, id);
+    assert_eq!(s.app.rows[s.app.selected].body, "Запись с изменениями");
+    assert_eq!(s.app.rows[0].body, "Новая запись");
+}
+
+#[test]
+fn missing_original_keeps_unsaved_edit_without_inserting_a_duplicate() {
+    let mut s = Session::new();
+    s.app.draft.body = "Запись".into();
+    s.app.save(&s.ctx);
+    s.key(CTRL, Key::E);
+    let id = s.app.rows[0].id;
+    s.app.db.lock().unwrap().delete(id).unwrap();
+    s.app.rows.clear();
+    s.app.active_draft().body = "Пока не сохранено".into();
+    s.key(CTRL, Key::Enter);
+    assert!(s.app.editing());
+    assert!(!s.app.errors.is_empty());
+    assert_eq!(s.app.active_draft().body, "Пока не сохранено");
+    assert_eq!(s.app.db.lock().unwrap().catalog().unwrap().count, 0);
+}
+
+#[test]
+fn theme_preview_cancel_and_apply_keep_profile_separate_from_library() {
+    let mut s = Session::new();
+    let old = s.ctx.style().visuals.panel_fill;
+    s.app.draft.body = "Черновик".into();
+    s.key(CTRL, Key::Num0);
+    assert!(s.app.settings.open);
+    s.app.settings.preview = Some(ui::by_id("dracula"));
+    s.frame(RawInput::default());
+    let dracula = s.ctx.style().visuals.panel_fill;
+    assert_ne!(old, dracula);
+    assert!(s.app.location.theme_id().is_none());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(!s.app.settings.open);
+    assert_eq!(s.ctx.style().visuals.panel_fill, old);
+    assert_eq!(s.app.theme.id, "stash");
+    assert!(s.app.location.theme_id().is_none());
+
+    let drive = tempfile::tempdir().unwrap();
+    let profile = s.app.location.clone();
+    s.app
+        .db
+        .lock()
+        .unwrap()
+        .move_to(&profile, drive.path())
+        .unwrap();
+    s.app.open_settings();
+    s.app.settings.preview = Some(ui::by_id("dracula"));
+    assert!(s.app.save_theme());
+    assert_eq!(s.app.draft.body, "Черновик");
+    assert_eq!(profile.resolve().unwrap(), drive.path());
+    assert!(!drive.path().join("theme.txt").exists());
+    let ctx = Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let reopened = App::new(&cc, Store::open_profile(&profile).unwrap(), profile);
+    assert_eq!(reopened.theme.id, "dracula");
+    assert_eq!(ctx.style().visuals.panel_fill, dracula);
+}
+
+#[test]
+fn bad_theme_preferences_never_block_notes_or_claim_to_be_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("theme.txt")).unwrap();
+    let profile = Location::new(dir.path()).unwrap();
+    let ctx = Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(&cc, Store::open_profile(&profile).unwrap(), profile);
+    assert_eq!(app.theme.id, "stash");
+    app.open_settings();
+    app.settings.preview = Some(ui::by_id("gruvbox-dark"));
+    assert!(!app.save_theme());
+    assert!(app.settings.error.is_some());
+    assert_eq!(app.theme.id, "stash");
+    app.draft.body = "Текст".into();
+    app.save(&ctx);
+    assert_eq!(app.rows[0].body, "Текст");
+}

@@ -1,11 +1,11 @@
-//! Local SQLite store. External files are imported only on explicit insertion.
+//! Local SQLite store. External files are imported only on explicit saves.
 
 mod relocation;
 
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, params_from_iter, types::Value, Connection};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -142,63 +142,116 @@ impl Store {
     }
 
     pub fn insert(&mut self, draft: &Draft) -> Result<i64> {
+        self.write(None, draft)
+    }
+
+    /// Existing attachments are identified by their paths in Entry::files.
+    pub fn update(&mut self, id: i64, draft: &Draft) -> Result<()> {
+        self.write(Some(id), draft).map(|_| ())
+    }
+
+    fn write(&mut self, id: Option<i64>, draft: &Draft) -> Result<i64> {
         ensure!(
             !draft.body.trim().is_empty() || !draft.files.is_empty(),
             "Пустая запись"
         );
-
-        // A failed file copy or SQLite transaction drops this directory with all staged files.
-        let dir = if draft.files.is_empty() {
-            None
-        } else {
-            Some(
-                tempfile::Builder::new()
-                    .prefix("stash-")
-                    .rand_bytes(16)
-                    .tempdir_in(&self.attachments)?,
-            )
-        };
-        let mut files = Vec::new();
-        let mut file_text = String::new();
-        let mut budget = ENTRY_INDEX_LIMIT;
-        if let Some(dir) = &dir {
-            for (i, input) in draft.files.iter().enumerate() {
-                let file = save_file(dir.path(), i, input)?;
-                file_text.push_str(&file.name);
-                file_text.push('\n');
-                if matches!(input, Incoming::File(_)) && budget > 0 {
-                    index_file(&file.path, &mut budget, &mut file_text)?;
-                }
-                files.push(file);
+        let (previous, originals) = match id {
+            Some(id) => {
+                let folder: Option<String> = self
+                    .db
+                    .query_row("SELECT folder FROM entries WHERE id=?", [id], |row| {
+                        row.get(0)
+                    })
+                    .context("Не удалось найти запись")?;
+                let files = self.read_files(id, folder.as_deref())?;
+                (folder, files)
             }
-        }
-
-        let folder = dir
-            .as_ref()
-            .and_then(|d| d.path().file_name())
-            .and_then(|s| s.to_str());
-        let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT INTO entries(starred,folder) VALUES (?,?)",
-            params![draft.starred, folder],
-        )?;
-        let id = tx.last_insert_rowid();
+            None => (None, Vec::new()),
+        };
+        let unchanged = id.is_some()
+            && originals.len() == draft.files.len()
+            && originals
+                .iter()
+                .zip(&draft.files)
+                .all(|(old, input)| matches!(input, Incoming::File(path) if path == &old.path));
+        let mut staged = StagedFiles::default();
+        let folder = if unchanged {
+            // A text-only edit reuses the folder, metadata and file search index.
+            previous.as_deref()
+        } else {
+            staged = StagedFiles::copy(&self.attachments, &draft.files, &originals)?;
+            staged.folder()
+        };
         let (tags, keys) = tag_fields(&draft.tags);
-        tx.execute(
-            "INSERT INTO content(rowid,body,tags,file_text,tag_keys) VALUES (?,?,?,?,?)",
-            params![id, draft.body, tags, file_text, keys],
-        )?;
-        for (i, file) in files.iter().enumerate() {
+        let tx = self.db.transaction()?;
+        let id = if let Some(id) = id {
+            // Refuse to replace a folder if another writer changed it during staging.
+            let n = tx.execute(
+                "UPDATE entries SET starred=?,folder=? WHERE id=? AND folder IS ?",
+                params![draft.starred, folder, id, previous],
+            )?;
+            ensure!(n == 1, "Запись была удалена или изменена");
+            let file_text = (!unchanged).then_some(&staged.file_text);
+            let n = tx.execute(
+                "UPDATE content SET body=?,tags=?,tag_keys=?,file_text=coalesce(?,file_text) WHERE rowid=?",
+                params![draft.body, tags, keys, file_text, id],
+            )?;
+            ensure!(n == 1, "Не удалось обновить содержимое записи");
+            if !unchanged {
+                tx.execute("DELETE FROM files WHERE entry_id=?", [id])?;
+                if let Some(old) = &previous {
+                    tx.execute("INSERT INTO pending_removal(folder) VALUES (?)", [old])?;
+                }
+            }
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO entries(starred,folder) VALUES (?,?)",
+                params![draft.starred, folder],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO content(rowid,body,tags,file_text,tag_keys) VALUES (?,?,?,?,?)",
+                params![id, draft.body, tags, staged.file_text, keys],
+            )?;
+            id
+        };
+        for (i, file) in staged.files.iter().enumerate() {
             tx.execute(
                 "INSERT INTO files(entry_id,position,name,size) VALUES (?,?,?,?)",
                 params![id, i, file.name, file.size],
             )?;
         }
         tx.commit()?;
-        if let Some(dir) = dir {
+        if let Some(dir) = staged.dir {
             let _ = dir.keep();
         }
+        if !unchanged && previous.is_some() {
+            // The edit is committed. A failed cleanup can be retried on next open.
+            let _ = self.retry_removals();
+        }
         Ok(id)
+    }
+
+    fn read_files(&self, id: i64, folder: Option<&str>) -> Result<Vec<Attachment>> {
+        let Some(folder) = folder else {
+            return Ok(Vec::new());
+        };
+        let dir = self.folder_path(folder)?;
+        let mut files = self.db.prepare_cached(
+            "SELECT position,name,size FROM files WHERE entry_id=? ORDER BY position",
+        )?;
+        let mut items = files.query([id])?;
+        let mut attachments = Vec::new();
+        while let Some(item) = items.next()? {
+            let name: String = item.get(1)?;
+            attachments.push(Attachment {
+                path: copy_path(&dir, item.get(0)?, &name),
+                name,
+                size: item.get(2)?,
+            });
+        }
+        Ok(attachments)
     }
 
     /// Unqualified words are prefix matches. Each #tag requires an exact, case-insensitive match.
@@ -229,25 +282,10 @@ impl Store {
         args.push(i64::try_from(limit)?.into());
         let mut stmt = self.db.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(args))?;
-        let mut files = self.db.prepare_cached(
-            "SELECT position,name,size FROM files WHERE entry_id=? ORDER BY position",
-        )?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
-            let mut attachments = Vec::new();
-            if let Some(folder) = row.get::<_, Option<String>>(3)? {
-                let dir = self.folder_path(&folder)?;
-                let mut items = files.query([id])?;
-                while let Some(item) = items.next()? {
-                    let name: String = item.get(1)?;
-                    attachments.push(Attachment {
-                        path: copy_path(&dir, item.get(0)?, &name),
-                        name,
-                        size: item.get(2)?,
-                    });
-                }
-            }
+            let folder: Option<String> = row.get(3)?;
             result.push(Entry {
                 id,
                 created_at: row.get(1)?,
@@ -258,7 +296,7 @@ impl Store {
                     .lines()
                     .map(str::to_owned)
                     .collect(),
-                files: attachments,
+                files: self.read_files(id, folder.as_deref())?,
             });
         }
         Ok(result)
@@ -376,14 +414,66 @@ fn copy_path(dir: &Path, position: usize, name: &str) -> PathBuf {
     path
 }
 
-fn save_file(dir: &Path, position: usize, input: &Incoming) -> Result<Attachment> {
-    let name = match input {
-        Incoming::File(src) => src
+/// The directory is discarded automatically on a copy, indexing, or transaction error.
+#[derive(Default)]
+struct StagedFiles {
+    dir: Option<tempfile::TempDir>,
+    files: Vec<Attachment>,
+    file_text: String,
+}
+
+impl StagedFiles {
+    fn copy(root: &Path, inputs: &[Incoming], originals: &[Attachment]) -> Result<Self> {
+        if inputs.is_empty() {
+            return Ok(Self::default());
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("stash-")
+            .rand_bytes(16)
+            .tempdir_in(root)?;
+        let originals: HashMap<_, _> = originals.iter().map(|f| (f.path.as_path(), f)).collect();
+        let mut files = Vec::new();
+        let mut file_text = String::new();
+        let mut budget = ENTRY_INDEX_LIMIT;
+        for (i, input) in inputs.iter().enumerate() {
+            let original = match input {
+                Incoming::File(path) => originals.get(path.as_path()).copied(),
+                Incoming::Png(_) => None,
+            };
+            let file = save_file(dir.path(), i, input, original)?;
+            file_text.push_str(&file.name);
+            file_text.push('\n');
+            if matches!(input, Incoming::File(_)) && budget > 0 {
+                index_file(&file.path, &mut budget, &mut file_text)?;
+            }
+            files.push(file);
+        }
+        Ok(Self {
+            dir: Some(dir),
+            files,
+            file_text,
+        })
+    }
+
+    fn folder(&self) -> Option<&str> {
+        self.dir.as_ref()?.path().file_name()?.to_str()
+    }
+}
+
+fn save_file(
+    dir: &Path,
+    position: usize,
+    input: &Incoming,
+    original: Option<&Attachment>,
+) -> Result<Attachment> {
+    let name = match (original, input) {
+        (Some(old), _) => old.name.clone(),
+        (None, Incoming::File(src)) => src
             .file_name()
             .context("Нужно выбрать файл")?
             .to_string_lossy()
             .into_owned(),
-        Incoming::Png(_) => format!("Снимок-{}.png", position + 1),
+        (None, Incoming::Png(_)) => format!("Снимок-{}.png", position + 1),
     };
     let path = copy_path(dir, position, &name);
     let mut dest = File::create_new(&path)?;
@@ -398,6 +488,10 @@ fn save_file(dir: &Path, position: usize, input: &Incoming) -> Result<Attachment
             bytes.len() as u64
         }
     };
+    if let Some(old) = original {
+        ensure!(size == old.size, "Изменился размер вложения «{name}»");
+        dest.sync_all()?;
+    }
     Ok(Attachment { name, path, size })
 }
 
@@ -505,6 +599,124 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, second);
         assert!(remaining[0].files.iter().all(|f| f.path.exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn editing_text_reuses_files_and_preserves_identity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let log = root.path().join("Сервер.log");
+        fs::write(&log, "timeout")?;
+        let id = store.insert(&Draft {
+            body: "Старый".into(),
+            tags: vec!["работа".into()],
+            files: vec![Incoming::File(log)],
+            ..Draft::default()
+        })?;
+        store
+            .db
+            .execute("UPDATE entries SET created_at=123 WHERE id=?", [id])?;
+        let path = store.search("", false, 1)?[0].files[0].path.clone();
+        let draft = Draft {
+            body: "Новый".into(),
+            tags: vec!["#логи".into()],
+            starred: true,
+            files: vec![Incoming::File(path.clone())],
+        };
+        store.update(id, &draft)?;
+        drop(store);
+
+        let store = Store::open(root.path())?;
+        let row = store.search("новый #логи timeout", true, 1)?.remove(0);
+        assert_eq!((row.id, row.created_at), (id, 123));
+        assert_eq!(row.files[0].path, path);
+        assert_eq!(row.files[0].name, "Сервер.log");
+        assert!(store.search("старый", false, 1)?.is_empty());
+        assert!(store.search("#работа", false, 1)?.is_empty());
+        assert_eq!(store.catalog()?.count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_files_retains_original_names_and_rebuilds_the_index() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let id = store.insert(&Draft {
+            body: "Текст".into(),
+            ..Draft::default()
+        })?;
+        let log = root.path().join("server.log");
+        fs::write(&log, "obsolete")?;
+        let mut draft = Draft {
+            files: vec![Incoming::File(log.clone()), Incoming::Png(vec![1, 2, 3])],
+            ..Draft::default()
+        };
+        store.update(id, &draft)?;
+        let old = store.search("obsolete", false, 1)?.remove(0);
+        let new_log = root.path().join("errors.log");
+        fs::write(&new_log, "timeout")?;
+        draft.files = vec![
+            Incoming::File(old.files[1].path.clone()),
+            Incoming::File(new_log),
+        ];
+        store.update(id, &draft)?;
+        let entry = store.search("errors timeout", false, 1)?.remove(0);
+        assert_eq!(entry.files[0].name, "Снимок-2.png");
+        assert_eq!(fs::read(&entry.files[0].path)?, [1, 2, 3]);
+        assert!(old.files.iter().all(|f| !f.path.exists()));
+        assert_eq!(fs::read_to_string(log)?, "obsolete");
+        assert!(store.search("obsolete", false, 1)?.is_empty());
+        assert!(store.search("server", false, 1)?.is_empty());
+
+        draft.files.clear();
+        assert!(store.update(id, &draft).is_err());
+        assert!(entry.files.iter().all(|f| f.path.is_file()));
+        draft.body = "Снова текст".into();
+        store.update(id, &draft)?;
+        assert!(store.search("timeout", false, 1)?.is_empty());
+        assert!(store.search("снова", false, 1)?[0].files.is_empty());
+        assert!(entry.files.iter().all(|f| !f.path.exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_edits_keep_the_previous_entry_and_all_its_files() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let id = store.insert(&Draft {
+            body: "Исходный".into(),
+            files: vec![Incoming::Png(vec![42])],
+            ..Draft::default()
+        })?;
+        let original = store.search("", false, 1)?[0].files[0].path.clone();
+        let mut draft = Draft {
+            body: "Изменение".into(),
+            starred: true,
+            files: vec![
+                Incoming::File(original.clone()),
+                Incoming::File(root.path().join("missing")),
+            ],
+            ..Draft::default()
+        };
+        assert!(store.update(id, &draft).is_err());
+        draft.files[1] = Incoming::Png(vec![1, 2, 3]);
+        assert!(store.update(id + 1, &draft).is_err());
+        store.db.execute_batch(
+            "CREATE TEMP TRIGGER fail_edit BEFORE INSERT ON files
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+        )?;
+        assert!(store.update(id, &draft).is_err());
+        drop(store);
+        let store = Store::open(root.path())?;
+        let row = store.search("исходный", false, 1)?.remove(0);
+        assert_eq!(row.id, id);
+        assert!(!row.starred);
+        assert_eq!(row.files.len(), 1);
+        assert_eq!(row.files[0].path, original);
+        assert_eq!(fs::read(&original)?, [42]);
+        assert!(store.search("изменение", false, 1)?.is_empty());
+        assert_eq!(fs::read_dir(&store.attachments)?.count(), 1);
         Ok(())
     }
 

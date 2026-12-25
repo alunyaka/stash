@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use std::{
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -94,13 +94,38 @@ impl Location {
             .filter(|s| valid_path(s) && s.len() < MAX_POINTER_BYTES)
             .with_context(|| format!("Некорректный путь к хранилищу {}", target.display()))?;
         check_store(target)?;
-        let pointer = self.pointer();
+        self.write_setting(&self.pointer(), path)
+    }
+
+    // Appearance belongs to the profile even when the library is on another disk.
+    // Invalid preferences must never prevent access to notes.
+    pub fn theme_id(&self) -> Option<String> {
+        let mut id = String::new();
+        fs::File::open(self.default_dir.join("theme.txt"))
+            .ok()?
+            .take(65)
+            .read_to_string(&mut id)
+            .ok()?;
+        (id.len() <= 64).then(|| id.trim().to_owned())
+    }
+
+    pub fn save_theme(&self, id: &str) -> Result<()> {
+        ensure!(
+            !id.is_empty()
+                && id.len() < 64
+                && id.bytes().all(|c| c.is_ascii_lowercase() || c == b'-'),
+            "Неизвестная тема"
+        );
+        self.write_setting(&self.default_dir.join("theme.txt"), id)
+    }
+
+    fn write_setting(&self, pointer: &Path, value: &str) -> Result<()> {
         let write = || -> io::Result<()> {
             fs::create_dir_all(&self.default_dir)?;
             let mut file = NamedTempFile::new_in(&self.default_dir)?;
-            writeln!(file, "{path}")?;
+            writeln!(file, "{value}")?;
             file.as_file().sync_all()?;
-            file.persist(&pointer)?;
+            file.persist(pointer)?;
             Ok(())
         };
         write().with_context(|| format!("Не удалось сохранить настройки в {}", pointer.display()))

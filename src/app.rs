@@ -22,10 +22,38 @@ pub enum Page {
 pub enum Confirm {
     Delete,
     Clear,
+    DiscardEdit,
     Quit,
 }
 
 const PAGE_SIZE: usize = 100;
+
+// The editor uses a stable entry ID and its own fields. New captures can change
+// the result order without changing the target or overwriting the new-note draft.
+pub(crate) struct Edit {
+    pub original: Entry,
+    pub draft: Draft,
+    pub tags: String,
+}
+
+impl Edit {
+    fn files_changed(&self) -> bool {
+        self.draft.files.len() != self.original.files.len()
+            || self
+                .draft
+                .files
+                .iter()
+                .zip(&self.original.files)
+                .any(|(input, old)| !matches!(input, Incoming::File(path) if *path == old.path))
+    }
+
+    fn dirty(&self) -> bool {
+        self.draft.body != self.original.body
+            || self.draft.starred != self.original.starred
+            || self.tags != self.original.tags.join(" ")
+            || self.files_changed()
+    }
+}
 
 pub struct App {
     db: Arc<Mutex<Store>>,
@@ -33,6 +61,7 @@ pub struct App {
     root: PathBuf,
     move_job: Option<JoinHandle<anyhow::Result<Option<String>>>>,
     pub settings: ui::Settings,
+    pub theme: &'static ui::Preset,
     pub page: Page,
     pub rows: Vec<Entry>,
     pub selected: usize,
@@ -42,6 +71,7 @@ pub struct App {
     pub more: bool,
     pub draft: Draft,
     pub draft_tags: String,
+    pub(crate) edit: Option<Edit>,
     pub detail_tags: String,
     pub focus: bool,
     pub scroll: bool,
@@ -66,6 +96,8 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, db: Store, location: Location) -> Self {
         ui::setup(&cc.egui_ctx);
+        let theme = ui::by_id(location.theme_id().as_deref().unwrap_or_default());
+        theme.apply(&cc.egui_ctx);
         #[cfg(windows)]
         let hwnd = crate::desktop::hwnd(cc);
         let mut app = Self {
@@ -73,6 +105,7 @@ impl App {
             db: Arc::new(Mutex::new(db)),
             location,
             settings: ui::Settings::default(),
+            theme,
             move_job: None,
             page: Page::List,
             rows: vec![],
@@ -83,6 +116,7 @@ impl App {
             more: false,
             draft: Draft::default(),
             draft_tags: String::new(),
+            edit: None,
             detail_tags: String::new(),
             focus: true,
             scroll: false,
@@ -139,6 +173,9 @@ impl App {
     }
 
     pub fn refresh(&mut self) {
+        if self.editing() {
+            return;
+        }
         let selected_id = self.rows.get(self.selected).map(|e| e.id);
         let result = self
             .db
@@ -161,6 +198,9 @@ impl App {
     }
 
     pub fn filter_changed(&mut self) {
+        if self.editing() {
+            return;
+        }
         self.navigate(Page::List);
         self.limit = PAGE_SIZE;
         self.refresh();
@@ -169,11 +209,17 @@ impl App {
     }
 
     pub fn load_more(&mut self) {
+        if self.editing() {
+            return;
+        }
         self.limit += PAGE_SIZE;
         self.refresh();
     }
 
     pub fn navigate(&mut self, page: Page) {
+        if self.editing() {
+            return;
+        }
         self.confirm = None;
         self.help = false;
         self.previews.clear();
@@ -187,8 +233,92 @@ impl App {
         }
     }
 
+    pub fn editing(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    pub fn edit_selected(&mut self) {
+        if self.page == Page::Compose
+            || self.settings.open
+            || self.moving()
+            || self.confirm.is_some()
+        {
+            return;
+        }
+        let Some(original) = self.rows.get(self.selected).cloned() else {
+            return;
+        };
+        let draft = Draft {
+            body: original.body.clone(),
+            starred: original.starred,
+            files: original
+                .files
+                .iter()
+                .map(|f| Incoming::File(f.path.clone()))
+                .collect(),
+            ..Draft::default()
+        };
+        let tags = if self.edit_tags {
+            self.detail_tags.clone()
+        } else {
+            original.tags.join(" ")
+        };
+        self.navigate(Page::Compose);
+        self.edit = Some(Edit {
+            original,
+            draft,
+            tags,
+        });
+    }
+
+    pub fn active_draft(&mut self) -> &mut Draft {
+        match &mut self.edit {
+            Some(edit) => &mut edit.draft,
+            None => &mut self.draft,
+        }
+    }
+
+    fn finish_edit(&mut self, ctx: &Context) {
+        self.edit = None;
+        for field in ["edit-body", "edit-tags"] {
+            egui::text_edit::TextEditState::default().store(ctx, egui::Id::new(field));
+        }
+        self.errors
+            .retain(|err| !err.starts_with("Изменения не сохранены."));
+        self.navigate(Page::Detail);
+        self.changed();
+    }
+
+    fn save_edit(&mut self, ctx: &Context) {
+        let Some(edit) = &mut self.edit else {
+            return;
+        };
+        // Replacing an attachment set retires its old storage directory. Another
+        // draft may still refer directly to a copied file from this entry.
+        if edit.files_changed() && self.draft.files.iter().chain(self.quick.files()).any(|input| {
+            matches!(input, Incoming::File(path) if edit.original.files.iter().any(|f| f.path == *path))
+        }) {
+            self.error("Изменения не сохранены. Другое вложение в черновике ссылается на эту запись. Сначала сохраните черновик.");
+            return;
+        }
+        edit.draft.tags = parse_tags(&edit.tags);
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .update(edit.original.id, &edit.draft);
+        match result {
+            Ok(()) => {
+                self.thumbnails.clear();
+                self.finish_edit(ctx);
+                self.say("Изменения сохранены");
+            }
+            Err(err) => self.error(format!("Изменения не сохранены. {err:#}")),
+        }
+    }
+
     fn any_draft(&self) -> bool {
-        self.has_draft() || self.quick.has_draft()
+        self.has_draft() || self.quick.has_draft() || self.edit.as_ref().is_some_and(Edit::dirty)
     }
 
     pub fn has_draft(&self) -> bool {
@@ -199,7 +329,12 @@ impl App {
     }
 
     pub fn star(&mut self, index: usize) {
-        let item = &self.rows[index];
+        if self.editing() {
+            return;
+        }
+        let Some(item) = self.rows.get(index) else {
+            return;
+        };
         let result = self.db.lock().unwrap().set_starred(item.id, !item.starred);
         match result {
             Ok(()) => self.changed(),
@@ -208,7 +343,12 @@ impl App {
     }
 
     pub fn update_tags(&mut self) {
-        let id = self.rows[self.selected].id;
+        if self.editing() {
+            return;
+        }
+        let Some(id) = self.rows.get(self.selected).map(|item| item.id) else {
+            return;
+        };
         let result = self
             .db
             .lock()
@@ -237,6 +377,10 @@ impl App {
     }
 
     pub fn save(&mut self, ctx: &Context) {
+        if self.editing() {
+            self.save_edit(ctx);
+            return;
+        }
         self.draft.tags = parse_tags(&self.draft_tags);
         let result = self.db.lock().unwrap().insert(&self.draft);
         match result {
@@ -279,7 +423,7 @@ impl App {
             if self.page != Page::Compose {
                 self.navigate(Page::Compose);
             }
-            self.draft.files.extend(files);
+            self.active_draft().files.extend(files);
         }
     }
 
@@ -289,7 +433,13 @@ impl App {
     }
 
     pub fn back(&mut self, ctx: &Context) {
-        if self.edit_tags {
+        if let Some(edit) = &self.edit {
+            if edit.dirty() {
+                self.confirm = Some(Confirm::DiscardEdit);
+            } else {
+                self.finish_edit(ctx);
+            }
+        } else if self.edit_tags {
             self.edit_tags = false;
         } else if self.page != Page::List {
             self.navigate(Page::List);
@@ -317,7 +467,9 @@ impl App {
                 }
             }
             Confirm::Clear => self.reset_draft(ctx),
+            Confirm::DiscardEdit => self.finish_edit(ctx),
             Confirm::Quit => {
+                self.edit = None;
                 self.tray = false;
                 self.reset_draft(ctx);
                 self.quick = ui::Quick::default();
@@ -344,10 +496,12 @@ impl App {
                 Action::Compose => self.quick.open(),
                 Action::Search => {
                     self.quick.dismiss(ctx);
-                    self.query.clear();
-                    self.starred_only = false;
                     self.show(ctx, Page::List);
-                    self.filter_changed();
+                    if !self.editing() {
+                        self.query.clear();
+                        self.starred_only = false;
+                        self.filter_changed();
+                    }
                 }
                 Action::Capture(data) => {
                     let result = data.and_then(|draft| {
@@ -398,6 +552,9 @@ impl App {
     }
 
     pub fn open_settings(&mut self) {
+        if self.editing() {
+            return;
+        }
         self.settings = ui::Settings {
             open: true,
             ..Default::default()
@@ -405,12 +562,24 @@ impl App {
         self.focus = false;
     }
 
+    pub fn save_theme(&mut self) -> bool {
+        let Some(choice) = self.settings.preview else {
+            return true;
+        };
+        if let Err(err) = self.location.save_theme(choice.id) {
+            self.settings.error = Some(format!("Тема не сохранена. {err:#}"));
+            return false;
+        }
+        self.theme = choice;
+        true
+    }
+
     pub fn moving(&self) -> bool {
         self.move_job.is_some()
     }
 
     pub fn start_move(&mut self) {
-        if self.moving() {
+        if self.moving() || self.editing() {
             return;
         }
         let Some(target) = self.settings.destination.take() else {
@@ -478,10 +647,14 @@ impl App {
             }
             return;
         }
-        if self.confirm.is_some() || self.help {
+        if self.confirm.is_some() || self.help || self.editing() {
             return;
         }
-        if ctrl(Key::N) {
+        if ctrl(Key::Num0) {
+            self.open_settings();
+        } else if ctrl(Key::E) {
+            self.edit_selected();
+        } else if ctrl(Key::N) {
             self.navigate(Page::Compose);
         } else if ctrl(Key::F) {
             self.navigate(Page::List);
@@ -554,6 +727,8 @@ impl eframe::App for App {
         self.keyboard(ctx);
         ui::render(self, ctx);
         ui::settings_window(self, ctx);
+        // Closing the modal, including via Esc or the tray, drops the preview.
+        self.settings.preview.unwrap_or(self.theme).apply(ctx);
         if self.moving() {
             self.quick.dismiss(ctx);
             ctx.request_repaint();

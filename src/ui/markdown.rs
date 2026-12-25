@@ -1,5 +1,5 @@
 //! Read-only Markdown. HTML is inert text and image nodes only contribute alt text.
-use super::{ACCENT, INK, LINE, MUTED, PALE};
+use super::{palette, Palette};
 use eframe::egui::{text::LayoutJob, *};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
@@ -70,7 +70,7 @@ struct Block {
 }
 
 impl Block {
-    fn append(&mut self, text: &str, code: bool, quote: bool, bold: &FontFamily) {
+    fn append(&mut self, text: &str, code: bool, quote: bool, bold: &FontFamily, colors: &Palette) {
         if self.language.is_some() {
             if !self.raw_indented_code {
                 self.text.text.push_str(text);
@@ -101,21 +101,25 @@ impl Block {
                 font_id,
                 line_height: Some(size * 1.4),
                 color: if link {
-                    ACCENT
+                    colors.accent
                 } else if quote && !emphasized {
-                    MUTED
+                    colors.muted
                 } else {
-                    INK
+                    colors.ink
                 },
-                background: if code { PALE } else { Color32::TRANSPARENT },
+                background: if code {
+                    colors.pale
+                } else {
+                    Color32::TRANSPARENT
+                },
                 italics: self.italic > 0,
                 strikethrough: if self.strike > 0 {
-                    Stroke::new(1_f32, MUTED)
+                    Stroke::new(1_f32, colors.muted)
                 } else {
                     Stroke::NONE
                 },
                 underline: if link {
-                    Stroke::new(1_f32, ACCENT)
+                    Stroke::new(1_f32, colors.accent)
                 } else {
                     Stroke::NONE
                 },
@@ -124,7 +128,7 @@ impl Block {
         );
     }
 
-    fn flush(&mut self, ui: &mut Ui, depth: usize, quotes: usize) {
+    fn flush(&mut self, ui: &mut Ui, depth: usize, quotes: usize, colors: &Palette) {
         let block = std::mem::take(self);
         if block.text.text.is_empty() && block.marker.is_none() && block.language.is_none() {
             return;
@@ -140,7 +144,7 @@ impl Block {
             })
             .show(ui, |ui| {
                 if let Some(lang) = block.language {
-                    code_block(ui, &lang, &block.text.text);
+                    code_block(ui, &lang, &block.text.text, colors);
                 } else if !block.text.text.is_empty() {
                     paragraph(ui, block.text, &block.links);
                 } else {
@@ -151,7 +155,11 @@ impl Block {
             .rect;
         let p = ui.painter();
         if quotes > 0 {
-            p.vline(rect.left() + 3., rect.y_range(), Stroke::new(3_f32, ACCENT));
+            p.vline(
+                rect.left() + 3.,
+                rect.y_range(),
+                Stroke::new(3_f32, colors.accent),
+            );
         }
         let center = rect.left_top() + vec2(indent as f32 - 14., 11.);
         match block.marker {
@@ -161,23 +169,28 @@ impl Block {
                     Align2::RIGHT_CENTER,
                     label,
                     FontId::proportional(15.),
-                    ACCENT,
+                    colors.accent,
                 );
             }
             Some(Marker::Task(done)) => {
                 let area = Rect::from_center_size(center, Vec2::splat(15.));
                 if done {
-                    p.rect_filled(area, 4., ACCENT);
+                    p.rect_filled(area, 4., colors.fill);
                     p.line_segment(
                         [center + vec2(-4., 0.), center + vec2(-1., 3.)],
-                        Stroke::new(1.7_f32, Color32::WHITE),
+                        Stroke::new(1.7_f32, colors.on_fill),
                     );
                     p.line_segment(
                         [center + vec2(-1., 3.), center + vec2(4., -3.)],
-                        Stroke::new(1.7_f32, Color32::WHITE),
+                        Stroke::new(1.7_f32, colors.on_fill),
                     );
                 } else {
-                    p.rect_stroke(area, 4., Stroke::new(1.3_f32, MUTED), StrokeKind::Inside);
+                    p.rect_stroke(
+                        area,
+                        4.,
+                        Stroke::new(1.3_f32, colors.muted),
+                        StrokeKind::Inside,
+                    );
                 }
             }
             None => {}
@@ -185,16 +198,21 @@ impl Block {
     }
 }
 
-fn code_block(ui: &mut Ui, lang: &str, code: &str) {
+fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
     Frame::new()
-        .fill(PALE)
-        .stroke(Stroke::new(1_f32, LINE))
+        .fill(colors.pale)
+        .stroke(Stroke::new(1_f32, colors.line))
         .inner_margin(12)
         .corner_radius(9)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(lang).monospace().size(13.).color(MUTED));
+                ui.label(
+                    RichText::new(lang)
+                        .monospace()
+                        .size(13.)
+                        .color(colors.muted),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("Копировать код").clicked() {
                         ui.ctx().copy_text(code.to_owned());
@@ -206,7 +224,7 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str) {
                 .show(ui, |ui| {
                     let text = code.strip_suffix('\n').unwrap_or(code);
                     ui.add(
-                        Label::new(RichText::new(text).monospace().color(INK))
+                        Label::new(RichText::new(text).monospace().color(colors.ink))
                             .extend()
                             .selectable(true),
                     );
@@ -251,6 +269,7 @@ fn paragraph(ui: &mut Ui, mut text: LayoutJob, links: &[(Range<usize>, String)])
 }
 
 pub(super) fn render(ui: &mut Ui, body: &str) {
+    let colors = palette(ui.ctx());
     let bold = FontFamily::Name("bold".into());
     let bold = if ui.fonts(|fonts| fonts.families().contains(&bold)) {
         bold
@@ -265,7 +284,7 @@ pub(super) fn render(ui: &mut Ui, body: &str) {
         let quote = quotes > 0;
         match event {
             Event::Start(Tag::List(start)) => {
-                block.flush(ui, depth, quotes);
+                block.flush(ui, depth, quotes, &colors);
                 lists.push(start);
             }
             Event::End(TagEnd::List(_)) => {
@@ -285,19 +304,19 @@ pub(super) fn render(ui: &mut Ui, body: &str) {
             Event::TaskListMarker(done) => block.marker = Some(Marker::Task(done)),
             Event::Start(Tag::BlockQuote(_)) => {
                 if !block.text.text.is_empty() {
-                    block.flush(ui, depth, quotes);
+                    block.flush(ui, depth, quotes, &colors);
                 }
                 quotes += 1;
             }
             Event::End(TagEnd::BlockQuote(_)) => {
-                block.flush(ui, depth, quotes);
+                block.flush(ui, depth, quotes, &colors);
                 quotes -= 1;
             }
             Event::Start(Tag::Heading { level, .. }) => block.heading = Some(level),
             Event::Start(Tag::Paragraph) if depth == 0 && !quote => {
                 let prefix = body[..span.start].rsplit('\n').next().unwrap_or_default();
                 if !prefix.is_empty() && prefix.trim().is_empty() {
-                    block.append(prefix, false, quote, &bold);
+                    block.append(prefix, false, quote, &bold, &colors);
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
@@ -333,17 +352,17 @@ pub(super) fn render(ui: &mut Ui, body: &str) {
                 }
             }
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => {
-                block.append(&s, false, quote, &bold)
+                block.append(&s, false, quote, &bold, &colors)
             }
-            Event::Code(s) => block.append(&s, true, quote, &bold),
+            Event::Code(s) => block.append(&s, true, quote, &bold, &colors),
             Event::SoftBreak | Event::HardBreak => {
-                block.append("\n", false, quote, &bold);
+                block.append("\n", false, quote, &bold, &colors);
                 // Keep indentation in pasted snippets outside Markdown fences.
                 if depth == 0 && !quote {
                     let rest = &body[span.end..];
                     let indent = rest.len() - rest.trim_start_matches([' ', '\t']).len();
                     if indent > 0 {
-                        block.append(&rest[..indent], false, quote, &bold);
+                        block.append(&rest[..indent], false, quote, &bold, &colors);
                     }
                 }
             }
@@ -356,7 +375,7 @@ pub(super) fn render(ui: &mut Ui, body: &str) {
                 | TagEnd::Item
                 | TagEnd::CodeBlock
                 | TagEnd::HtmlBlock,
-            ) => block.flush(ui, depth, quotes),
+            ) => block.flush(ui, depth, quotes, &colors),
             _ => {}
         }
     }

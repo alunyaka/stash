@@ -23,6 +23,10 @@ impl Quick {
         self.draft.rebase_files(old, new);
     }
 
+    pub(crate) fn files(&self) -> &[Incoming] {
+        &self.draft.files
+    }
+
     pub fn has_draft(&self) -> bool {
         !self.draft.body.is_empty()
             || !self.draft.files.is_empty()
@@ -90,22 +94,29 @@ impl Quick {
                     .filter_map(|d| d.path.clone().map(Incoming::File)),
             )
         });
+        let colors = palette(ctx);
         let mut submit = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
         let mut cancel = false;
         CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(WHITE)
-                    .stroke(Stroke::new(1_f32, LINE))
+                    .fill(colors.panel)
+                    .stroke(Stroke::new(1_f32, colors.line))
                     .inner_margin(Margin::symmetric(15, 10)),
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 5.;
                 ui.horizontal(|ui| {
-                    ui.colored_label(ACCENT, RichText::new(icon::NOTE_PENCIL).size(21.));
+                    ui.colored_label(colors.accent, RichText::new(icon::NOTE_PENCIL).size(21.));
                     ui.label(bold("Быстрая запись", 15.));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if tool(ui, icon::X, "Скрыть и оставить черновик · Esc", MUTED).clicked()
+                        if tool(
+                            ui,
+                            icon::X,
+                            "Скрыть и оставить черновик · Esc",
+                            colors.muted,
+                        )
+                        .clicked()
                         {
                             cancel = true;
                         }
@@ -117,7 +128,7 @@ impl Quick {
                                 self.confirm_clear = false;
                             }
                             if ui
-                                .small_button(RichText::new("Очистить").color(RED))
+                                .small_button(RichText::new("Очистить").color(colors.red))
                                 .clicked()
                             {
                                 self.draft = Draft::default();
@@ -132,14 +143,14 @@ impl Quick {
                                 ctx.memory_mut(|m| m.request_focus(Id::new("quick-body")));
                             }
                         } else if self.has_draft()
-                            && tool(ui, icon::TRASH, "Очистить черновик", MUTED).clicked()
+                            && tool(ui, icon::TRASH, "Очистить черновик", colors.muted).clicked()
                         {
                             self.confirm_clear = true;
                         }
                     });
                 });
                 if let Some(msg) = self.error.as_ref() {
-                    ui.add(Label::new(RichText::new(msg).size(13.).color(RED)).truncate());
+                    ui.add(Label::new(RichText::new(msg).size(13.).color(colors.red)).truncate());
                 }
                 let files = !self.draft.files.is_empty();
                 let h = (ui.available_height() - if files { 109. } else { 58. }).max(44.);
@@ -159,12 +170,19 @@ impl Quick {
                         );
                     });
                 if files {
-                    editor::incoming(ui, &mut self.draft.files, &mut self.previews, 44.);
+                    editor::incoming(
+                        ui,
+                        &mut self.draft.files,
+                        &[],
+                        &mut self.previews,
+                        44.,
+                        colors,
+                    );
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
                     #[cfg(windows)]
-                    if tool(ui, icon::PAPERCLIP, "Прикрепить файлы", MUTED).clicked()
+                    if tool(ui, icon::PAPERCLIP, "Прикрепить файлы", colors.muted).clicked()
                     {
                         if let Some(files) = rfd::FileDialog::new().pick_files() {
                             self.draft
@@ -177,6 +195,7 @@ impl Quick {
                         Id::new("quick-tags"),
                         &mut self.tags,
                         ui.available_width() - 255.,
+                        colors,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let valid =
