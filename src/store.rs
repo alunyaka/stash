@@ -43,6 +43,13 @@ pub struct Entry {
     pub files: Vec<Attachment>,
 }
 
+#[derive(Default)]
+pub struct Catalog {
+    pub count: usize,
+    pub starred: usize,
+    pub tags: Vec<(String, usize)>,
+}
+
 pub struct Store {
     db: Connection,
     attachments: PathBuf,
@@ -199,6 +206,32 @@ impl Store {
             });
         }
         Ok(result)
+    }
+
+    /// Navigation counts cover the entire library, independent of search and pagination.
+    pub fn catalog(&self) -> Result<Catalog> {
+        let (count, starred) = self.db.query_row(
+            "SELECT count(*), coalesce(sum(starred),0) FROM entries",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut groups = std::collections::BTreeMap::new();
+        let mut statement = self
+            .db
+            .prepare("SELECT tags FROM content WHERE tags <> ''")?;
+        for tags in statement.query_map([], |row| row.get::<_, String>(0))? {
+            for tag in tags?.lines() {
+                let group = groups
+                    .entry(tag.to_lowercase())
+                    .or_insert_with(|| (tag.to_owned(), 0));
+                group.1 += 1;
+            }
+        }
+        Ok(Catalog {
+            count,
+            starred,
+            tags: groups.into_values().collect(),
+        })
     }
 
     pub fn set_starred(&self, id: i64, value: bool) -> Result<()> {

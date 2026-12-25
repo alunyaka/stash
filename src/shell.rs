@@ -74,7 +74,7 @@ pub fn start(ctx: egui::Context, icon: egui::IconData, main_hwnd: isize) -> io::
             let send = |action| {
                 let quit = matches!(action, Action::Quit);
                 if tx.send(action).is_ok() {
-                    ctx.request_repaint();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                     // A hidden window need not receive an invalidation paint. Wake
                     // winit explicitly so capture and exit also work while hidden.
                     let main = main_hwnd as HWND;

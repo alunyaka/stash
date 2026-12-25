@@ -1,17 +1,22 @@
 mod editor;
 mod list;
+mod markdown;
+mod quick;
+mod thumbnails;
 use crate::app::{App, Confirm, Page};
 pub use editor::Previews;
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
+pub use quick::{quick_window, Quick};
 use std::time::Instant;
+pub(crate) use thumbnails::Thumbnails;
 
-const INK: Color32 = Color32::from_rgb(35, 36, 52);
-const MUTED: Color32 = Color32::from_rgb(103, 107, 128);
-const LINE: Color32 = Color32::from_rgb(228, 229, 237);
-const PALE: Color32 = Color32::from_rgb(246, 247, 251);
-const ACCENT: Color32 = Color32::from_rgb(90, 70, 210);
-const TINT: Color32 = Color32::from_rgb(240, 237, 255);
+const INK: Color32 = Color32::from_rgb(46, 47, 51);
+const MUTED: Color32 = Color32::from_rgb(119, 119, 125);
+const LINE: Color32 = Color32::from_rgb(233, 231, 231);
+const PALE: Color32 = Color32::from_rgb(247, 247, 247);
+const ACCENT: Color32 = Color32::from_rgb(213, 70, 68);
+const TINT: Color32 = Color32::from_rgb(252, 234, 231);
 const RED: Color32 = Color32::from_rgb(179, 47, 65);
 const GOLD: Color32 = Color32::from_rgb(204, 128, 8);
 const WHITE: Color32 = Color32::WHITE;
@@ -29,8 +34,8 @@ pub fn logo() -> IconData {
                 Color32::TRANSPARENT
             };
             for (cy, sheet) in [
-                (41, Color32::from_rgb(177, 161, 255)),
-                (32, Color32::from_rgb(216, 208, 255)),
+                (41, Color32::from_rgb(247, 159, 136)),
+                (32, Color32::from_rgb(255, 207, 184)),
                 (23, WHITE),
             ] {
                 let dist = dx + 2 * (y - cy).abs();
@@ -54,13 +59,37 @@ pub fn logo() -> IconData {
 pub fn setup(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    let mut bold_faces = fonts.families[&FontFamily::Proportional].clone();
+    // Use system UI faces when available, keeping egui's bundled fallbacks.
+    if let Some(dir) = std::env::var_os("WINDIR") {
+        let folder = std::path::PathBuf::from(dir).join("Fonts");
+        for (name, file) in [("regular", "segoeui.ttf"), ("bold", "segoeuib.ttf")] {
+            if let Ok(data) = std::fs::read(folder.join(file)) {
+                fonts
+                    .font_data
+                    .insert(name.into(), FontData::from_owned(data).into());
+                if name == "bold" {
+                    bold_faces.insert(0, name.into());
+                } else {
+                    fonts
+                        .families
+                        .get_mut(&FontFamily::Proportional)
+                        .unwrap()
+                        .insert(0, name.into());
+                }
+            }
+        }
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("bold".into()), bold_faces);
     ctx.set_fonts(fonts);
     ctx.set_theme(Theme::Light);
     ctx.style_mut_of(Theme::Light, |style| {
         style.visuals.override_text_color = Some(INK);
         style.visuals.panel_fill = WHITE;
         style.visuals.window_fill = WHITE;
-        style.visuals.selection.bg_fill = Color32::from_rgb(204, 198, 255);
+        style.visuals.selection.bg_fill = Color32::from_rgb(252, 207, 197);
         style.visuals.selection.stroke = Stroke::new(1_f32, ACCENT);
         style.visuals.widgets.inactive.weak_bg_fill = PALE;
         style.visuals.widgets.hovered.weak_bg_fill = LINE;
@@ -80,6 +109,14 @@ pub fn setup(ctx: &Context) {
             .insert(TextStyle::Monospace, FontId::monospace(14.));
         style.animation_time = 0.08;
     });
+}
+
+fn bold_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+fn bold(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text).font(bold_font(size)).strong()
 }
 
 fn small(text: impl Into<String>) -> RichText {
@@ -162,10 +199,11 @@ pub fn render(app: &mut App, ctx: &Context) {
                 });
         }
     }
-    match app.page {
-        Page::List => list::show(app, ctx),
-        Page::Compose => editor::compose(app, ctx),
-        Page::Detail => editor::detail(app, ctx),
+    list::show(app, ctx);
+    if app.page == Page::Compose {
+        editor::compose(app, ctx);
+    } else {
+        editor::detail(app, ctx);
     }
     if app.help {
         let response = Modal::new(Id::new("help")).show(ctx, |ui| {
@@ -177,7 +215,7 @@ pub fn render(app: &mut App, ctx: &Context) {
                     ("Ctrl + Alt + Space", "Быстрая запись"),
                     ("Ctrl + Alt + C", "Скопировать и сохранить"),
                     ("Ctrl + Alt + F", "Открыть поиск"),
-                    ("Ctrl + N", "Новая запись"),
+                    ("Ctrl + N", "Новая запись в библиотеке"),
                     ("Ctrl + Enter", "Сохранить"),
                     ("Esc", "Назад или скрыть окно"),
                 ] { ui.monospace(keys); ui.label(action); ui.end_row(); }
@@ -194,7 +232,7 @@ pub fn render(app: &mut App, ctx: &Context) {
         let (title, body, action) = match confirm {
             Confirm::Delete => ("Удалить запись?", "Запись и копии вложений будут удалены без возможности восстановления. Исходные файлы останутся на месте.", "Удалить"),
             Confirm::Clear => ("Очистить черновик?", "Текст и вложения будут убраны из этой записи.", "Очистить"),
-            Confirm::Quit => ("Выйти из Stash?", "Есть несохранённый черновик. При выходе он пропадёт.", "Выйти без сохранения"),
+            Confirm::Quit => ("Выйти из Stash?", "При выходе все несохранённые черновики будут потеряны.", "Выйти без сохранения"),
         };
         let response = Modal::new(Id::new("confirm")).show(ctx, |ui| {
             ui.set_width(340.);

@@ -1,6 +1,7 @@
+use super::thumbnails::preview;
 use super::*;
 use crate::store::{Attachment, Incoming};
-use std::{collections::HashMap, io::Cursor, path::Path};
+use std::{collections::HashMap, path::Path};
 
 pub type Previews = HashMap<usize, Option<TextureHandle>>;
 
@@ -15,35 +16,7 @@ pub fn is_image(name: &str) -> bool {
     )
 }
 
-fn preview(ctx: &Context, source: &Incoming, size: u32) -> Option<TextureHandle> {
-    let mut reader = match source {
-        Incoming::File(path) => {
-            if path.metadata().ok()?.len() > 32 * 1024 * 1024 {
-                return None;
-            }
-            image::ImageReader::new(Cursor::new(std::fs::read(path).ok()?))
-        }
-        Incoming::Png(data) => image::ImageReader::new(Cursor::new(data.clone())),
-    }
-    .with_guessed_format()
-    .ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    limits.max_image_width = Some(10_000);
-    limits.max_image_height = Some(10_000);
-    reader.limits(limits);
-    let image = reader.decode().ok()?;
-    let size = size.min(image.width().max(image.height()));
-    let image = image.thumbnail(size, size).into_rgba8();
-    let dims = [image.width() as usize, image.height() as usize];
-    Some(ctx.load_texture(
-        "preview",
-        ColorImage::from_rgba_unmultiplied(dims, image.as_raw()),
-        TextureOptions::LINEAR,
-    ))
-}
-
-fn tag_field(ui: &mut Ui, id: Id, buffer: &mut String, width: f32) -> Response {
+pub(super) fn tag_field(ui: &mut Ui, id: Id, buffer: &mut String, width: f32) -> Response {
     ui.label(RichText::new(icon::TAG).size(19.).color(MUTED));
     ui.add_sized(
         [width, 30.],
@@ -66,7 +39,6 @@ pub fn compose(app: &mut App, ctx: &Context) {
             ui.horizontal(|ui| {
                 if tool(ui, icon::ARROW_LEFT, "Назад, оставить черновик", MUTED).clicked()
                 {
-                    app.quick = false;
                     app.navigate(Page::List);
                 }
                 ui.label(RichText::new("Новая запись").strong().size(20.));
@@ -116,7 +88,9 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     {
                         save = true;
                     }
-                    ui.label(small("Ctrl + Enter"));
+                    if ui.available_width() > 88. {
+                        ui.label(small("Ctrl + Enter"));
+                    }
                 });
             });
         });
@@ -157,60 +131,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                         }
                     });
                 if files_height > 0. {
-                    ScrollArea::vertical()
-                        .id_salt("incoming")
-                        .max_height(files_height)
-                        .show(ui, |ui| {
-                            let mut remove = None;
-                            for (i, file) in app.draft.files.iter().enumerate() {
-                                let name = match file {
-                                    Incoming::File(p) => p
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                        .into_owned(),
-                                    Incoming::Png(_) => format!("Снимок-{}.png", i + 1),
-                                };
-                                Frame::new()
-                                    .fill(PALE)
-                                    .corner_radius(8)
-                                    .inner_margin(6)
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let img = if is_image(&name) && i < 12 {
-                                                app.previews
-                                                    .entry(i)
-                                                    .or_insert_with(|| preview(ctx, file, 96))
-                                                    .as_ref()
-                                            } else {
-                                                None
-                                            };
-                                            if let Some(texture) = img {
-                                                ui.image((
-                                                    texture.id(),
-                                                    texture.size_vec2()
-                                                        * (42. / texture.size_vec2().max_elem()),
-                                                ));
-                                            } else {
-                                                ui.label(
-                                                    RichText::new(icon::FILE)
-                                                        .size(20.)
-                                                        .color(ACCENT),
-                                                );
-                                            }
-                                            file_label(ui, &name, 62.);
-                                            if tool(ui, icon::X, "Убрать вложение", MUTED).clicked()
-                                            {
-                                                remove = Some(i);
-                                            }
-                                        });
-                                    });
-                            }
-                            if let Some(index) = remove {
-                                app.draft.files.remove(index);
-                                app.previews.clear();
-                            }
-                        });
+                    incoming(ui, &mut app.draft.files, &mut app.previews, files_height);
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -227,6 +148,62 @@ pub fn compose(app: &mut App, ctx: &Context) {
         app.save(ctx);
         ctx.request_repaint();
     }
+}
+
+pub(super) fn incoming(
+    ui: &mut Ui,
+    files: &mut Vec<Incoming>,
+    previews: &mut Previews,
+    files_height: f32,
+) {
+    ScrollArea::vertical()
+        .id_salt("incoming")
+        .max_height(files_height)
+        .show(ui, |ui| {
+            let mut remove = None;
+            for (i, file) in files.iter().enumerate() {
+                let name = match file {
+                    Incoming::File(p) => p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    Incoming::Png(_) => format!("Снимок-{}.png", i + 1),
+                };
+                Frame::new()
+                    .fill(PALE)
+                    .corner_radius(8)
+                    .inner_margin(6)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let img = if is_image(&name) && i < 12 {
+                                previews
+                                    .entry(i)
+                                    .or_insert_with(|| preview(ui.ctx(), file, 96))
+                                    .as_ref()
+                            } else {
+                                None
+                            };
+                            if let Some(texture) = img {
+                                ui.image((
+                                    texture.id(),
+                                    texture.size_vec2() * (42. / texture.size_vec2().max_elem()),
+                                ));
+                            } else {
+                                ui.label(RichText::new(icon::FILE).size(20.).color(ACCENT));
+                            }
+                            file_label(ui, &name, 62.);
+                            if tool(ui, icon::X, "Убрать вложение", MUTED).clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    });
+            }
+            if let Some(index) = remove {
+                files.remove(index);
+                previews.clear();
+            }
+        });
 }
 
 fn file_label(ui: &mut Ui, name: &str, space_for_actions: f32) {
@@ -310,94 +287,198 @@ fn reveal(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn empty(app: &mut App, ctx: &Context) {
+    CentralPanel::default()
+        .frame(Frame::new().fill(WHITE).inner_margin(22))
+        .show(ctx, |ui| {
+            ui.add_space((ui.available_height() * 0.5 - 94.).max(0.));
+            ui.vertical_centered(|ui| {
+                let searching = app.catalog.count != 0;
+                ui.label(
+                    RichText::new(if searching {
+                        icon::MAGNIFYING_GLASS
+                    } else {
+                        icon::NOTE_PENCIL
+                    })
+                    .size(45.)
+                    .color(ACCENT),
+                );
+                ui.label(bold(
+                    if searching {
+                        "Нет подходящих записей"
+                    } else {
+                        "Первая запись"
+                    },
+                    23.,
+                ));
+                if searching {
+                    if button(ui, "Показать все записи").clicked() {
+                        app.query.clear();
+                        app.starred_only = false;
+                        app.filter_changed();
+                    }
+                } else {
+                    ui.label(small("Перетащите файл сюда или нажмите Ctrl+Alt+Space."));
+                    ui.add_space(6.);
+                    if primary(ui, "Создать запись").clicked() {
+                        app.navigate(Page::Compose);
+                    }
+                }
+            });
+        });
+}
+
 pub fn detail(app: &mut App, ctx: &Context) {
-    let index = app.selected;
-    let entry = &app.rows[index];
-    let date = list::date(entry.created_at);
-    let starred = entry.starred;
-    TopBottomPanel::top("detail_head")
-        .frame(toolbar())
+    if app.rows.is_empty() {
+        empty(app, ctx);
+        return;
+    }
+    let idx = app.selected;
+    let starred = app.rows[idx].starred;
+    let date = list::date(app.rows[idx].created_at);
+    let mut toggle = false;
+    TopBottomPanel::top("reader_header")
+        .frame(
+            Frame::new()
+                .fill(WHITE)
+                .inner_margin(Margin::symmetric(14, 10)),
+        )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                if tool(ui, icon::ARROW_LEFT, "К записям", MUTED).clicked() {
-                    app.back(ctx);
+                if ui.available_width() > 375. {
+                    ui.label(small(date));
                 }
-                ui.label(RichText::new(date).strong().size(17.));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if star(ui, starred).clicked() {
-                        app.star(index);
-                    }
-                    if tool(ui, icon::TRASH, "Удалить запись", MUTED).clicked() {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    if tool(ui, icon::TRASH, "Удалить", MUTED).clicked() {
                         app.confirm = Some(Confirm::Delete);
                     }
-                    if button(ui, format!("{}  Копировать", icon::COPY)).clicked() {
+                    if tool(ui, icon::COPY, "Скопировать оригинал", MUTED).clicked()
+                    {
                         app.copy_selected(ctx);
+                    }
+                    if tool(
+                        ui,
+                        icon::CODE,
+                        if app.raw_view {
+                            "Показать Markdown"
+                        } else {
+                            "Показать исходный текст"
+                        },
+                        if app.raw_view { ACCENT } else { MUTED },
+                    )
+                    .clicked()
+                    {
+                        app.raw_view = !app.raw_view;
+                    }
+                    if tool(
+                        ui,
+                        icon::TAG,
+                        "Изменить теги",
+                        if app.edit_tags { ACCENT } else { MUTED },
+                    )
+                    .clicked()
+                    {
+                        app.edit_tags = !app.edit_tags;
+                        app.detail_tags = app.rows[idx].tags.join(" ");
+                        if app.edit_tags {
+                            ctx.memory_mut(|m| {
+                                m.request_focus(Id::new(("entry_tags", app.rows[idx].id)))
+                            });
+                        }
+                    }
+                    if star(ui, starred).clicked() {
+                        toggle = true;
                     }
                 });
             });
         });
-    if app.page != Page::Detail {
+    if toggle {
+        app.star(idx);
         return;
     }
-    TopBottomPanel::bottom("detail_tags")
-        .frame(toolbar())
-        .show(ctx, |ui| {
-            border()
-                .inner_margin(Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let response = tag_field(
-                            ui,
-                            Id::new(("entry_tags", app.rows[index].id)),
-                            &mut app.detail_tags,
-                            ui.available_width() - 190.,
-                        );
-                        if ui
-                            .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                button(ui, "Применить теги")
-                            })
-                            .inner
-                            .clicked()
-                            || (response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                        {
-                            app.update_tags();
-                        }
-                    });
+    if app.edit_tags {
+        TopBottomPanel::bottom("detail_tags")
+            .frame(toolbar())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let response = tag_field(
+                        ui,
+                        Id::new(("entry_tags", app.rows[idx].id)),
+                        &mut app.detail_tags,
+                        ui.available_width() - 148.,
+                    );
+                    if button(ui, "Применить").clicked()
+                        || (response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    {
+                        app.update_tags();
+                    }
                 });
-        });
-    if app.page != Page::Detail {
-        return;
+            });
     }
+    let Some(entry) = app.rows.get(app.selected) else {
+        return;
+    };
+    let margin = (ctx.available_rect().width() * 0.065).clamp(18., 64.) as i8;
+    let mut error = None;
+    let mut query = None;
     CentralPanel::default()
         .frame(
             Frame::new()
                 .fill(WHITE)
-                .inner_margin(Margin::symmetric(20, 6)),
+                .inner_margin(Margin::symmetric(margin, 20)),
         )
         .show(ctx, |ui| {
-            let entry = &app.rows[app.selected];
-            let mut error = None;
             ScrollArea::vertical()
-                .id_salt(("detail", entry.id))
+                .auto_shrink([false, false])
+                .id_salt(("reader", entry.id, app.raw_view))
                 .show(ui, |ui| {
+                    if ui.available_width() < 340. {
+                        ui.label(small(list::date(entry.created_at)));
+                    }
                     if !entry.body.is_empty() {
-                        border().show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                        if app.raw_view {
                             ui.add(
                                 Label::new(RichText::new(&entry.body).monospace())
                                     .selectable(true)
                                     .wrap(),
                             );
-                        });
+                        } else {
+                            markdown::render(ui, &entry.body);
+                        }
+                    }
+                    if !entry.files.is_empty() && !entry.body.is_empty() {
+                        ui.add_space(12.);
                     }
                     for (i, file) in entry.files.iter().enumerate() {
                         if let Err(err) = attachment(ui, i, file, &mut app.previews) {
                             error = Some(err);
                         }
                     }
+                    ui.add_space(14.);
+                    ui.horizontal_wrapped(|ui| {
+                        for tag in &entry.tags {
+                            let name = format!("#{tag}");
+                            if ui
+                                .add(
+                                    Button::new(RichText::new(&name).size(13.).color(ACCENT))
+                                        .fill(TINT)
+                                        .corner_radius(5),
+                                )
+                                .clicked()
+                            {
+                                query = Some(name);
+                            }
+                        }
+                    });
                 });
-            if let Some(err) = error {
-                app.error(err);
-            }
         });
+    if let Some(err) = error {
+        app.error(err);
+    }
+    if let Some(query) = query {
+        app.query = query;
+        app.starred_only = false;
+        app.filter_changed();
+    }
 }

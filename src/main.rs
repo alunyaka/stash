@@ -33,8 +33,8 @@ fn run() -> anyhow::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(ui::logo())
-            .with_inner_size([744., 540.])
-            .with_min_inner_size([490., 350.])
+            .with_inner_size([1110., 690.])
+            .with_min_inner_size([680., 420.])
             .with_drag_and_drop(true),
         centered: true,
         #[cfg(windows)]

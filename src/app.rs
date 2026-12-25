@@ -1,5 +1,5 @@
 use crate::{
-    store::{Draft, Entry, Incoming, Store},
+    store::{Catalog, Draft, Entry, Incoming, Store},
     ui,
 };
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
@@ -40,7 +40,12 @@ pub struct App {
     pub notice: Option<(String, Instant)>,
     pub help: bool,
     pub errors: Vec<String>,
-    pub quick: bool,
+    pub quick: ui::Quick,
+    pub catalog: Catalog,
+    pub thumbnails: ui::Thumbnails,
+    pub edit_tags: bool,
+    pub raw_view: bool,
+    pub collapsed: bool,
     tray: bool,
     #[cfg(windows)]
     hwnd: isize,
@@ -72,7 +77,12 @@ impl App {
             notice: None,
             help: false,
             errors: vec![],
-            quick: false,
+            quick: ui::Quick::default(),
+            catalog: Catalog::default(),
+            thumbnails: ui::Thumbnails::default(),
+            edit_tags: false,
+            raw_view: false,
+            collapsed: false,
             tray: false,
             #[cfg(windows)]
             hwnd,
@@ -81,6 +91,7 @@ impl App {
         };
         #[cfg(windows)]
         if hwnd != 0 {
+            crate::desktop::init(hwnd);
             match crate::shell::start(cc.egui_ctx.clone(), ui::logo(), hwnd) {
                 Ok(shell) => {
                     app.shell = Some(shell);
@@ -89,7 +100,7 @@ impl App {
                 Err(err) => app.error(format!("Трей недоступен. {err}")),
             }
         }
-        app.refresh();
+        app.changed();
         app
     }
 
@@ -104,6 +115,14 @@ impl App {
         self.notice = Some((text.to_owned(), Instant::now() + Duration::from_secs(3)));
     }
 
+    fn changed(&mut self) {
+        match self.db.catalog() {
+            Ok(catalog) => self.catalog = catalog,
+            Err(e) => self.error(e),
+        }
+        self.refresh();
+    }
+
     pub fn refresh(&mut self) {
         let selected_id = self.rows.get(self.selected).map(|e| e.id);
         match self
@@ -114,7 +133,7 @@ impl App {
                 self.more = rows.len() > self.limit;
                 rows.truncate(self.limit);
                 let index = rows.iter().position(|e| Some(e.id) == selected_id);
-                if index.is_none() && self.page == Page::Detail {
+                if index.is_none() && self.page != Page::Compose {
                     self.navigate(Page::List);
                 }
                 self.selected = index.unwrap_or(0);
@@ -125,6 +144,7 @@ impl App {
     }
 
     pub fn filter_changed(&mut self) {
+        self.navigate(Page::List);
         self.limit = PAGE_SIZE;
         self.refresh();
         self.selected = 0;
@@ -140,12 +160,18 @@ impl App {
         self.confirm = None;
         self.help = false;
         self.previews.clear();
+        self.edit_tags = false;
+        self.raw_view = false;
         self.page = page;
         self.focus = true;
         self.scroll = true;
         if page == Page::Detail {
-            self.detail_tags = self.rows[self.selected].tags.join(" ");
+            self.focus = false;
         }
+    }
+
+    fn any_draft(&self) -> bool {
+        self.has_draft() || self.quick.has_draft()
     }
 
     pub fn has_draft(&self) -> bool {
@@ -158,7 +184,7 @@ impl App {
     pub fn star(&mut self, index: usize) {
         let item = &self.rows[index];
         match self.db.set_starred(item.id, !item.starred) {
-            Ok(()) => self.refresh(),
+            Ok(()) => self.changed(),
             Err(err) => self.error(err),
         }
     }
@@ -167,10 +193,8 @@ impl App {
         let id = self.rows[self.selected].id;
         match self.db.set_tags(id, &parse_tags(&self.detail_tags)) {
             Ok(()) => {
-                self.refresh();
-                if self.page == Page::Detail {
-                    self.detail_tags = self.rows[self.selected].tags.join(" ");
-                }
+                self.edit_tags = false;
+                self.changed();
                 self.say("Теги обновлены");
             }
             Err(err) => self.error(err),
@@ -196,14 +220,12 @@ impl App {
                 self.reset_draft(ctx);
                 self.query.clear();
                 self.starred_only = false;
+                self.limit = PAGE_SIZE;
                 self.navigate(Page::List);
-                self.filter_changed();
-                if self.quick && self.tray {
-                    self.hide(ctx);
-                } else {
-                    ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("query")));
-                    self.say("Запись сохранена");
-                }
+                self.changed();
+                self.selected = 0;
+                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("query")));
+                self.say("Запись сохранена");
             }
             Err(err) => self.error(format!("Запись не сохранена. {err:#}")),
         }
@@ -238,14 +260,13 @@ impl App {
     }
 
     fn hide(&mut self, ctx: &Context) {
-        self.quick = false;
         self.notice = None;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
 
     pub fn back(&mut self, ctx: &Context) {
-        if self.quick && self.tray {
-            self.hide(ctx);
+        if self.edit_tags {
+            self.edit_tags = false;
         } else if self.page != Page::List {
             self.navigate(Page::List);
         } else if self.tray {
@@ -257,13 +278,14 @@ impl App {
         self.confirm = None;
         match action {
             Confirm::Delete => {
-                if self.page != Page::Detail {
+                if self.page == Page::Compose || self.rows.is_empty() {
                     return;
                 }
                 match self.db.delete(self.rows[self.selected].id) {
                     Ok(()) => {
                         self.navigate(Page::List);
-                        self.refresh();
+                        self.thumbnails.clear();
+                        self.changed();
                         self.say("Запись удалена");
                     }
                     Err(err) => self.error(err),
@@ -273,6 +295,7 @@ impl App {
             Confirm::Quit => {
                 self.tray = false;
                 self.reset_draft(ctx);
+                self.quick = ui::Quick::default();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
@@ -292,12 +315,9 @@ impl App {
         use crate::shell::Action;
         while let Some(action) = self.shell.as_ref().and_then(|s| s.rx.try_recv().ok()) {
             match action {
-                Action::Compose => {
-                    self.quick = self.tray;
-                    self.show(ctx, Page::Compose);
-                }
+                Action::Compose => self.quick.open(),
                 Action::Search => {
-                    self.quick = false;
+                    self.quick.dismiss(ctx);
                     self.query.clear();
                     self.starred_only = false;
                     self.show(ctx, Page::List);
@@ -311,7 +331,7 @@ impl App {
                     });
                     let message = match result {
                         Ok(_) => {
-                            self.refresh();
+                            self.changed();
                             "Сохранено в Stash".to_owned()
                         }
                         Err(e) => e,
@@ -324,14 +344,14 @@ impl App {
                 Action::Warning(message) => self.error(message),
                 Action::Unavailable(message) => {
                     self.tray = false;
-                    self.quick = false;
                     self.show(ctx, self.page);
                     self.error(message);
                 }
                 Action::Available => self.tray = true,
                 Action::Quit => {
-                    if self.has_draft() {
-                        self.show(ctx, Page::Compose);
+                    self.quick.dismiss(ctx);
+                    if self.any_draft() {
+                        self.show(ctx, self.page);
                         self.confirm = Some(Confirm::Quit);
                     } else {
                         self.confirm_action(ctx, Confirm::Quit);
@@ -362,21 +382,24 @@ impl App {
         if ctrl(Key::N) {
             self.navigate(Page::Compose);
         } else if ctrl(Key::F) {
-            self.quick = false;
             self.navigate(Page::List);
-        } else if self.page == Page::List && !self.rows.is_empty() {
+        } else if self.page != Page::Compose && !self.edit_tags && !self.rows.is_empty() {
             if key(Key::ArrowDown) {
                 if self.selected + 1 == self.rows.len() && self.more {
                     self.load_more();
                 }
                 self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1));
+                self.previews.clear();
                 self.scroll = true;
             } else if key(Key::ArrowUp) {
                 self.selected = self.selected.saturating_sub(1);
+                self.previews.clear();
                 self.scroll = true;
             } else if key(Key::Enter) {
                 self.navigate(Page::Detail);
-            } else if ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
+            } else if self.page == Page::List
+                && ctx.input(|i| i.events.contains(&egui::Event::Copy))
+            {
                 let id = egui::Id::new("query");
                 let selecting = ctx.memory(|m| m.has_focus(id))
                     && egui::TextEdit::load_state(ctx, id)
@@ -396,7 +419,7 @@ impl eframe::App for App {
             if self.tray {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide(ctx);
-            } else if self.has_draft() {
+            } else if self.any_draft() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.confirm = Some(Confirm::Quit);
             }
@@ -415,6 +438,10 @@ impl eframe::App for App {
         }
         self.keyboard(ctx);
         ui::render(self, ctx);
+        if ui::quick_window(&mut self.quick, &mut self.db, ctx) {
+            self.changed();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
         #[cfg(windows)]
         crate::desktop::editor_window(
             if self.page == Page::Compose && self.confirm.is_none() && !self.help {

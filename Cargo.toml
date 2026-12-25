@@ -1,6 +1,6 @@
 [package]
 name = "stash"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A local, keyboard-first desktop shelf for notes, snippets, screenshots and files"
 publish = false
@@ -11,6 +11,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11"] }
 egui-phosphor = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
 

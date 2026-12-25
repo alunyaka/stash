@@ -2,165 +2,320 @@ use super::*;
 use crate::store::Entry;
 use chrono::{DateTime, Local};
 
+const RAIL: Color32 = Color32::from_rgb(45, 46, 51);
+const SILVER: Color32 = Color32::from_rgb(205, 205, 211);
+const FADED: Color32 = Color32::from_rgb(154, 155, 164);
+const ACTIVE: Color32 = Color32::from_rgb(78, 78, 85);
+const CORAL: Color32 = Color32::from_rgb(255, 119, 108);
+
 pub fn date(ts: i64) -> String {
     let Some(time) = DateTime::from_timestamp(ts, 0).map(|t| t.with_timezone(&Local)) else {
         return String::new();
     };
-    if time.date_naive() == Local::now().date_naive() {
+    let today = Local::now().date_naive();
+    if time.date_naive() == today {
         time.format("Сегодня, %H:%M").to_string()
+    } else if today.pred_opt() == Some(time.date_naive()) {
+        time.format("Вчера, %H:%M").to_string()
     } else {
         time.format("%d.%m.%Y").to_string()
     }
 }
 
-fn brand(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(33., 33.), Sense::hover());
+fn nav(ui: &mut Ui, glyph: &str, title: &str, count: usize, on: bool, narrow: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
     let p = ui.painter();
-    p.rect_filled(rect, 8, ACCENT);
+    if on || response.hovered() {
+        p.rect_filled(rect, 7, if on { ACTIVE } else { Color32::from_gray(60) });
+    }
+    let icon_pos = if narrow {
+        rect.center()
+    } else {
+        rect.left_center() + vec2(19., 0.)
+    };
     p.text(
-        rect.center(),
+        icon_pos,
         Align2::CENTER_CENTER,
-        icon::STACK,
-        FontId::proportional(25.),
-        WHITE,
+        glyph,
+        FontId::proportional(19.),
+        if on { CORAL } else { SILVER },
     );
-    ui.label(RichText::new("Stash").size(23.).strong());
+    if !narrow {
+        let area = Rect::from_min_max(rect.min + vec2(37., 0.), rect.max - vec2(39., 0.));
+        p.with_clip_rect(area.intersect(p.clip_rect())).text(
+            area.left_center(),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(14.5),
+            if on { WHITE } else { SILVER },
+        );
+        p.text(
+            rect.right_center() - vec2(10., 0.),
+            Align2::RIGHT_CENTER,
+            count,
+            FontId::proportional(12.),
+            FADED,
+        );
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(title)
+        .clicked()
 }
 
-fn tab(ui: &mut Ui, text: &str, active: bool) -> bool {
-    ui.add(
-        Button::new(RichText::new(text).color(if active { ACCENT } else { MUTED }))
-            .fill(if active { TINT } else { WHITE })
-            .corner_radius(8)
-            .min_size(vec2(0., 30.)),
-    )
-    .clicked()
+fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
+    ui.spacing_mut().item_spacing.y = 4.;
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
+    let p = ui.painter();
+    let center = if narrow {
+        r.center()
+    } else {
+        r.left_center() + vec2(19., 0.)
+    };
+    p.text(
+        center,
+        Align2::CENTER_CENTER,
+        icon::STACK,
+        FontId::proportional(28.),
+        CORAL,
+    );
+    if !narrow {
+        p.text(
+            r.left_center() + vec2(40., 0.),
+            Align2::LEFT_CENTER,
+            "Stash",
+            bold_font(21.),
+            WHITE,
+        );
+        p.text(
+            r.right_center() - vec2(9., 0.),
+            Align2::RIGHT_CENTER,
+            icon::SIDEBAR,
+            FontId::proportional(18.),
+            FADED,
+        );
+    }
+    if can_expand
+        && resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Показать или скрыть теги")
+            .clicked()
+    {
+        app.collapsed = !app.collapsed;
+    }
+    ui.add_space(10.);
+    let is_tag = app.query.starts_with('#');
+    let all = nav(
+        ui,
+        icon::NOTEBOOK,
+        "Все записи",
+        app.catalog.count,
+        !app.starred_only && !is_tag,
+        narrow,
+    );
+    let fav = nav(
+        ui,
+        icon::STAR,
+        "Важные",
+        app.catalog.starred,
+        app.starred_only && !is_tag,
+        narrow,
+    );
+    if all || fav {
+        app.query.clear();
+        app.starred_only = fav;
+        app.filter_changed();
+    }
+    if !narrow {
+        ui.add_space(22.);
+        ui.horizontal(|ui| {
+            ui.add_space(3.);
+            ui.label(RichText::new("ТЕГИ").size(11.5).color(FADED));
+        });
+        let mut tag = None;
+        ScrollArea::vertical()
+            .id_salt("tags")
+            .max_height((ui.available_height() - 52.).max(20.))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if app.catalog.tags.is_empty() {
+                    ui.add_space(4.);
+                    Frame::new().inner_margin(9).show(ui, |ui| {
+                        ui.label(
+                            RichText::new("Теги появятся здесь, когда вы добавите их к записи.")
+                                .size(13.)
+                                .color(FADED),
+                        );
+                    });
+                }
+                for (name, count) in &app.catalog.tags {
+                    let query = format!("#{name}");
+                    if nav(
+                        ui,
+                        icon::HASH,
+                        name,
+                        *count,
+                        app.query.to_lowercase() == query.to_lowercase(),
+                        false,
+                    ) {
+                        tag = Some(query);
+                    }
+                }
+            });
+        if let Some(query) = tag {
+            app.query = query;
+            app.starred_only = false;
+            app.filter_changed();
+        }
+    }
+    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+        let p = ui.painter();
+        let center = if narrow {
+            r.center()
+        } else {
+            r.left_center() + vec2(19., 0.)
+        };
+        p.text(
+            center,
+            Align2::CENTER_CENTER,
+            icon::KEYBOARD,
+            FontId::proportional(21.),
+            SILVER,
+        );
+        if !narrow {
+            p.text(
+                r.left_center() + vec2(37., 0.),
+                Align2::LEFT_CENTER,
+                "Горячие клавиши",
+                FontId::proportional(13.),
+                SILVER,
+            );
+        }
+        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            app.help = true;
+        }
+    });
 }
 
 pub fn show(app: &mut App, ctx: &Context) {
-    TopBottomPanel::top("list_head")
-        .frame(toolbar())
+    let width = ctx.available_rect().width();
+    let narrow = width < 910. || app.collapsed;
+    let rail = if narrow { 56. } else { 195. };
+    SidePanel::left("nav")
+        .exact_width(rail)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::new().fill(RAIL))
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                brand(ui);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let text = if app.has_draft() {
-                        "Продолжить черновик"
-                    } else {
-                        "Новая запись"
-                    };
-                    if primary(ui, format!("{}  {text}", icon::PLUS))
-                        .on_hover_text("Ctrl+N")
-                        .clicked()
+            Frame::new()
+                .inner_margin(10)
+                .show(ui, |ui| sidebar(app, ui, narrow, width >= 910.));
+        });
+    let width = ((width - rail) * 0.345).clamp(238., 336.);
+    SidePanel::left("results")
+        .exact_width(width)
+        .resizable(false)
+        .frame(Frame::new().fill(Color32::from_rgb(249, 249, 249)))
+        .show(ctx, |ui| {
+            Frame::new()
+                .inner_margin(Margin::symmetric(13, 12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let id = Id::new("query");
+                        let focused = ctx.memory(|m| m.has_focus(id));
+                        Frame::new()
+                            .fill(WHITE)
+                            .corner_radius(8)
+                            .stroke(Stroke::new(
+                                1_f32,
+                                if focused {
+                                    Color32::from_rgb(222, 158, 150)
+                                } else {
+                                    LINE
+                                },
+                            ))
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.set_width(width - 89.);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.;
+                                    ui.label(
+                                        RichText::new(icon::MAGNIFYING_GLASS)
+                                            .size(17.)
+                                            .color(MUTED),
+                                    );
+                                    let response = ui.add_sized(
+                                        [ui.available_width() - 24., 25.],
+                                        TextEdit::singleline(&mut app.query)
+                                            .id(id)
+                                            .frame(false)
+                                            .hint_text("Поиск")
+                                            .font(FontId::proportional(14.)),
+                                    );
+                                    if app.page == Page::List && app.focus {
+                                        response.request_focus();
+                                        app.focus = false;
+                                    }
+                                    let clear = !app.query.is_empty()
+                                        && ui.add(Button::new(icon::X).frame(false)).clicked();
+                                    if clear {
+                                        app.query.clear();
+                                        response.request_focus();
+                                    }
+                                    if response.changed() || clear {
+                                        app.filter_changed();
+                                    }
+                                });
+                            });
+                        let hint = if app.has_draft() {
+                            "Продолжить черновик"
+                        } else {
+                            "Новая запись · Ctrl+N"
+                        };
+                        if tool(ui, icon::NOTE_PENCIL, hint, ACCENT).clicked() {
+                            app.navigate(Page::Compose);
+                        }
+                    });
+                    if app.has_draft()
+                        && app.page != Page::Compose
+                        && ui
+                            .add(
+                                Button::new(RichText::new("Продолжить черновик").color(ACCENT))
+                                    .frame(false),
+                            )
+                            .clicked()
                     {
                         app.navigate(Page::Compose);
                     }
-                    if tool(ui, icon::KEYBOARD, "Горячие клавиши", MUTED).clicked() {
-                        app.help = true;
-                    }
                 });
-            });
-            ui.add_space(6.);
-            let id = Id::new("query");
-            let focused = ctx.memory(|m| m.has_focus(id));
-            let outline = if focused {
-                Color32::from_rgb(156, 145, 231)
-            } else {
-                LINE
-            };
-            border()
-                .fill(PALE)
-                .stroke(Stroke::new(1_f32, outline))
-                .inner_margin(Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::MAGNIFYING_GLASS).size(22.).color(MUTED));
-                        let response = ui.add_sized(
-                            [ui.available_width() - 52., 31.],
-                            TextEdit::singleline(&mut app.query)
-                                .id(id)
-                                .frame(false)
-                                .font(FontId::proportional(16.))
-                                .hint_text("Поиск по тексту, файлам и #тегам"),
-                        );
-                        if app.page == Page::List && app.focus {
-                            response.request_focus();
-                            app.focus = false;
-                        }
-                        let clear = !app.query.is_empty()
-                            && tool(ui, icon::X, "Очистить поиск", MUTED).clicked();
-                        if clear {
-                            app.query.clear();
-                            response.request_focus();
-                        }
-                        if response.changed() || clear {
-                            app.filter_changed();
-                        }
-                    });
-                });
-            ui.horizontal(|ui| {
-                let all = tab(ui, "Все записи", !app.starred_only);
-                let starred = tab(ui, &format!("{}  Важные", icon::STAR), app.starred_only);
-                if all || starred {
-                    app.starred_only = starred;
-                    app.filter_changed();
-                    app.focus = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !app.rows.is_empty() {
-                        let plus = if app.more { "+" } else { "" };
-                        ui.label(small(format!("Найдено {}{plus}", app.rows.len())));
-                    }
-                });
-            });
-        });
-    TopBottomPanel::bottom("keys")
-        .frame(
-            Frame::new()
-                .fill(PALE)
-                .inner_margin(Margin::symmetric(20, 10)),
-        )
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(small(format!(
-                    "{}{}   Выбор      Enter   Открыть      Ctrl+C   Копировать",
-                    icon::ARROW_UP,
-                    icon::ARROW_DOWN
-                )));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(small("Ctrl+N   Запись"));
-                });
-            });
-        });
-    CentralPanel::default()
-        .frame(
-            Frame::new()
-                .fill(WHITE)
-                .inner_margin(Margin::symmetric(16, 6)),
-        )
-        .show(ctx, |ui| {
-            if app.rows.is_empty() {
-                empty(ui, app);
-                return;
-            }
             let mut star_index = None;
             let mut open = None;
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .id_salt("results")
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.;
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    if app.rows.is_empty() {
+                        ui.add_space(34.);
+                        ui.vertical_centered(|ui| {
+                            ui.label(small(if app.catalog.count == 0 {
+                                "Здесь появятся записи"
+                            } else {
+                                "Ничего не найдено"
+                            }));
+                        });
+                    }
                     for (i, item) in app.rows.iter().enumerate() {
-                        let (row, star) = row(ui, item, i == app.selected);
-                        if i == app.selected && app.scroll {
-                            row.scroll_to_me(None);
+                        let chosen = i == app.selected && app.page != Page::Compose;
+                        let (response, star) = row(ui, item, chosen, &mut app.thumbnails);
+                        if chosen && app.scroll {
+                            response.scroll_to_me(None);
                             app.scroll = false;
                         }
                         if star.clicked() {
                             star_index = Some(i);
-                        }
-                        if row.clicked() {
+                        } else if response.clicked() {
                             open = Some(i);
                         }
                     }
@@ -173,167 +328,158 @@ pub fn show(app: &mut App, ctx: &Context) {
             } else if let Some(i) = open {
                 app.selected = i;
                 app.navigate(Page::Detail);
+                ctx.memory_mut(|m| m.surrender_focus(Id::new("query")));
             }
         });
 }
 
-fn empty(ui: &mut Ui, app: &mut App) {
-    let searching = !app.query.is_empty();
-    let (symbol, heading, text) = if searching {
-        (
-            icon::MAGNIFYING_GLASS,
-            "Ничего не найдено",
-            "Попробуйте другое слово или уберите фильтр.",
-        )
-    } else if app.starred_only {
-        (
-            icon::STAR,
-            "Здесь будут важные записи",
-            "Нажмите на звезду рядом с записью, чтобы добавить её сюда.",
-        )
-    } else {
-        (
-            icon::TRAY,
-            "Сохраните первую запись",
-            "Перетащите сюда файл или откройте окно ввода.",
-        )
-    };
-    ui.add_space((ui.available_height() / 2. - 90.).max(0.));
-    ui.vertical_centered(|ui| {
-        let (rect, _) = ui.allocate_exact_size(vec2(60., 60.), Sense::hover());
-        ui.painter().rect_filled(rect, 18, TINT);
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            symbol,
-            FontId::proportional(34.),
-            ACCENT,
-        );
-        ui.add_space(4.);
-        ui.label(RichText::new(heading).size(20.).strong());
-        ui.label(RichText::new(text).color(MUTED));
-        ui.add_space(4.);
-        if searching || app.starred_only {
-            if button(ui, "Показать все записи").clicked() {
-                app.query.clear();
-                app.starred_only = false;
-                app.filter_changed();
-            }
-        } else if ui
-            .add(
-                Button::new(RichText::new("Ctrl + Alt + Space").color(ACCENT))
-                    .fill(TINT)
-                    .corner_radius(7),
-            )
-            .clicked()
-        {
-            app.navigate(Page::Compose);
-        }
-    });
+fn line(p: &Painter, area: Rect, text: &str, font: FontId, color: Color32) {
+    let mut job = eframe::egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap.max_width = area.width().max(1.);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    p.galley(
+        pos2(area.left(), area.center().y - galley.size().y / 2.),
+        galley,
+        color,
+    );
 }
 
-fn row(ui: &mut Ui, item: &Entry, selected: bool) -> (Response, Response) {
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 64.));
-    let (main, right) = rect.split_left_right_at_x(rect.right() - 45.);
+fn row(ui: &mut Ui, item: &Entry, selected: bool, cache: &mut Thumbnails) -> (Response, Response) {
+    let photo = item.files.iter().find(|f| editor::is_image(&f.name));
+    let image_only = photo.is_some() && item.body.trim().is_empty();
+    let height = if image_only {
+        131.
+    } else if item.files.is_empty() && !item.body.trim().contains('\n') {
+        69.
+    } else {
+        94.
+    };
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
+    let star_area = Rect::from_min_size(rect.right_top() + vec2(-38., 4.), vec2(34., 32.));
     let row = ui
-        .interact(main, Id::new(("open", item.id)), Sense::click())
+        .interact(rect, Id::new(("open", item.id)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     let star = ui
-        .interact(right.shrink(3.), Id::new(("star", item.id)), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Важная запись");
+        .interact(star_area, Id::new(("star", item.id)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     if !ui.is_rect_visible(rect) {
         return (row, star);
     }
     let p = ui.painter();
-    if selected || row.hovered() || star.hovered() {
-        p.rect_filled(rect, 10, if selected { TINT } else { PALE });
+    if selected || row.hovered() {
+        p.rect_filled(
+            rect,
+            0,
+            if selected {
+                TINT
+            } else {
+                Color32::from_gray(240)
+            },
+        );
     }
-    let text = item.body.trim();
-    let name = item.files.first().map(|f| f.name.as_str()).unwrap_or("");
-    let title = text.lines().next().unwrap_or(name);
-    let (glyph, color) = if !item.files.is_empty() {
-        if editor::is_image(name) {
-            (icon::IMAGE, Color32::from_rgb(10, 131, 118))
+    if selected {
+        p.rect_filled(Rect::from_min_size(rect.min, vec2(3., height)), 0, ACCENT);
+    }
+    let left = rect.left() + 16.;
+    let top = rect.top();
+    let right = rect.right() - 15.;
+    let bottom = rect.bottom();
+    let img = photo.and_then(|file| cache.texture(ui.ctx(), &file.path));
+    if let Some(img) = &img {
+        let area = if image_only {
+            Rect::from_min_max(pos2(left, top + 10.), pos2(right - 27., bottom - 33.))
         } else {
-            (icon::FILE, Color32::from_rgb(164, 98, 26))
+            Rect::from_min_size(pos2(right - 60., top + 33.), vec2(60., 45.))
+        };
+        let size = img.size_vec2();
+        let scale = (area.width() / size.x).min(area.height() / size.y);
+        let target = Rect::from_min_size(
+            pos2(area.left(), area.center().y - size.y * scale / 2.),
+            size * scale,
+        );
+        Image::new(img).corner_radius(5).paint_at(ui, target);
+    }
+    if !image_only || img.is_none() {
+        let (mut title, desc) = markdown::summary(&item.body);
+        if title.is_empty() {
+            title = item
+                .files
+                .first()
+                .map(|f| f.name.clone())
+                .unwrap_or_default();
         }
-    } else if text.contains('\n') || text.contains("()") {
-        (icon::CODE, ACCENT)
+        line(
+            p,
+            Rect::from_min_max(pos2(left, top + 8.), pos2(right - 23., top + 33.)),
+            &title,
+            bold_font(16.),
+            INK,
+        );
+        let snippet = if desc.is_empty() {
+            item.files
+                .first()
+                .map(|f| format!("{}  {}", icon::PAPERCLIP, f.name))
+                .unwrap_or_default()
+        } else {
+            desc
+        };
+        line(
+            p,
+            Rect::from_min_max(
+                pos2(left, top + 34.),
+                pos2(right - if img.is_some() { 68. } else { 0. }, top + 56.),
+            ),
+            &snippet,
+            FontId::proportional(13.5),
+            MUTED,
+        );
+    }
+    let when = date(item.created_at);
+    let meta = if item.tags.is_empty() {
+        when
     } else {
-        (icon::NOTE, Color32::from_rgb(53, 108, 181))
+        format!(
+            "{}   {}",
+            when,
+            item.tags
+                .iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join("  ")
+        )
     };
-    let center = pos2(rect.left() + 32., rect.center().y);
-    p.rect_filled(
-        Rect::from_center_size(center, vec2(38., 38.)),
-        9,
-        if selected {
-            WHITE
-        } else {
-            color.gamma_multiply(0.1)
-        },
+    line(
+        p,
+        Rect::from_min_max(
+            pos2(left, bottom - 31.),
+            pos2(
+                right
+                    - if img.is_some() && !image_only {
+                        68.
+                    } else {
+                        0.
+                    },
+                bottom - 8.,
+            ),
+        ),
+        &meta,
+        FontId::proportional(12.5),
+        if selected { ACCENT } else { MUTED },
     );
-    p.text(
-        center,
-        Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(23.),
-        color,
-    );
-    p.text(
-        right.center(),
-        Align2::CENTER_CENTER,
-        if item.starred { "★" } else { icon::STAR },
-        FontId::proportional(21.),
-        if item.starred || star.hovered() {
-            GOLD
-        } else {
-            MUTED
-        },
-    );
-    p.text(
-        main.right_center(),
-        Align2::RIGHT_CENTER,
-        date(item.created_at),
-        FontId::proportional(13.),
-        MUTED,
-    );
-    let x = rect.left() + 64.;
-    let region = Rect::from_min_max(
-        pos2(x, rect.top()),
-        pos2(main.right() - 110., rect.bottom()),
-    );
-    let label = p.with_clip_rect(region.intersect(p.clip_rect()));
-    let title: String = title.chars().take(128).collect();
-    label.text(
-        pos2(x, rect.top() + 9.),
-        Align2::LEFT_TOP,
-        title,
-        FontId::proportional(16.),
-        INK,
-    );
-    let mut meta = item
-        .tags
-        .iter()
-        .map(|t| format!("#{t}"))
-        .collect::<Vec<_>>();
-    if !item.files.is_empty() {
-        meta.push(format!(
-            "{} {}  {}",
-            icon::PAPERCLIP,
-            item.files.len(),
-            if text.is_empty() { "" } else { name }
-        ));
+    if item.starred || star.hovered() || row.hovered() {
+        p.text(
+            star_area.center(),
+            Align2::CENTER_CENTER,
+            if item.starred { "★" } else { icon::STAR },
+            FontId::proportional(18.),
+            if item.starred { GOLD } else { MUTED },
+        );
     }
-    if meta.is_empty() {
-        meta.push("Текст".into());
-    }
-    label.text(
-        pos2(x, rect.top() + 35.),
-        Align2::LEFT_TOP,
-        meta.join("   "),
-        FontId::proportional(13.),
-        if item.tags.is_empty() { MUTED } else { ACCENT },
+    p.line_segment(
+        [pos2(left, bottom - 0.5), pos2(right, bottom - 0.5)],
+        Stroke::new(1_f32, LINE),
     );
     (row, star)
 }

@@ -173,3 +173,35 @@ fn paste_and_save_in_same_frame_keeps_the_full_text() {
     assert_eq!(s.app.rows[0].body, "Лог");
     assert!(s.app.query.is_empty());
 }
+
+#[test]
+fn refreshing_the_library_preserves_the_open_note_and_main_draft() {
+    let mut s = Session::new();
+    let entry = Draft {
+        body: "# Первый".into(),
+        tags: vec!["Работа".into()],
+        ..Default::default()
+    };
+    let first = s.app.db.insert(&entry).unwrap();
+    s.app.changed();
+    s.app.navigate(Page::Detail);
+    let second = Draft {
+        body: "Вторая".into(),
+        tags: vec!["работа".into()],
+        starred: true,
+        ..Default::default()
+    };
+    s.app.db.insert(&second).unwrap();
+    s.app.changed();
+    assert_eq!(s.app.rows[s.app.selected].id, first);
+    assert_eq!(s.app.catalog.count, 2);
+    assert_eq!(s.app.catalog.starred, 1);
+    assert_eq!(s.app.catalog.tags.len(), 1);
+    assert_eq!(s.app.catalog.tags[0].1, 2);
+    s.key(CTRL, Key::N);
+    s.event(Event::Text("Отдельный черновик".into()));
+    s.app.db.insert(&entry).unwrap();
+    s.app.changed();
+    assert!(s.app.page == Page::Compose);
+    assert_eq!(s.app.draft.body, "Отдельный черновик");
+}
