@@ -538,3 +538,176 @@ fn a_parent_filter_can_include_or_exclude_descendants_and_reveal_the_child() {
     assert!(s.app.query.is_empty());
     assert_eq!(s.app.rows.len(), 3);
 }
+
+#[test]
+fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() {
+    let mut s = Session::new();
+    let mut db = s.app.db.lock().unwrap();
+    let id = db
+        .insert(&Draft {
+            body: "Список #Планы/май".into(),
+            tags: vec!["важное".into()],
+            starred: true,
+            ..Default::default()
+        })
+        .unwrap();
+    db.insert(&Draft {
+        body: "Ещё один список #Планы/май #важное".into(),
+        starred: true,
+        ..Default::default()
+    })
+    .unwrap();
+    db.insert(&Draft {
+        body: "#Дом/сад".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    drop(db);
+    s.app.changed();
+    s.app.starred_only = true;
+    s.app.query = "спис  #пЛАНЫ/май #важное".into();
+    s.app.filter_changed();
+    s.app.selected = 1;
+    s.app.navigate(Page::Detail);
+    s.app.draft.body = "Неотправленная запись #планы".into();
+    let plan = s.app.catalog.tag_move("Планы", "Дом/сад").unwrap();
+    assert_eq!(
+        remap_query("#планы\t#планы/май  планы #планы2", &plan),
+        "#Дом/сад/Планы\t#Дом/сад/Планы/май  планы #планы2"
+    );
+    s.app.confirm_action(&s.ctx, Confirm::MoveTag(plan));
+    assert!(s.app.errors.is_empty());
+    assert_eq!(s.app.query, "спис  #Дом/сад/Планы/май #важное");
+    assert!(s.app.starred_only && s.app.page == Page::Detail);
+    assert_eq!(s.app.rows[s.app.selected].id, id);
+    assert_eq!(s.app.rows[s.app.selected].body, "Список #Дом/сад/Планы/май");
+    assert!(["дом", "дом/сад", "дом/сад/планы"]
+        .iter()
+        .all(|p| s.app.expanded_tags.contains(*p)));
+    assert!(!s.app.expanded_tags.contains("планы"));
+    assert_eq!(s.app.draft.body, "Неотправленная запись #планы");
+}
+
+fn tag_session() -> Session {
+    let mut s = Session::new();
+    let mut db = s.app.db.lock().unwrap();
+    db.insert(&Draft {
+        body: "Пример #блог/макеты #работа".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    drop(db);
+    s.app.changed();
+    s.frame(RawInput::default());
+    s.frame(RawInput::default());
+    s
+}
+
+fn drag_to(s: &mut Session, source: egui::Pos2, target: egui::Pos2, abort: bool) {
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    s.event(Event::PointerMoved(source));
+    s.event(button(source, true));
+    s.event(Event::PointerMoved(source.lerp(target, 0.5)));
+    s.event(Event::PointerMoved(target));
+    if abort {
+        s.key(Modifiers::NONE, Key::Escape);
+    }
+    s.event(button(target, false));
+    s.frame(RawInput::default());
+}
+
+#[test]
+fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
+    use egui::pos2;
+    let mut s = tag_session();
+    let source = pos2(68., 211.);
+    let parent = pos2(68., 248.);
+    drag_to(&mut s, source, parent, true);
+    assert!(s.app.confirm.is_none());
+    assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
+    drag_to(&mut s, source, parent, false);
+    assert!(matches!(&s.app.confirm, Some(Confirm::MoveTag(plan)) if plan.to()=="работа/блог"));
+    assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.confirm.is_none());
+    assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
+    s.frame(RawInput::default());
+    drag_to(&mut s, source, parent, false);
+    s.key(Modifiers::NONE, Key::Enter);
+    s.frame(RawInput::default());
+    assert_eq!(s.app.rows[0].body, "Пример #работа/блог/макеты #работа");
+    assert!(s.app.expanded_tags.contains("работа"));
+    s.frame(RawInput::default());
+    drag_to(&mut s, parent, pos2(65., 181.), false);
+    assert!(matches!(&s.app.confirm, Some(Confirm::MoveTag(plan)) if plan.to()=="блог"));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
+}
+
+#[test]
+fn invalid_drop_and_ordinary_click_never_change_the_tree() {
+    use egui::pos2;
+    let mut s = tag_session();
+    let source = pos2(68., 211.);
+    s.app.expanded_tags.insert("блог".to_owned());
+    s.frame(RawInput::default());
+    drag_to(&mut s, source, pos2(70., 248.), false);
+    assert!(s.app.confirm.is_none());
+    drag_to(&mut s, source, pos2(400., 200.), false);
+    assert!(s.app.confirm.is_none());
+    drag_to(&mut s, source, source, false);
+    assert_eq!(s.app.query, "#блог");
+    assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
+}
+
+#[test]
+fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
+    use egui::{pos2, vec2, PointerButton, Rect};
+    let mut s = Session::new();
+    let mut db = s.app.db.lock().unwrap();
+    db.insert(&Draft {
+        body: "note".to_owned(),
+        tags: (0..40).map(|i| format!("tag{i:02}")).collect(),
+        ..Default::default()
+    })
+    .unwrap();
+    drop(db);
+    s.app.changed();
+    for _ in 0..3 {
+        s.frame(RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1110., 690.))),
+            ..Default::default()
+        });
+    }
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let first = pos2(70., 211.);
+    s.event(Event::PointerMoved(first));
+    s.event(press(first, true));
+    s.event(Event::PointerMoved(pos2(70., 265.)));
+    s.event(Event::PointerMoved(pos2(70., 584.)));
+    for _ in 0..110 {
+        s.frame(RawInput::default());
+    }
+    let target = pos2(70., 417.);
+    s.event(Event::PointerMoved(target));
+    s.event(press(target, false));
+    let Some(Confirm::MoveTag(plan)) = s.app.confirm else {
+        panic!("No drop target")
+    };
+    assert_eq!(plan.from(), "tag00");
+    let (parent, _) = plan.to().split_once('/').unwrap();
+    assert!(
+        parent > "tag10",
+        "Target {parent} should have scrolled into view"
+    );
+}

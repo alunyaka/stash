@@ -1,5 +1,5 @@
 use crate::{
-    store::{Catalog, Draft, Entry, Incoming, Store},
+    store::{Catalog, Draft, Entry, Incoming, Store, TagMove},
     ui,
 };
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
@@ -19,8 +19,9 @@ pub enum Page {
     Detail,
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq, Clone)]
 pub enum Confirm {
+    MoveTag(TagMove),
     Delete,
     Clear,
     DiscardEdit,
@@ -70,6 +71,7 @@ pub struct App {
     pub starred_only: bool,
     pub include_nested: bool,
     pub expanded_tags: HashSet<String>,
+    pub reveal_tag: Option<String>,
     pub limit: usize,
     pub more: bool,
     pub draft: Draft,
@@ -118,6 +120,7 @@ impl App {
             starred_only: false,
             include_nested: true,
             expanded_tags: HashSet::new(),
+            reveal_tag: None,
             limit: PAGE_SIZE,
             more: false,
             draft: Draft::default(),
@@ -166,7 +169,7 @@ impl App {
         }
     }
 
-    fn say(&mut self, text: &str) {
+    pub(crate) fn say(&mut self, text: &str) {
         self.notice = Some((text.to_owned(), Instant::now() + Duration::from_secs(3)));
     }
 
@@ -240,9 +243,7 @@ impl App {
             .split_whitespace()
             .filter_map(|token| token.strip_prefix('#'))
         {
-            for (end, _) in path.match_indices('/').take(stash::tags::MAX_DEPTH - 1) {
-                self.expanded_tags.insert(path[..end].to_lowercase());
-            }
+            expand_ancestors(&mut self.expanded_tags, path);
         }
         self.navigate(Page::List);
         self.limit = PAGE_SIZE;
@@ -499,9 +500,39 @@ impl App {
         }
     }
 
+    fn move_tag(&mut self, plan: TagMove) {
+        if self.editing() || self.edit_tags || self.moving() {
+            return;
+        }
+        let result = self.db.lock().unwrap().move_tag(&plan);
+        match result {
+            Ok(count) => {
+                // Keep unrelated filters, the selected record and draft fields intact.
+                self.query = remap_query(&self.query, &plan);
+                self.expanded_tags = self
+                    .expanded_tags
+                    .drain()
+                    .map(|path| {
+                        plan.remap(&path)
+                            .map(|new| new.to_lowercase())
+                            .unwrap_or(path)
+                    })
+                    .collect();
+                expand_ancestors(&mut self.expanded_tags, plan.to());
+                self.reveal_tag = Some(plan.to().to_lowercase());
+                self.changed();
+                self.expanded_tags
+                    .retain(|path| self.catalog.is_parent(path));
+                self.say(&format!("Тег перенесён. Обновлено записей — {count}"));
+            }
+            Err(err) => self.error(format!("Не удалось перенести тег. {err:#}")),
+        }
+    }
+
     pub fn confirm_action(&mut self, ctx: &Context, action: Confirm) {
         self.confirm = None;
         match action {
+            Confirm::MoveTag(plan) => self.move_tag(plan),
             Confirm::Delete => {
                 if self.page == Page::Compose || self.rows.is_empty() {
                     return;
@@ -830,6 +861,28 @@ impl eframe::App for App {
             },
         );
     }
+}
+
+fn expand_ancestors(expanded: &mut HashSet<String>, path: &str) {
+    for (end, _) in path.match_indices('/').take(stash::tags::MAX_DEPTH - 1) {
+        expanded.insert(path[..end].to_lowercase());
+    }
+}
+
+// Search tokens are whitespace-delimited, unlike hashtags in Markdown.
+fn remap_query(query: &str, plan: &TagMove) -> String {
+    let mut result = String::with_capacity(query.len());
+    for chunk in query.split_inclusive(char::is_whitespace) {
+        let token = chunk.trim_end();
+        if let Some(new) = token.strip_prefix('#').and_then(|path| plan.remap(path)) {
+            result.push('#');
+            result.push_str(&new);
+            result.push_str(&chunk[token.len()..]);
+        } else {
+            result.push_str(chunk);
+        }
+    }
+    result
 }
 
 pub(crate) fn copy_entry(ctx: &Context, entry: &Entry) -> Result<&'static str, &'static str> {

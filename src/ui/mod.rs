@@ -5,6 +5,7 @@ mod markdown;
 mod quick;
 mod settings;
 mod suggest;
+mod tag_tree;
 mod theme;
 mod thumbnails;
 use crate::app::{App, Confirm, Page};
@@ -218,8 +219,9 @@ pub fn render(app: &mut App, ctx: &Context) {
             app.help = false;
         }
     }
-    if let Some(confirm) = app.confirm {
+    if let Some(confirm) = app.confirm.clone() {
         let (title, body, action) = match confirm {
+            Confirm::MoveTag(plan) => return tag_tree::confirm(app, ctx, plan),
             Confirm::Delete => ("Удалить запись?", "Запись и копии вложений будут удалены без возможности восстановления. Исходные файлы останутся на месте.", "Удалить"),
             Confirm::DiscardEdit => ("Отменить изменения?", "Правки будут потеряны. Сохранённая запись останется прежней.", "Отменить изменения"),
             Confirm::Clear => ("Очистить черновик?", "Текст и вложения будут убраны из этой записи.", "Очистить"),

@@ -139,32 +139,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         app.filter_changed();
     }
     if !narrow {
-        ui.add_space(22.);
-        ui.horizontal(|ui| {
-            ui.add_space(3.);
-            ui.label(RichText::new("ТЕГИ").size(11.5).color(colors.rail_muted));
-        });
-        let mut tag = None;
-        ScrollArea::vertical()
-            .id_salt("tags")
-            .max_height((ui.available_height() - 92.).max(20.))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if app.catalog.tags.is_empty() {
-                    ui.add_space(4.);
-                    Frame::new().inner_margin(9).show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Теги появятся здесь, когда вы добавите их к записи.")
-                                .size(13.)
-                                .color(colors.rail_muted),
-                        );
-                    });
-                }
-                tag = tag_tree(app, ui, colors);
-            });
-        if let Some(query) = tag {
-            app.toggle_tag(query);
-        }
+        tag_tree::show(app, ui, colors);
     }
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         if sidebar_action(ui, icon::KEYBOARD, "Горячие клавиши", narrow) {
@@ -174,109 +149,6 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
             app.open_settings();
         }
     });
-}
-
-// Tags are in depth-first order. Only descendants of an expanded
-// branch need rows, but the full path stays available for searches.
-fn tag_tree(app: &mut App, ui: &mut Ui, colors: Palette) -> Option<String> {
-    let mut tag = None;
-    let mut hidden_under = None;
-    let current = app.query.trim().to_lowercase();
-    for (index, (name, count)) in app.catalog.tags.iter().enumerate() {
-        let depth = name.matches('/').take(stash::tags::MAX_DEPTH - 1).count();
-        if hidden_under.is_some_and(|level| depth > level) {
-            continue;
-        }
-        let path = name.to_lowercase();
-        let parent = app.catalog.has_children(index);
-        let expanded = app.expanded_tags.contains(&path);
-        hidden_under = (parent && !expanded).then_some(depth);
-        let selected = current.strip_prefix('#') == Some(&path);
-        let indent = depth.min(5) as f32 * 13.;
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 33.), Sense::hover());
-        if !ui.is_rect_visible(area) {
-            continue;
-        }
-        let mut label = area;
-        let mut glyph = icon::HASH;
-        if parent {
-            label.min.x += indent + 32.;
-            let arrow = ui
-                .interact(
-                    Rect::from_min_max(area.min, label.left_bottom()),
-                    Id::new(("expand-tag", name)),
-                    Sense::click(),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(if expanded {
-                    "Свернуть"
-                } else {
-                    "Раскрыть"
-                });
-            glyph = if expanded {
-                icon::CARET_DOWN
-            } else {
-                icon::CARET_RIGHT
-            };
-            if arrow.clicked() && !app.expanded_tags.remove(&path) {
-                app.expanded_tags.insert(path);
-            }
-        }
-        let row = ui
-            .interact(label, Id::new(("filter-tag", name)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(format!("#{name}"));
-        if row.clicked() {
-            tag = Some(format!("#{name}"));
-        }
-        let p = ui.painter();
-        if selected || ui.rect_contains_pointer(area) {
-            p.rect_filled(
-                area,
-                7,
-                if selected {
-                    colors.rail_active
-                } else {
-                    colors.rail_hover
-                },
-            );
-        }
-        p.text(
-            area.left_center() + vec2(indent + 18., 0.),
-            Align2::CENTER_CENTER,
-            glyph,
-            FontId::proportional(if parent { 15. } else { 17. }),
-            if selected {
-                colors.rail_accent
-            } else {
-                colors.rail_muted
-            },
-        );
-        let leaf = name
-            .splitn(stash::tags::MAX_DEPTH, '/')
-            .nth(depth)
-            .filter(|leaf| !leaf.is_empty())
-            .unwrap_or(name);
-        line(
-            p,
-            Rect::from_min_max(area.min + vec2(indent + 35., 0.), area.max - vec2(32., 0.)),
-            leaf,
-            FontId::proportional(14.5),
-            if selected {
-                colors.rail_title
-            } else {
-                colors.rail_text
-            },
-        );
-        p.text(
-            area.right_center() - vec2(10., 0.),
-            Align2::RIGHT_CENTER,
-            count,
-            FontId::proportional(12.),
-            colors.rail_muted,
-        );
-    }
-    tag
 }
 
 fn sidebar_action(ui: &mut Ui, glyph: &str, title: &str, narrow: bool) -> bool {

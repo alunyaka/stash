@@ -1,4 +1,4 @@
-//! Hashtags are derived from the original Markdown. Nothing rewrites the note.
+//! Extract and relocate hashtags in source Markdown without reformatting it.
 use pulldown_cmark::{Event, Parser, Tag};
 use std::{collections::HashSet, ops::Range};
 
@@ -6,29 +6,55 @@ use std::{collections::HashSet, ops::Range};
 /// This bounds prefix expansion without truncating saved or searchable paths.
 pub const MAX_DEPTH: usize = 24;
 
+/// Byte ranges exclude the leading '#' and trailing punctuation. Keep all
+/// occurrences and their original spelling until the caller chooses to dedupe.
+pub(crate) fn occurrences(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut ignored = protected(text).peekable();
+    text.match_indices('#').filter_map(move |(index, _)| {
+        while ignored.peek().is_some_and(|r| r.end <= index) {
+            ignored.next();
+        }
+        if ignored.peek().is_some_and(|r| r.contains(&index)) {
+            return None;
+        }
+        let tag = candidate(text, index)?.trim_end_matches(['-', '/']);
+        let start = index + 1;
+        tag.chars()
+            .any(char::is_alphanumeric)
+            .then_some(start..start + tag.len())
+    })
+}
+
 /// First spelling wins. The leading '#' is not part of the stored tag.
 pub fn inline(text: &str) -> Vec<String> {
     if !text.contains('#') {
         return Vec::new();
     }
     let mut seen = HashSet::new();
-    let mut ignored = protected(text).peekable();
-    let mut result = Vec::new();
-    for (index, _) in text.match_indices('#') {
-        while ignored.peek().is_some_and(|r| r.end <= index) {
-            ignored.next();
-        }
-        if ignored.peek().is_some_and(|r| r.contains(&index)) {
-            continue;
-        }
-        if let Some(raw) = candidate(text, index) {
-            let tag = raw.trim_end_matches(['-', '/']);
-            if tag.chars().any(char::is_alphanumeric) && seen.insert(tag.to_lowercase()) {
-                result.push(tag.to_owned());
-            }
+    occurrences(text)
+        .map(|span| &text[span])
+        .filter(|tag| seen.insert(tag.to_lowercase()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Replace recognized paths in one pass over the original note. Both the input
+/// and replacement paths omit '#'. Returning None preserves that occurrence.
+pub fn rewrite(text: &str, remap: impl Fn(&str) -> Option<String>) -> String {
+    if !text.contains('#') {
+        return text.to_owned();
+    }
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    for span in occurrences(text) {
+        if let Some(replacement) = remap(&text[span.clone()]) {
+            output.push_str(&text[copied..span.start]);
+            output.push_str(&replacement);
+            copied = span.end;
         }
     }
-    result
+    output.push_str(&text[copied..]);
+    output
 }
 
 /// Character indices as in egui. Replace the whole token including '#' and
@@ -139,6 +165,57 @@ C# C#sharp ##метка слово#нет \#экранирован #_ #-
     #отступ
 "#;
         assert_eq!(inline(text), ["текст"]);
+    }
+
+    #[test]
+    fn rewrite_moves_every_spelling_and_keeps_unicode_and_delimiters() {
+        let text = "📂 «#Путь/ДОМ»,#путь/дом! #Путь/ДОМ.\r\n(#ПУТЬ/)- #путь- #путевой\r\n";
+        let moved = rewrite(text, |path| {
+            let mut parts = path.splitn(2, '/');
+            if parts.next()?.to_lowercase() != "путь" {
+                return None;
+            }
+            let mut path = String::from("Заметки/Архив");
+            if let Some(rest) = parts.next() {
+                path.push('/');
+                path.push_str(rest);
+            }
+            Some(path)
+        });
+        assert_eq!(moved, "📂 «#Заметки/Архив/ДОМ»,#Заметки/Архив/дом! #Заметки/Архив/ДОМ.\r\n(#Заметки/Архив/)- #Заметки/Архив- #путевой\r\n");
+        assert_eq!(
+            inline(&moved),
+            ["Заметки/Архив/ДОМ", "Заметки/Архив", "путевой"]
+        );
+    }
+
+    #[test]
+    fn rewrite_skips_markdown_and_other_hash_uses() {
+        let protected = concat!(
+            "# Заголовок\r\n",
+            r"`#тег` \#тег C#тег ##тег #_ #abc #ff00aa #define #тег//нет",
+            "\r\n[#тег](#тег) ![#тег](photo.png) https://example.org/#тег\r\n",
+            "<span title=\"#тег\">Слово</span>\r\n\r\n",
+            "~~~python\r\n#тег\r\n~~~\r\n\r\n    #тег\r\n\r\n"
+        );
+        assert!(inline(protected).is_empty());
+        let text = format!("{protected}**#тег**\r\n");
+        assert_eq!(
+            rewrite(&text, |path| Some(format!("мой/{path}"))),
+            format!("{protected}**#мой/тег**\r\n")
+        );
+    }
+
+    #[test]
+    fn rewrite_only_maps_the_original_tokens() {
+        let text = "#первый #второй #третий";
+        let moved = rewrite(text, |tag| match tag {
+            "первый" => Some("второй".into()),
+            "второй" => Some("третий".into()),
+            _ => None,
+        });
+        assert_eq!(moved, "#второй #третий #третий");
+        assert_eq!(rewrite(text, |_| None), text);
     }
 
     #[test]

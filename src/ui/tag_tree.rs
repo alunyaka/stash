@@ -1,0 +1,370 @@
+//! Dragging previews the new tag path. Only confirmation writes to the library.
+use super::*;
+use crate::store::TagMove;
+
+struct DragTag(String);
+
+struct Target {
+    // The fixed header is the root, always reachable even in a long list.
+    row: Option<usize>,
+    rect: Rect,
+}
+
+fn can_move(app: &App) -> bool {
+    !app.editing()
+        && !app.edit_tags
+        && !app.help
+        && !app.settings.open
+        && app.confirm.is_none()
+        && !app.moving()
+}
+
+pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
+    let dragging = DragAndDrop::has_payload_of_type::<DragTag>(ui.ctx());
+    ui.add_space(9.);
+    let (header, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
+    let mut target = None;
+    if dragging {
+        if ui.rect_contains_pointer(header) {
+            target = Some(Target {
+                row: None,
+                rect: header,
+            });
+        }
+        ui.painter().rect_filled(header, 7, colors.rail_hover);
+        ui.painter().text(
+            header.center(),
+            Align2::CENTER_CENTER,
+            format!("{}  В корень", icon::ARROW_BEND_UP_LEFT),
+            FontId::proportional(14.),
+            colors.rail_title,
+        );
+    } else {
+        ui.painter().text(
+            header.left_center() + vec2(3., 1.),
+            Align2::LEFT_CENTER,
+            "ТЕГИ",
+            FontId::proportional(11.5),
+            colors.rail_muted,
+        );
+        response.on_hover_text("Перетащите вложенный тег сюда, чтобы вернуть его в корень");
+    }
+    let tag = ScrollArea::vertical()
+        .id_salt("tags")
+        .max_height((ui.available_height() - 92.).max(20.))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if app.catalog.tags.is_empty() {
+                ui.add_space(4.);
+                Frame::new().inner_margin(9).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Теги появятся здесь, когда вы добавите их к записи.")
+                            .size(13.)
+                            .color(colors.rail_muted),
+                    );
+                });
+            }
+            if dragging {
+                scroll_at_edge(ui);
+            }
+            rows(app, ui, colors, &mut target)
+        })
+        .inner;
+    if let Some(query) = tag {
+        app.toggle_tag(query);
+    }
+    if let Some(source) = DragAndDrop::payload::<DragTag>(ui.ctx()) {
+        if can_move(app) {
+            drag(app, ui, &source.0, target, colors);
+        } else {
+            DragAndDrop::clear_payload(ui.ctx());
+        }
+    }
+}
+
+// Tags are in depth-first order. Only descendants of an expanded
+// branch need rows, but the full path stays available for searches.
+fn rows(
+    app: &mut App,
+    ui: &mut Ui,
+    colors: Palette,
+    target: &mut Option<Target>,
+) -> Option<String> {
+    let mut tag = None;
+    let mut hidden_under = None;
+    let reveal = app.reveal_tag.take();
+    let current = app.query.trim().to_lowercase();
+    for (index, (name, count)) in app.catalog.tags.iter().enumerate() {
+        let depth = name.matches('/').take(stash::tags::MAX_DEPTH - 1).count();
+        if hidden_under.is_some_and(|level| depth > level) {
+            continue;
+        }
+        let path = name.to_lowercase();
+        let parent = app.catalog.has_children(index);
+        let expanded = app.expanded_tags.contains(&path);
+        hidden_under = (parent && !expanded).then_some(depth);
+        let selected = current.strip_prefix('#') == Some(&path);
+        let indent = depth.min(5) as f32 * 13.;
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 33.), Sense::hover());
+        if reveal.as_ref() == Some(&path) {
+            ui.scroll_to_rect(area, None);
+        }
+        if !ui.is_rect_visible(area) {
+            continue;
+        }
+        if ui.rect_contains_pointer(area) {
+            *target = Some(Target {
+                row: Some(index),
+                rect: area.intersect(ui.clip_rect()),
+            });
+        }
+        let mut label = area;
+        let mut glyph = icon::HASH;
+        if parent {
+            label.min.x += indent + 32.;
+            let arrow = ui
+                .interact(
+                    Rect::from_min_max(area.min, label.left_bottom()),
+                    Id::new(("expand-tag", name)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if expanded {
+                    "Свернуть"
+                } else {
+                    "Раскрыть"
+                });
+            glyph = if expanded {
+                icon::CARET_DOWN
+            } else {
+                icon::CARET_RIGHT
+            };
+            if arrow.clicked() && !app.expanded_tags.remove(&path) {
+                app.expanded_tags.insert(path);
+            }
+        }
+        let row = ui
+            .interact(
+                label,
+                Id::new(("filter-tag", name)),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if row.drag_started_by(PointerButton::Primary) && can_move(app) {
+            ui.ctx()
+                .data_mut(|data| data.remove::<(String, f64)>(Id::new("tag-drag-hover")));
+            DragAndDrop::set_payload(ui.ctx(), DragTag(name.clone()));
+        }
+        if row.clicked() {
+            tag = Some(format!("#{name}"));
+        }
+        if !DragAndDrop::has_payload_of_type::<DragTag>(ui.ctx()) {
+            if app.edit_tags {
+                row.on_hover_text("Для переноса тега сначала завершите правку тегов записи");
+            } else {
+                row.on_hover_text(format!("#{name}\nПеретащите на другой тег или в корень"));
+            }
+        }
+        let p = ui.painter();
+        if selected || ui.rect_contains_pointer(area) {
+            p.rect_filled(
+                area,
+                7,
+                if selected {
+                    colors.rail_active
+                } else {
+                    colors.rail_hover
+                },
+            );
+        }
+        p.text(
+            area.left_center() + vec2(indent + 18., 0.),
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(if parent { 15. } else { 17. }),
+            if selected {
+                colors.rail_accent
+            } else {
+                colors.rail_muted
+            },
+        );
+        let leaf = name
+            .splitn(stash::tags::MAX_DEPTH, '/')
+            .nth(depth)
+            .filter(|leaf| !leaf.is_empty())
+            .unwrap_or(name);
+        list::line(
+            p,
+            Rect::from_min_max(area.min + vec2(indent + 35., 0.), area.max - vec2(32., 0.)),
+            leaf,
+            FontId::proportional(14.5),
+            if selected {
+                colors.rail_title
+            } else {
+                colors.rail_text
+            },
+        );
+        p.text(
+            area.right_center() - vec2(10., 0.),
+            Align2::RIGHT_CENTER,
+            count,
+            FontId::proportional(12.),
+            colors.rail_muted,
+        );
+    }
+    tag
+}
+
+fn scroll_at_edge(ui: &Ui) {
+    let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else {
+        return;
+    };
+    let view = ui.clip_rect();
+    if !view.contains(pos) {
+        return;
+    }
+    let edge = 21_f32.min(view.height() / 3.);
+    let speed = (edge - (pos.y - view.top())).max(0.) - (edge - (view.bottom() - pos.y)).max(0.);
+    if speed != 0. {
+        let dy = speed * 18. * ui.input(|i| i.stable_dt.min(0.05));
+        ui.scroll_with_delta_animation(vec2(0., dy), style::ScrollAnimation::none());
+        ui.ctx().request_repaint();
+    }
+}
+
+fn drag(app: &mut App, ui: &Ui, source: &str, target: Option<Target>, colors: Palette) {
+    let ctx = ui.ctx();
+    let released = ctx.input(|i| i.pointer.button_released(PointerButton::Primary));
+    let mut text = format!("#{source}");
+    let mut valid = true;
+    let mut expand = None;
+    if let Some(target) = target {
+        let parent = target.row.map_or("", |i| app.catalog.tags[i].0.as_str());
+        if source != parent {
+            let result = app.catalog.tag_move(source, parent);
+            if released {
+                match result {
+                    Ok(plan) => app.confirm = Some(Confirm::MoveTag(plan)),
+                    Err(error) => app.say(&error.to_string()),
+                }
+                ctx.request_repaint();
+                return;
+            }
+            let outline = match result {
+                Ok(plan) => {
+                    text = format!("{}  #{}", icon::ARROW_BEND_DOWN_RIGHT, plan.to());
+                    colors.rail_accent
+                }
+                Err(e) => {
+                    valid = false;
+                    text = format!("{}  {e}", icon::PROHIBIT);
+                    colors.red
+                }
+            };
+            ui.painter().rect_stroke(
+                target.rect,
+                7,
+                Stroke::new(1.5_f32, outline),
+                StrokeKind::Inside,
+            );
+            if let Some(i) = target.row {
+                // A branch may be a valid path to a deeper target even if a
+                // sibling with the same name prevents a direct drop here.
+                if app.catalog.has_children(i)
+                    && !app.expanded_tags.contains(&parent.to_lowercase())
+                {
+                    expand = Some(parent.to_lowercase());
+                }
+            }
+        }
+    }
+    let timer = Id::new("tag-drag-hover");
+    if let Some(path) = expand {
+        let now = ctx.input(|i| i.time);
+        let elapsed = ctx.data_mut(|data| {
+            let entry = data.get_temp_mut_or_default::<(String, f64)>(timer);
+            if entry.0 != path {
+                *entry = (path.clone(), now);
+            }
+            now - entry.1
+        });
+        if elapsed >= 0.6 {
+            app.expanded_tags.insert(path);
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.6 - elapsed));
+        }
+    } else {
+        ctx.data_mut(|data| data.remove::<(String, f64)>(timer));
+    }
+    if !released {
+        ctx.set_cursor_icon(if valid {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::NotAllowed
+        });
+        if let Some(pos) = ctx.pointer_hover_pos() {
+            // Painter-only overlay so the cursor can still hit every target.
+            let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("tag-drag-label")));
+            let font = FontId::proportional(14.);
+            let ink = if valid { colors.accent } else { colors.red };
+            let width = p
+                .layout_no_wrap(text.clone(), font.clone(), ink)
+                .size()
+                .x
+                .min(400.)
+                + 24.;
+            let size = vec2(width, 34.);
+            let bottom_right = ctx.screen_rect().max - size - vec2(5., 5.);
+            let rect = Rect::from_min_size((pos + vec2(16., 18.)).min(bottom_right), size);
+            p.rect_filled(rect, 8, colors.panel);
+            p.rect_stroke(rect, 8, Stroke::new(1_f32, ink), StrokeKind::Inside);
+            list::line(&p, rect.shrink2(vec2(12., 0.)), &text, font, ink);
+        }
+    }
+}
+
+pub(super) fn confirm(app: &mut App, ctx: &Context, plan: TagMove) {
+    let colors = palette(ctx);
+    let count = plan.count();
+    let mut apply = false;
+    let mut cancel = false;
+    let response = Modal::new(Id::new("move-tag"))
+        .frame(border(colors).corner_radius(14).inner_margin(20))
+        .show(ctx, |ui| {
+            ui.set_width(410.);
+            ui.label(bold("Перенести тег?", 20.));
+            ui.add_space(4.);
+            Frame::new()
+                .fill(colors.pale)
+                .inner_margin(12)
+                .corner_radius(9)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ScrollArea::vertical().max_height(104.).show(ui, |ui| {
+                        let before = format!("#{}", plan.from());
+                        let after = format!("{}  #{}", icon::ARROW_BEND_DOWN_RIGHT, plan.to());
+                        ui.add(Label::new(RichText::new(before).color(colors.muted)).wrap());
+                        ui.add(Label::new(RichText::new(after).color(colors.accent)).wrap());
+                    });
+                });
+            ui.label(format!(
+                "Записей в ветке — {count}. Stash обновит пути всех её тегов, в том числе в тексте заметок."
+            ));
+            ui.add_space(5.);
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 35.),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    apply = primary(ui, "Перенести").clicked();
+                    cancel = button(ui, "Отмена").clicked();
+                },
+            );
+        });
+    if cancel || response.should_close() {
+        app.confirm = None;
+    } else if apply || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+        app.confirm_action(ctx, Confirm::MoveTag(plan));
+    }
+}

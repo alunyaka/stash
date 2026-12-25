@@ -2,8 +2,10 @@
 
 mod relocation;
 mod tag_index;
+mod tag_move;
 
 use tag_index::TagIndex;
+pub use tag_move::TagMove;
 
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, params_from_iter, types::Value, Connection};
@@ -366,7 +368,7 @@ impl Store {
         let body: String = tx
             .query_row("SELECT body FROM content WHERE rowid=?", [id], |r| r.get(0))
             .context("Не удалось найти запись")?;
-        TagIndex::new(&body, tags).apply(&tx, id)?;
+        TagIndex::new(&body, tags).apply(&tx, id, &body)?;
         tx.commit()?;
         Ok(())
     }

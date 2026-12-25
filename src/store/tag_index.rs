@@ -37,15 +37,15 @@ impl TagIndex {
         }
     }
 
-    pub fn apply(&self, tx: &rusqlite::Transaction<'_>, id: i64) -> Result<()> {
+    pub fn apply(&self, tx: &rusqlite::Transaction<'_>, id: i64, body: &str) -> Result<()> {
         let n = tx.execute(
             "UPDATE entries SET manual_tag_count=? WHERE id=?",
             params![self.manual_count, id],
         )?;
         ensure!(n == 1, "Запись не найдена");
         let n = tx.execute(
-            "UPDATE content SET tags=?,tag_keys=? WHERE rowid=?",
-            params![self.labels, self.keys, id],
+            "UPDATE content SET body=?,tags=?,tag_keys=? WHERE rowid=?",
+            params![body, self.labels, self.keys, id],
         )?;
         ensure!(n == 1, "Запись не найдена");
         Ok(())
@@ -123,15 +123,17 @@ impl Catalog {
     }
 
     pub fn is_parent(&self, path: &str) -> bool {
+        self.tag_position(path).is_ok_and(|i| self.has_children(i))
+    }
+
+    pub(super) fn tag_position(&self, path: &str) -> std::result::Result<usize, usize> {
         let key = path.to_lowercase();
         // Compare whole segments in the same order as the tree, not raw paths.
-        self.tags
-            .binary_search_by(|(name, _)| {
-                name.to_lowercase()
-                    .splitn(MAX_DEPTH, '/')
-                    .cmp(key.splitn(MAX_DEPTH, '/'))
-            })
-            .is_ok_and(|i| self.has_children(i))
+        self.tags.binary_search_by(|(name, _)| {
+            name.to_lowercase()
+                .splitn(MAX_DEPTH, '/')
+                .cmp(key.splitn(MAX_DEPTH, '/'))
+        })
     }
 }
 
@@ -165,7 +167,7 @@ pub(super) fn upgrade(db: &mut Connection) -> Result<()> {
         let manual: Vec<_> = old.lines().map(str::to_owned).collect();
         let index = TagIndex::new(&body, &manual);
         if index.labels != old {
-            index.apply(&tx, id)?;
+            index.apply(&tx, id, &body)?;
         }
     }
     tx.commit()?;
