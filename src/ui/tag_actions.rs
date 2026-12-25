@@ -103,6 +103,7 @@ pub(super) fn rename(app: &mut App, ctx: &Context, source: String, mut name: Str
                 })
                 .inner;
             let plan = app.catalog.tag_rename(&source, &name);
+            let merge = plan.as_ref().is_ok_and(TagMove::is_merge);
             let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
             if focus || (enter && plan.is_err()) {
                 input.request_focus();
@@ -112,10 +113,12 @@ pub(super) fn rename(app: &mut App, ctx: &Context, source: String, mut name: Str
                 match &plan {
                     Ok(plan) => {
                         path_label(ui, plan.to(), colors.accent);
-                        ui.label(small(format!(
-                            "Записей для обновления — {}. Теги в тексте тоже изменятся.",
-                            plan.count()
-                        )).color(colors.muted));
+                        let hint = if merge {
+                            "Такой тег уже есть. Можно объединить теги без повторов.".to_owned()
+                        } else {
+                            format!("Записей для обновления — {}. Теги в тексте тоже изменятся.", plan.count())
+                        };
+                        ui.label(small(hint).color(colors.muted));
                     }
                     Err(_) if name == leaf(&source) => {
                         ui.label(small(
@@ -132,8 +135,9 @@ pub(super) fn rename(app: &mut App, ctx: &Context, source: String, mut name: Str
                 vec2(ui.available_width(), 35.),
                 Layout::right_to_left(Align::Center),
                 |ui| {
+                    let label = if merge { "Объединить…" } else { "Переименовать" };
                     apply = ui
-                        .add_enabled_ui(plan.is_ok(), |ui| primary(ui, "Переименовать"))
+                        .add_enabled_ui(plan.is_ok(), |ui| primary(ui, label))
                         .inner
                         .clicked();
                     cancel = button(ui, "Отмена").clicked();

@@ -270,7 +270,7 @@ fn drag(app: &mut App, ui: &Ui, source: &str, target: Option<Target>, colors: Pa
             let result = app.catalog.tag_move(source, parent);
             if released {
                 match result {
-                    Ok(plan) => app.confirm = Some(Confirm::MoveTag(plan)),
+                    Ok(plan) => app.confirm = Some(Confirm::MoveOrMergeTag(plan)),
                     Err(error) => app.say(&error.to_string()),
                 }
                 ctx.request_repaint();
@@ -278,7 +278,11 @@ fn drag(app: &mut App, ui: &Ui, source: &str, target: Option<Target>, colors: Pa
             }
             let outline = match result {
                 Ok(plan) => {
-                    text = format!("{}  #{}", icon::ARROW_BEND_DOWN_RIGHT, plan.to());
+                    text = if plan.is_merge() {
+                        format!("{}  Объединить с #{}", icon::ARROWS_MERGE, plan.to())
+                    } else {
+                        format!("{}  #{}", icon::ARROW_BEND_DOWN_RIGHT, plan.to())
+                    };
                     colors.rail_accent
                 }
                 Err(e) => {
@@ -294,8 +298,7 @@ fn drag(app: &mut App, ui: &Ui, source: &str, target: Option<Target>, colors: Pa
                 StrokeKind::Inside,
             );
             if let Some(i) = target.row {
-                // A branch may be a valid path to a deeper target even if a
-                // sibling with the same name prevents a direct drop here.
+                // Hovering can still reveal a deeper target before dropping.
                 if app.catalog.has_children(i)
                     && !app.expanded_tags.contains(&parent.to_lowercase())
                 {
@@ -353,13 +356,19 @@ fn drag(app: &mut App, ui: &Ui, source: &str, target: Option<Target>, colors: Pa
 pub(super) fn confirm(app: &mut App, ctx: &Context, plan: TagMove) {
     let colors = palette(ctx);
     let count = plan.count();
+    let merge = plan.is_merge();
+    let (id, title, action) = if merge {
+        ("merge-tags", "Объединить теги?", "Объединить")
+    } else {
+        ("move-tag", "Перенести тег?", "Перенести")
+    };
     let mut apply = false;
     let mut cancel = false;
-    let response = Modal::new(Id::new("move-tag"))
+    let response = Modal::new(Id::new(id))
         .frame(border(colors).corner_radius(14).inner_margin(20))
         .show(ctx, |ui| {
             ui.set_width(410.);
-            ui.label(bold("Перенести тег?", 20.));
+            ui.label(bold(title, 20.));
             ui.add_space(4.);
             Frame::new()
                 .fill(colors.pale)
@@ -374,22 +383,34 @@ pub(super) fn confirm(app: &mut App, ctx: &Context, plan: TagMove) {
                         ui.add(Label::new(RichText::new(after).color(colors.accent)).wrap());
                     });
                 });
-            ui.label(format!(
-                "Записей в ветке — {count}. Stash обновит пути всех её тегов, в том числе в тексте заметок."
-            ));
+            if merge {
+                ui.label(format!(
+                    "Тег с таким путём уже есть. Записей для обновления — {count}."
+                ));
+                if app.catalog.is_parent(plan.from()) {
+                    ui.label("Вложенные теги сохранятся, одноимённые объединятся.");
+                }
+                ui.label(small(
+                    "Если в заметке есть оба тега, в списке останется один. В тексте Stash сохранит первое вхождение."
+                ).color(colors.muted));
+            } else {
+                ui.label(format!(
+                    "Записей в ветке — {count}. Stash обновит пути всех её тегов, в том числе в тексте заметок."
+                ));
+            }
             ui.add_space(5.);
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), 35.),
                 Layout::right_to_left(Align::Center),
                 |ui| {
-                    apply = primary(ui, "Перенести").clicked();
+                    apply = primary(ui, action).clicked();
                     cancel = button(ui, "Отмена").clicked();
                 },
             );
         });
     if cancel || response.should_close() {
         app.confirm = None;
-    } else if apply || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-        app.confirm_action(ctx, Confirm::MoveTag(plan));
+    } else if apply || (!merge && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))) {
+        app.confirm_action(ctx, Confirm::MoveOrMergeTag(plan));
     }
 }

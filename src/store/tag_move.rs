@@ -3,6 +3,10 @@ use super::{tag_index, Catalog, Store, TagIndex};
 use crate::tags::{self, MAX_DEPTH};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Transaction, TransactionBehavior};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {
@@ -19,6 +23,9 @@ pub struct TagMove {
     key: String,
     depth: usize,
     count: usize,
+    // Source keys that overlap existing nodes, including implicit ancestors.
+    // Check their destination spelling and counts again after confirmation.
+    merged: Arc<HashMap<String, (String, usize)>>,
 }
 
 impl TagMove {
@@ -39,6 +46,10 @@ impl TagMove {
         self.change == Change::Delete
     }
 
+    pub fn is_merge(&self) -> bool {
+        !self.merged.is_empty()
+    }
+
     /// None preserves the path, Some("") removes it. Compare whole segments,
     /// retaining suffix spelling even if lowercasing changes the byte length.
     pub fn remap(&self, path: &str) -> Option<String> {
@@ -54,6 +65,19 @@ impl TagMove {
         }
         if self.to.is_empty() {
             return Some(path[end + 1..].to_owned());
+        }
+        if self.merged.len() > 1 {
+            // Keep the spelling of the deepest matching destination ancestor.
+            let mut prefix = path;
+            for _ in 0..MAX_DEPTH {
+                if prefix.len() <= end {
+                    break;
+                }
+                if let Some((target, _)) = self.merged.get(&prefix.to_lowercase()) {
+                    return Some(format!("{target}{}", &path[prefix.len()..]));
+                }
+                prefix = split(prefix).0;
+            }
         }
         Some(format!("{}{}", self.to, &path[end..]))
     }
@@ -78,6 +102,10 @@ fn join(parent: &str, name: &str) -> String {
     }
 }
 
+fn descendant<'a>(path: &'a str, ancestor: &str) -> Option<&'a str> {
+    path.strip_prefix(ancestor)?.strip_prefix('/')
+}
+
 impl Catalog {
     /// Resolve the source and destination in the displayed tree, including
     /// implicit nodes. An empty destination is the root of the tag tree.
@@ -94,10 +122,7 @@ impl Catalog {
             &self.tags[i].0
         };
         ensure!(
-            parent != from
-                && !parent
-                    .strip_prefix(from.as_str())
-                    .is_some_and(|s| s.starts_with('/')),
+            parent != from && descendant(parent, from).is_none(),
             "Нельзя перенести тег в себя или в его дочерний тег"
         );
         let (old_parent, name) = split(from);
@@ -148,17 +173,21 @@ impl Catalog {
             .is_some_and(|(s, _)| s.to_lowercase().starts_with(&prefix))
     }
 
-    fn check_free(&self, path: &str, source: usize) -> Result<()> {
-        // The source slot is vacated, including a rename changing just its case.
+    fn merge_target(&self, from: &str, path: &str) -> Result<Option<&(String, usize)>> {
         ensure!(
-            !self.tag_position(path).is_ok_and(|i| i != source)
-                && !self.has_compressed_children(path),
-            "Тег #{path} уже существует"
+            !self.has_compressed_children(path),
+            "Вложенность тегов ограничена {MAX_DEPTH} уровнями"
         );
-        Ok(())
+        // A case-only rename reuses its own slot. When moving into an ancestor
+        // (#a/a → #a), the old subtree is also vacated in the same operation.
+        Ok(self
+            .tag_position(path)
+            .ok()
+            .map(|i| &self.tags[i])
+            .filter(|(target, _)| target != from && descendant(target, from).is_none()))
     }
 
-    fn plan(&self, index: usize, change: Change, to: String) -> Result<TagMove> {
+    fn plan(&self, index: usize, change: Change, mut to: String) -> Result<TagMove> {
         let (from, count) = &self.tags[index];
         ensure!(
             !from.split('/').any(str::is_empty)
@@ -173,15 +202,16 @@ impl Catalog {
                 && !self.has_compressed_children(from),
             "Вложенность тегов ограничена {MAX_DEPTH} уровнями"
         );
+        let mut merged = HashMap::new();
         if change != Change::Delete {
-            self.check_free(&to, index)?;
+            if let Some(target) = self.merge_target(from, &to)? {
+                to = target.0.clone();
+                merged.insert(from.to_lowercase(), target.clone());
+            }
         }
         // Descendants are contiguous in preorder and share the parent's spelling.
         for (path, _) in &self.tags[index + 1..] {
-            let Some(suffix) = path
-                .strip_prefix(from.as_str())
-                .and_then(|s| s.strip_prefix('/'))
-            else {
+            let Some(suffix) = descendant(path, from) else {
                 break;
             };
             ensure!(
@@ -194,7 +224,15 @@ impl Catalog {
                 if !suffix.contains('/') || source_depth + 1 == MAX_DEPTH {
                     let child = suffix.split('/').next().unwrap();
                     ensure!(!child.is_empty(), "В пути тега есть пустой уровень");
-                    self.check_free(&join(&to, child), index)?;
+                    let target = join(&to, child);
+                    ensure!(
+                        self.merge_target(from, &target)?.is_none(),
+                        "Тег #{target} уже существует"
+                    );
+                }
+            } else if !merged.is_empty() {
+                if let Some(target) = self.merge_target(from, &join(&to, suffix))? {
+                    merged.insert(path.to_lowercase(), target.clone());
                 }
             }
         }
@@ -205,12 +243,15 @@ impl Catalog {
             key: from.to_lowercase(),
             depth: source_depth,
             count: *count,
+            merged: Arc::new(merged),
         })
     }
 }
 
 impl Store {
+    /// Older callers never offered a merge confirmation.
     pub fn move_tag(&mut self, plan: &TagMove) -> Result<usize> {
+        ensure!(!plan.is_merge(), "Подтвердите объединение тегов");
         self.apply_tag_change(plan)
     }
 
@@ -265,35 +306,38 @@ fn change_entry(tx: &Transaction<'_>, plan: &TagMove, id: i64) -> Result<()> {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-    let renamed = |tag: &str| plan.remap(tag).unwrap_or_else(|| tag.to_owned());
-    let mut expected: Vec<_> = labels.lines().map(renamed).collect();
-    // Split the old manual prefix before discarding deleted labels. Otherwise
-    // the first inline tag would silently become a permanent manual tag.
-    let manual_count = expected
-        .get(..manual_count.unwrap_or(expected.len()))
-        .context("Повреждены данные тегов")?
-        .iter()
-        .filter(|tag| !tag.is_empty())
-        .count();
-    expected.retain(|tag| !tag.is_empty());
-    let manual = &expected[..manual_count];
-    let mut rewritten = tags::rewrite(&body, |tag| plan.remap(tag));
+    // Manual tags come first, so keeping the first matching path also retains
+    // manual status when an inline tag merges with a manual one.
+    let count = labels.lines().count();
+    let old_manual = manual_count.unwrap_or(count);
+    ensure!(old_manual <= count, "Повреждены данные тегов");
+    let mut seen = HashSet::new();
+    let mut expected = Vec::with_capacity(count);
+    let mut new_manual = 0;
+    for (position, tag) in labels.lines().enumerate() {
+        let mapped = plan.remap(tag).unwrap_or_else(|| tag.to_owned());
+        if mapped.is_empty() || (plan.is_merge() && !seen.insert(mapped.to_lowercase())) {
+            continue;
+        }
+        if position < old_manual {
+            new_manual += 1;
+        }
+        expected.push(mapped);
+    }
+    let manual = &expected[..new_manual];
+    let mut rewritten = if plan.is_merge() {
+        tags::merge(&body, |tag| plan.remap(tag))
+    } else {
+        tags::rewrite(&body, |tag| plan.remap(tag))
+    };
     if plan.is_delete() && !has_files && rewritten.trim().is_empty() {
         rewritten = tags::demote(&body, |tag| plan.remap(tag).is_some_and(|s| s.is_empty()));
     }
-    // A valid child such as #topic/abc may become a color or a directive when
-    // moved to the root. Check every occurrence, even repeats and manual tags.
-    if body != rewritten {
-        let wanted = tags::occurrences(&body)
-            .map(|span| renamed(&body[span]))
-            .filter(|tag| !tag.is_empty());
-        let actual = tags::occurrences(&rewritten).map(|span| &rewritten[span]);
-        ensure!(
-            wanted.eq(actual),
-            "После изменения #{} теги в тексте будут распознаваться неверно",
-            plan.from
-        );
-    }
+    ensure!(
+        body == rewritten || valid_rewrite(plan, &body, &rewritten),
+        "После изменения #{} теги в тексте будут распознаваться неверно",
+        plan.from
+    );
     let index = TagIndex::new(&rewritten, manual);
     ensure!(
         index.manual_count == manual.len()
@@ -301,6 +345,32 @@ fn change_entry(tx: &Transaction<'_>, plan: &TagMove, id: i64) -> Result<()> {
         "Изменение затронуло бы другие теги записи"
     );
     index.apply(tx, id, &rewritten)
+}
+
+// A valid child such as #topic/abc may become a color when moved to the root.
+// Verify every occurrence, allowing only repeats of merged paths to disappear.
+fn valid_rewrite(plan: &TagMove, body: &str, rewritten: &str) -> bool {
+    let mut merged = HashSet::new();
+    if plan.is_merge() {
+        for span in tags::occurrences(body) {
+            if let Some(mapped) = plan.remap(&body[span]) {
+                merged.insert(mapped.to_lowercase());
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    let wanted = tags::occurrences(body).filter_map(|span| {
+        let tag = &body[span];
+        let mapped = plan.remap(tag).unwrap_or_else(|| tag.to_owned());
+        if !merged.is_empty() {
+            let key = mapped.to_lowercase();
+            if merged.contains(&key) && !seen.insert(key) {
+                return None;
+            }
+        }
+        (!mapped.is_empty()).then_some(mapped)
+    });
+    wanted.eq(tags::occurrences(rewritten).map(|span| &rewritten[span]))
 }
 
 #[cfg(test)]
@@ -379,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_cycles_noops_collisions_and_excess_depth() -> Result<()> {
+    fn rejects_cycles_noops_and_excess_depth() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut db = Store::open(tmp.path())?;
         note(&mut db, "#work/app/child #home/APP/other #leaf")?;
@@ -391,7 +461,6 @@ mod tests {
             ("work/app", "WORK"),
             ("work", "Work"),
             ("work", "WORK/app/child"),
-            ("work/App", "home"),
             ("work", "missing"),
             ("gone", "work"),
             ("", "work"),
@@ -399,6 +468,7 @@ mod tests {
         ] {
             assert!(catalog.tag_move(from, to).is_err(), "{from} -> {to}");
         }
+        assert!(catalog.tag_move("work/App", "home")?.is_merge());
         assert!(catalog.tag_move("leaf", &parent).is_ok());
         note(&mut db, &format!("#{parent}/LEAF/extra"))?;
         note(&mut db, &format!("#{parent}/existing"))?;
@@ -423,6 +493,7 @@ mod tests {
         let plan = db.catalog()?.tag_rename("ДОМ/сад", " #САД ")?;
         assert_eq!(plan.to(), "Дом/САД");
         assert!(!plan.is_delete());
+        assert!(!plan.is_merge());
         assert_eq!(db.apply_tag_change(&plan)?, 1);
         let old = db.search("#дом/сад", false, 1)?.remove(0);
         assert_eq!(old.manual_tags(), ["Дом/САД", "Дом/САД/Урожай"]);
@@ -522,7 +593,7 @@ mod tests {
         assert!(db.apply_tag_change(&rename).is_err());
         let catalog = db.catalog()?;
         assert!(catalog.tag_delete("base/old").is_err());
-        assert!(catalog.tag_rename("base/old", "New").is_err());
+        assert!(catalog.tag_rename("base/old", "New")?.is_merge());
         let stale = catalog.tag_delete("base/old/child")?;
         note(&mut db, "#base/old/child")?;
         assert!(db.apply_tag_change(&stale).is_err());
@@ -530,6 +601,123 @@ mod tests {
             db.search("#base/old/child/leaf", false, 1)?[0].body,
             "#base/old/child/leaf"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_rename_merges_manual_and_inline_paths_without_touching_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = Store::open(tmp.path())?;
+        note(&mut db, "#Дом #Дом/Архив #Дом/Планы")?;
+        let log = tmp.path().join("server.log");
+        fs::write(&log, "slowdown")?;
+        let protected = "`#Быт` [#Быт](#Дом) https://site.ru/#Быт";
+        let id = db.insert(&Draft {
+            body: format!(
+                "#Быт #дом #БЫТ/архив #ДОМ/Архив #дом/ПЛАНЫ #быт/Планы #быт/Сад #Бытовой #Мир #Мир\n{protected}"
+            ),
+            tags: vec!["Быт".into(), "дом".into(), "Быт/архив".into(), "Дом/Планы".into()],
+            files: vec![Incoming::File(log)],
+            starred: true,
+        })?;
+        let old = db.search("slowdown #Быт", true, 1)?.remove(0);
+        let plan = db.catalog()?.tag_rename("быт", "ДОМ")?;
+        assert!(plan.is_merge());
+        assert_eq!(plan.to(), "Дом");
+        assert_eq!(plan.count(), 1);
+        assert_eq!(db.apply_tag_change(&plan)?, 1);
+        drop(db);
+
+        let db = Store::open(tmp.path())?;
+        let new = db.search("slowdown #Дом #Дом/Сад", true, 1)?.remove(0);
+        assert_eq!(
+            new.body,
+            format!("#Дом #Дом/Архив #дом/ПЛАНЫ #Дом/Сад #Бытовой #Мир #Мир\n{protected}")
+        );
+        assert_eq!(new.manual_tags(), ["Дом", "Дом/Архив", "Дом/Планы"]);
+        assert_eq!(
+            new.tags,
+            ["Дом", "Дом/Архив", "Дом/Планы", "Дом/Сад", "Бытовой", "Мир"]
+        );
+        assert_eq!((new.id, new.created_at), (id, old.created_at));
+        assert_eq!(new.files[0].path, old.files[0].path);
+        assert!(db.search_tags("#Быт", false, 1, true)?.is_empty());
+        assert_eq!(db.search("#Дом/Архив", false, 5)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_implicit_branches_merges_recursively_at_segment_boundaries() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = Store::open(tmp.path())?;
+        note(
+            &mut db,
+            "#One/App/LOGIC/ui #One/app/logic/Backend #One/App/X #One/Apps",
+        )?;
+        let other = "#Work/APP/Logic/UI #Work/APP/Other";
+        note(&mut db, other)?;
+        let plan = db.catalog()?.tag_move("one/app", "work")?;
+        assert!(plan.is_merge());
+        assert_eq!(plan.to(), "Work/APP");
+        assert_eq!(
+            plan.remap("ONE/app/logic/ui").as_deref(),
+            Some("Work/APP/Logic/UI")
+        );
+        assert_eq!(
+            plan.remap("one/app/logic/New").as_deref(),
+            Some("Work/APP/Logic/New")
+        );
+        assert_eq!(plan.remap("one/apps"), None);
+        // The legacy method never asks for merge confirmation.
+        assert!(db.move_tag(&plan).is_err());
+        assert_eq!(db.search("#One/App/X", false, 1)?.len(), 1);
+        assert_eq!(db.apply_tag_change(&plan)?, 1);
+        assert_eq!(
+            db.search("#Work/App/X", false, 1)?[0].body,
+            "#Work/APP/Logic/UI #Work/APP/Logic/Backend #Work/APP/X #One/Apps"
+        );
+        assert_eq!(db.search("#Work/App/Other", false, 1)?[0].body, other);
+        assert_eq!(db.search("#Work/App/Logic/UI", false, 5)?.len(), 2);
+        assert!(db.search_tags("#One/App", false, 1, true)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn merging_into_an_ancestor_maps_each_original_path_only_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = Store::open(tmp.path())?;
+        note(&mut db, "#A #A/a #A/a/a #A/a/a/a #A/a/B #A/b #A/a/B/c")?;
+        let plan = db.catalog()?.tag_move("a/a", "")?;
+        assert!(plan.is_merge());
+        assert_eq!(plan.to(), "A");
+        assert_eq!(db.apply_tag_change(&plan)?, 1);
+        let note = db.search("#A/a/a", false, 1)?.remove(0);
+        assert_eq!(note.body, "#A #A/a #A/a/a #A/b #A/b/c");
+        assert_eq!(note.tags, ["A", "A/a", "A/a/a", "A/b", "A/b/c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_merge_cannot_change_its_overlaps_or_turn_into_a_plain_rename() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = Store::open(tmp.path())?;
+        note(&mut db, "#old/path")?;
+        let other = note(&mut db, "#new/other")?;
+        let plan = db.catalog()?.tag_rename("old", "new")?;
+        assert!(plan.is_merge());
+        db.update(
+            other,
+            &Draft {
+                body: "#new/path".into(),
+                ..Draft::default()
+            },
+        )?;
+        assert!(db.apply_tag_change(&plan).is_err());
+        let plan = db.catalog()?.tag_rename("old", "new")?;
+        db.delete(other)?;
+        assert!(!db.catalog()?.tag_rename("old", "new")?.is_merge());
+        assert!(db.apply_tag_change(&plan).is_err());
+        assert_eq!(db.search("#old/path", false, 1)?[0].body, "#old/path");
         Ok(())
     }
 
@@ -567,6 +755,7 @@ mod tests {
         for change in [
             &plan,
             &catalog.tag_rename("source", "other")?,
+            &catalog.tag_rename("source", "target")?,
             &catalog.tag_delete("source")?,
         ] {
             assert!(db.apply_tag_change(change).is_err());
@@ -602,6 +791,22 @@ mod tests {
             ["src/abc"]
         );
         assert!(db.search_tags("#abc", false, 10, true)?.is_empty());
+
+        // A pre-existing manual destination still cannot make a color parse
+        // as an inline tag. The failure must also revert the earlier child.
+        db.insert(&Draft {
+            body: "Цвет".into(),
+            tags: vec!["abc".into()],
+            ..Draft::default()
+        })?;
+        let merge = db.catalog()?.tag_move("src/abc", "")?;
+        assert!(merge.is_merge());
+        assert!(db.apply_tag_change(&merge).is_err());
+        assert_eq!(db.search("#abc", false, 1)?[0].body, "Цвет");
+        assert_eq!(
+            db.search("#src/abc/detail", false, 1)?[0].body,
+            "#src/abc/detail"
+        );
         Ok(())
     }
 }

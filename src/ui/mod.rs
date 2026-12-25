@@ -235,7 +235,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     }
     if let Some(confirm) = app.confirm.clone() {
         let (title, body, action) = match confirm {
-            Confirm::MoveTag(plan) => return tag_tree::confirm(app, ctx, plan),
+            Confirm::MoveOrMergeTag(plan) => return tag_tree::confirm(app, ctx, plan),
             Confirm::RenameTag { source, name, focus } => return tag_actions::rename(app, ctx, source, name, focus),
             Confirm::DeleteTag(plan) => return tag_actions::delete(app, ctx, plan),
             Confirm::Delete => ("Удалить запись?", "Запись и копии вложений будут удалены без возможности восстановления. Исходные файлы останутся на месте.", "Удалить"),

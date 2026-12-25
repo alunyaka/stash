@@ -21,7 +21,7 @@ pub enum Page {
 
 #[derive(PartialEq, Eq, Clone)]
 pub enum Confirm {
-    MoveTag(TagMove),
+    MoveOrMergeTag(TagMove),
     RenameTag {
         source: String,
         name: String,
@@ -550,9 +550,21 @@ impl App {
     pub fn confirm_action(&mut self, ctx: &Context, action: Confirm) {
         self.confirm = None;
         match action {
-            Confirm::MoveTag(plan) => self.apply_tag_change(plan, "Тег перенесён"),
+            Confirm::MoveOrMergeTag(plan) => {
+                let message = if plan.is_merge() {
+                    "Теги объединены"
+                } else {
+                    "Тег перенесён"
+                };
+                self.apply_tag_change(plan, message);
+            }
             Confirm::RenameTag { source, name, .. } => {
                 match self.catalog.tag_rename(&source, &name) {
+                    Ok(plan) if plan.is_merge() => {
+                        // Submitting a name is not consent to combine two branches.
+                        self.confirm = Some(Confirm::MoveOrMergeTag(plan));
+                        ctx.request_repaint();
+                    }
                     Ok(plan) => self.apply_tag_change(plan, "Тег переименован"),
                     Err(err) => self.error(err),
                 }
@@ -899,7 +911,7 @@ fn remap_query(query: &str, plan: &TagMove, catalog: &Catalog) -> String {
     let source = plan.from().to_lowercase();
     let remap = |path: &str| {
         // Removing the last child also removes any purely implicit ancestors.
-        if plan.is_delete()
+        if (plan.is_delete() || plan.is_merge())
             && source
                 .strip_prefix(&path.to_lowercase())
                 .is_some_and(|rest| rest.starts_with('/'))
@@ -909,21 +921,39 @@ fn remap_query(query: &str, plan: &TagMove, catalog: &Catalog) -> String {
         }
         plan.remap(path)
     };
+    // Only coalesce filters affected by this merge. Leave unrelated terms
+    // (including repeated ones) and their original spacing alone.
+    let mut merged_filters = std::collections::HashMap::new();
+    if plan.is_merge() {
+        for path in query.split_whitespace().filter_map(|t| t.strip_prefix('#')) {
+            if let Some(mapped) = plan.remap(path) {
+                merged_filters.insert(mapped.to_lowercase(), false);
+            }
+        }
+    }
     let mut result = String::with_capacity(query.len());
     let mut removed = false;
     for chunk in query.split_inclusive(char::is_whitespace) {
         let token = chunk.trim_end();
-        if let Some(new) = token.strip_prefix('#').and_then(remap) {
-            if new.is_empty() {
-                removed = true;
-                continue;
-            }
-            result.push('#');
-            result.push_str(&new);
-            result.push_str(&chunk[token.len()..]);
-        } else {
+        let Some(path) = token.strip_prefix('#').filter(|path| !path.is_empty()) else {
             result.push_str(chunk);
+            continue;
+        };
+        // The original query may have required both paths. Keep one filter
+        // when the two now refer to the same tag, regardless of their order.
+        let mapped = remap(path);
+        let updated = mapped.as_deref().unwrap_or(path);
+        let duplicate = !merged_filters.is_empty()
+            && merged_filters
+                .get_mut(&updated.to_lowercase())
+                .is_some_and(|seen| std::mem::replace(seen, true));
+        if updated.is_empty() || duplicate {
+            removed = true;
+            continue;
         }
+        result.push('#');
+        result.push_str(updated);
+        result.push_str(&chunk[token.len()..]);
     }
     if removed {
         result.truncate(result.trim_end().len());

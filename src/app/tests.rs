@@ -575,7 +575,7 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
         remap_query("#планы\t#планы/май  планы #планы2", &plan, &s.app.catalog),
         "#Дом/сад/Планы\t#Дом/сад/Планы/май  планы #планы2"
     );
-    s.app.confirm_action(&s.ctx, Confirm::MoveTag(plan));
+    s.app.confirm_action(&s.ctx, Confirm::MoveOrMergeTag(plan));
     assert!(s.app.errors.is_empty());
     assert_eq!(s.app.query, "спис  #Дом/сад/Планы/май #важное");
     assert!(s.app.starred_only && s.app.page == Page::Detail);
@@ -631,7 +631,9 @@ fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
     assert!(s.app.confirm.is_none());
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
     drag_to(&mut s, source, parent, false);
-    assert!(matches!(&s.app.confirm, Some(Confirm::MoveTag(plan)) if plan.to()=="работа/блог"));
+    assert!(
+        matches!(&s.app.confirm, Some(Confirm::MoveOrMergeTag(plan)) if plan.to()=="работа/блог")
+    );
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
     s.key(Modifiers::NONE, Key::Escape);
     assert!(s.app.confirm.is_none());
@@ -644,7 +646,7 @@ fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
     assert!(s.app.expanded_tags.contains("работа"));
     s.frame(RawInput::default());
     drag_to(&mut s, parent, pos2(65., 181.), false);
-    assert!(matches!(&s.app.confirm, Some(Confirm::MoveTag(plan)) if plan.to()=="блог"));
+    assert!(matches!(&s.app.confirm, Some(Confirm::MoveOrMergeTag(plan)) if plan.to()=="блог"));
     s.key(Modifiers::NONE, Key::Enter);
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
 }
@@ -701,7 +703,7 @@ fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
     let target = pos2(70., 417.);
     s.event(Event::PointerMoved(target));
     s.event(press(target, false));
-    let Some(Confirm::MoveTag(plan)) = s.app.confirm else {
+    let Some(Confirm::MoveOrMergeTag(plan)) = s.app.confirm else {
         panic!("No drop target")
     };
     assert_eq!(plan.from(), "tag00");
@@ -758,9 +760,9 @@ fn context_menu_renames_a_branch_in_place_without_selecting_or_expanding_it() {
     click_label(&mut s, "Переименовать");
     assert!(s.app.tag_menu.is_none());
     assert!(matches!(&s.app.confirm, Some(Confirm::RenameTag {name, ..}) if name == "блог"));
-    s.event(Event::Text("РАБОТА".into()));
+    s.event(Event::Text("новое/имя".into()));
     s.key(Modifiers::NONE, Key::Enter);
-    assert!(matches!(&s.app.confirm, Some(Confirm::RenameTag {name, ..}) if name == "РАБОТА"));
+    assert!(matches!(&s.app.confirm, Some(Confirm::RenameTag {name, ..}) if name == "новое/имя"));
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
     s.key(Modifiers::NONE, Key::Escape);
     s.frame(RawInput::default());
@@ -829,4 +831,136 @@ fn renaming_then_removing_the_only_subtag_keeps_the_note_visible() {
     assert_eq!(s.app.query, "Пример #работа");
     assert_eq!(s.app.rows[0].body, "Пример #работа");
     assert!(s.app.expanded_tags.is_empty());
+}
+
+#[test]
+fn rename_collision_waits_for_a_separate_confirmation_and_coalesces_filters() {
+    use egui::{pos2, PointerButton::Secondary};
+    let mut s = Session::new();
+    let body = "Пример #блог #Журнал #блог/макеты #Журнал/макеты";
+    let mut db = s.app.db.lock().unwrap();
+    let id = db
+        .insert(&Draft {
+            body: body.into(),
+            tags: vec!["блог".into(), "Журнал".into()],
+            starred: true,
+            ..Default::default()
+        })
+        .unwrap();
+    db.insert(&Draft {
+        body: "Пример #Журнал".into(),
+        starred: true,
+        ..Default::default()
+    })
+    .unwrap();
+    drop(db);
+    s.app.changed();
+    s.app.draft.body = "Мой черновик #блог".into();
+    s.app.query = "Пример #блог #журнал".into();
+    s.app.starred_only = true;
+    s.app.filter_changed();
+    s.app.navigate(Page::Detail);
+    s.frame(RawInput::default());
+    let propose = |s: &mut Session| {
+        click(s, pos2(68., 211.), Secondary);
+        click_label(s, "Переименовать");
+        s.event(Event::Text("ЖУРНАЛ".into()));
+    };
+    propose(&mut s);
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(matches!(&s.app.confirm, Some(Confirm::MoveOrMergeTag(plan))
+        if plan.is_merge() && plan.from() == "блог" && plan.to() == "Журнал" && plan.count() == 1));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.confirm.is_some());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.confirm.is_none());
+    assert_eq!(s.app.query, "Пример #блог #журнал");
+    assert_eq!(s.app.rows[0].body, body);
+    s.frame(RawInput::default());
+
+    propose(&mut s);
+    click_label(&mut s, "Объединить…");
+    assert_eq!(s.app.rows[0].body, body);
+    click_label(&mut s, "Объединить");
+    assert!(s.app.confirm.is_none() && s.app.errors.is_empty());
+    assert!(s.app.starred_only && s.app.page == Page::Detail);
+    assert_eq!(s.app.query, "Пример #Журнал");
+    assert_eq!(s.app.rows.len(), 2);
+    let selected = &s.app.rows[s.app.selected];
+    assert_eq!(selected.id, id);
+    assert_eq!(selected.body, "Пример #Журнал #Журнал/макеты");
+    assert_eq!(selected.tags, ["Журнал", "Журнал/макеты"]);
+    assert_eq!(selected.manual_tags(), ["Журнал"]);
+    assert_eq!(s.app.draft.body, "Мой черновик #блог");
+    assert!(!s.app.catalog.contains_tag("блог"));
+}
+
+#[test]
+fn dragging_into_a_matching_branch_can_be_cancelled_or_merged_once() {
+    use egui::pos2;
+    let mut s = Session::new();
+    let body = "Пример #блог/тексты #работа/блог/тексты #блог/идеи";
+    s.app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: body.into(),
+            tags: vec!["работа/блог/эскизы".into(), "блог/идеи".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    s.app.changed();
+    s.app.toggle_tag("#блог".into());
+    s.frame(RawInput::default());
+    let source = pos2(68., 211.);
+    let target = pos2(68., 248.);
+    drag_to(&mut s, source, target, false);
+    let Some(Confirm::MoveOrMergeTag(plan)) = &s.app.confirm else {
+        panic!("Expected a merge prompt");
+    };
+    assert!(plan.is_merge());
+    assert_eq!(plan.to(), "работа/блог");
+    assert_eq!(
+        remap_query(
+            "#РАБОТА/блог/тексты слово #блог/тексты #блог2 #блог2",
+            plan,
+            &s.app.catalog
+        ),
+        "#РАБОТА/блог/тексты слово #блог2 #блог2"
+    );
+    click_label(&mut s, "Отмена");
+    assert_eq!(s.app.query, "#блог");
+    assert_eq!(s.app.rows[0].body, body);
+    assert!(s.app.confirm.is_none());
+    drag_to(&mut s, source, target, false);
+    s.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(s.app.rows[0].body, body);
+    click_label(&mut s, "Объединить");
+    assert!(s.app.confirm.is_none() && s.app.errors.is_empty());
+    assert_eq!(s.app.query, "#работа/блог");
+    assert!(s.app.expanded_tags.contains("работа"));
+    assert_eq!(
+        s.app.rows[0].body,
+        "Пример #работа/блог/тексты #работа/блог/идеи"
+    );
+    assert_eq!(
+        s.app.rows[0].manual_tags(),
+        ["работа/блог/эскизы", "работа/блог/идеи"]
+    );
+    assert_eq!(s.app.rows[0].tags.len(), 3);
+    assert_eq!(s.app.catalog.tags.len(), 5);
+    assert!(s.app.catalog.tags.iter().all(|(_, count)| *count == 1));
+}
+
+#[test]
+fn changing_only_the_case_does_not_ask_to_merge() {
+    use egui::{pos2, PointerButton::Secondary};
+    let mut s = tag_session();
+    click(&mut s, pos2(68., 211.), Secondary);
+    click_label(&mut s, "Переименовать");
+    s.event(Event::Text("Блог".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.confirm.is_none() && s.app.errors.is_empty());
+    assert_eq!(s.app.rows[0].body, "Пример #Блог/макеты #работа");
 }

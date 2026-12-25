@@ -1,6 +1,9 @@
 //! Extract and relocate hashtags in source Markdown without reformatting it.
 use pulldown_cmark::{Event, Parser, Tag};
-use std::{collections::HashSet, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 /// The remaining suffix of a deeper tag stays together as the final segment.
 /// This bounds prefix expansion without truncating saved or searchable paths.
@@ -46,19 +49,68 @@ pub fn rewrite(text: &str, remap: impl Fn(&str) -> Option<String>) -> String {
     if !text.contains('#') {
         return text.to_owned();
     }
+    render(text, remap, false)
+}
+
+/// Keep only the first spelling of each destination actually mapped in this
+/// note. An existing destination may occur before its source. Discover those
+/// paths first without retaining a separate edit for every repeated hashtag.
+pub(crate) fn merge(text: &str, remap: impl Fn(&str) -> Option<String>) -> String {
+    if !text.contains('#') {
+        return text.to_owned();
+    }
+    let mut changes = HashMap::new();
+    let mut seen = HashMap::new();
+    for span in occurrences(text) {
+        let original = &text[span];
+        if let Some(target) = remap(original) {
+            seen.insert(target.to_lowercase(), false);
+            changes.insert(original, target);
+        }
+    }
+    if changes.is_empty() {
+        return text.to_owned();
+    }
+    render(
+        text,
+        |original| {
+            let replacement = changes.get(original);
+            let key = replacement.map_or(original, String::as_str).to_lowercase();
+            if seen
+                .get_mut(&key)
+                .is_some_and(|flag| std::mem::replace(flag, true))
+            {
+                Some(String::new())
+            } else {
+                replacement.cloned()
+            }
+        },
+        true,
+    )
+}
+
+fn render(text: &str, mut remap: impl FnMut(&str) -> Option<String>, merge_list: bool) -> String {
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;
+    let mut last_end = 0;
     for span in occurrences(text) {
-        let Some(replacement) = remap(&text[span.clone()]) else {
-            continue;
-        };
+        let tag = &text[span.clone()];
+        let replacement = remap(tag);
+        let name = replacement.as_deref().unwrap_or(tag);
         output.push_str(&text[copied..span.start - 1]);
         copied = span.end;
-        if replacement.is_empty() {
-            copied += remove_separator(&mut output, &text[copied..]);
-        } else {
+        if !name.is_empty() {
             output.push('#');
-            output.push_str(&replacement);
+            output.push_str(name);
+            last_end = output.len();
+        } else if merge_list
+            && last_end != 0
+            && matches!(output.get(last_end..), Some("," | ", " | ";" | "; "))
+        {
+            // Remove a list separator only between adjacent recognized tags.
+            output.truncate(last_end);
+        } else {
+            copied += remove_separator(&mut output, &text[copied..]);
         }
     }
     output.push_str(&text[copied..]);
@@ -316,6 +368,82 @@ C# C#sharp ##метка слово#нет \#экранирован #_ #-
         assert_eq!(
             demote("#дом #план `#дом`", |tag| tag == "дом"),
             "дом #план `#дом`"
+        );
+    }
+
+    fn merge_branches(text: &str) -> String {
+        merge(text, |tag| {
+            let (root, suffix) = tag.split_once('/').unwrap_or((tag, ""));
+            if root.to_lowercase() != "старый" {
+                return None;
+            }
+            Some(if suffix.is_empty() {
+                "Новый".into()
+            } else {
+                format!("Новый/{suffix}")
+            })
+        })
+    }
+
+    #[test]
+    fn merge_keeps_first_destination_and_cleans_only_list_delimiters() {
+        assert_eq!(merge_branches("#старый, #новый"), "#Новый");
+        assert_eq!(
+            merge_branches("Темы: #НОВЫЙ, #старый; #новый!"),
+            "Темы: #НОВЫЙ!"
+        );
+        assert_eq!(
+            merge_branches("#Старый,#новый, #другой, #СТАРЫЙ."),
+            "#Новый, #другой."
+        );
+        assert_eq!(
+            merge_branches("#старый, текст #новый, далее"),
+            "#Новый, текст, далее"
+        );
+        assert_eq!(
+            merge_branches("#старый, #новый, #новый путь"),
+            "#Новый путь"
+        );
+    }
+
+    #[test]
+    fn merge_only_deduplicates_affected_paths() {
+        let original = concat!(
+            "#НОВЫЙ/Дом #новый/ДОМ #старый/дом #СТАРЫЙ/Дом ",
+            "#старый/Код #Старый/код #Новый/Фото #новый/Фото ",
+            "#Новый #Новый #остался #остался"
+        );
+        assert_eq!(
+            merge_branches(original),
+            "#НОВЫЙ/Дом #Новый/Код #Новый/Фото #новый/Фото #Новый #Новый #остался #остался"
+        );
+        let untouched = "#Новый, #Новый #новый/Дом #новый/Дом #старый-друг";
+        assert_eq!(merge_branches(untouched), untouched);
+    }
+
+    #[test]
+    fn merging_into_an_ancestor_remaps_each_original_only_once() {
+        let result = merge("#a/a #a/a/a #a #a/a/a/a #a/a/a #a/a", |tag| {
+            tag.strip_prefix("a/").map(str::to_owned)
+        });
+        assert_eq!(result, "#a #a/a #a/a/a");
+    }
+
+    #[test]
+    fn merge_passes_over_protected_content_and_preserves_line_breaks() {
+        let protected = concat!(
+            r"`#старый` \#новый [#старый](#новый) https://example.org/#старый",
+            "\r\n~~~\r\n#старый, #новый\r\n~~~\r\n"
+        );
+        let text = format!("{protected}#старый  \r\n#новый #текст\t#новый\t✓\r\n");
+        assert_eq!(
+            merge_branches(&text),
+            format!("{protected}#Новый  \r\n#текст\t\t✓\r\n")
+        );
+        // Ordinary rewrites retain their original behavior, including repeats.
+        assert_eq!(
+            rewrite("#старый, #новый", |_| Some("новый".into())),
+            "#новый, #новый"
         );
     }
 
