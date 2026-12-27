@@ -154,13 +154,14 @@ pub fn compose(app: &mut App, ctx: &Context) {
             let height = ui.available_height();
             border(colors).show(ui, |ui| {
                 ui.set_min_height(height - 27.);
-                let (draft, tags, original_files) = match &mut app.edit {
+                let (draft, tags, original_files, previous) = match &mut app.edit {
                     Some(edit) => (
                         &mut edit.draft,
                         &mut edit.tags,
                         edit.original.files.as_slice(),
+                        Some(edit.original.body.as_str()),
                     ),
-                    None => (&mut app.draft, &mut app.draft_tags, &[][..]),
+                    None => (&mut app.draft, &mut app.draft_tags, &[][..], None),
                 };
                 let files_height = if draft.files.is_empty() {
                     0.
@@ -184,10 +185,14 @@ pub fn compose(app: &mut App, ctx: &Context) {
                             ui,
                             body_id,
                             &mut draft.body,
-                            text_height,
-                            FontId::monospace(14.),
-                            "Введите текст или вставьте скриншот, код, файлы…",
                             &app.catalog.tags,
+                            suggest::Body {
+                                height: text_height,
+                                font: FontId::monospace(14.),
+                                hint: "Введите текст или вставьте скриншот, код, файлы…",
+                                previous,
+                                auto: !editing && !app.disable_schedule,
+                            },
                         );
                         if response.changed() && draft.body.is_empty() && !editing {
                             app.disable_schedule = false;

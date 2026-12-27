@@ -23,6 +23,8 @@ struct ReminderKey {
     occurrence: i64,
 }
 
+// Use the original @due in the identity even when several occurrences
+// have passed. That also keeps the delivery mark portable across renames.
 fn timed(tasks: Vec<Task>) -> impl Iterator<Item = (Task, ReminderKey)> {
     let mut counts = HashMap::new();
     tasks.into_iter().filter_map(move |task| {
@@ -43,9 +45,36 @@ fn timed(tasks: Vec<Task>) -> impl Iterator<Item = (Task, ReminderKey)> {
     })
 }
 
-// A rename should not re-alert an overdue task. Match unchanged tasks by key,
-// then transfer one unambiguous rename with unchanged time in the edit transaction.
-// When several tasks are replaced at once, prefer notifying over silently losing one.
+// After a long pause, emit just the latest elapsed occurrence. Before
+// today's clock time the last elapsed date may be on a previous day.
+fn last_due(task: &Task, anchor: NaiveDateTime, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    if task.done || anchor > now {
+        return None;
+    }
+    let Some(repeat) = task.repeat else {
+        return Some(anchor);
+    };
+    let through = if now.time() < anchor.time() {
+        now.date().pred_opt()?
+    } else {
+        now.date()
+    };
+    Some(
+        repeat
+            .latest(anchor.date(), through)?
+            .and_time(anchor.time()),
+    )
+}
+
+fn has_last_due(tx: &Transaction<'_>) -> Result<bool> {
+    Ok(tx
+        .prepare_cached("SELECT 1 FROM pragma_table_info('task_reminders') WHERE name='last_due'")?
+        .exists([])?)
+}
+
+// A rename or stopping a series on an already delivered day should not
+// re-alert the user. Match unchanged tasks by key and transfer only when
+// the edit is unambiguous.
 pub(super) fn transfer_claim(tx: &Transaction<'_>, id: i64, body: &str) -> Result<()> {
     if !body.contains("@due(")
         || !tx
@@ -77,11 +106,30 @@ pub(super) fn transfer_claim(tx: &Transaction<'_>, id: i64, body: &str) -> Resul
     }
     let mut renamed = before.difference(&after).zip(after.difference(&before));
     if let Some((old, new)) = renamed.next() {
-        if old.due == new.due && renamed.next().is_none() {
+        if renamed.next().is_some() {
+            return Ok(());
+        }
+        if old.due == new.due {
             tx.execute(
                 "UPDATE OR IGNORE task_reminders SET title_key=?, occurrence=?
                  WHERE entry_id=? AND due=? AND title_key=? AND occurrence=?",
                 params![
+                    new.title_key,
+                    new.occurrence,
+                    id,
+                    old.due.to_string(),
+                    old.title_key,
+                    old.occurrence
+                ],
+            )?;
+        } else if previous.contains("@repeat(") && has_last_due(tx)? {
+            // The one-off task now uses the visible occurrence as its anchor.
+            // Never carry a claim forward to a different or future deadline.
+            tx.execute(
+                "UPDATE OR IGNORE task_reminders SET due=?1,title_key=?2,occurrence=?3
+                 WHERE entry_id=?4 AND due=?5 AND title_key=?6 AND occurrence=?7 AND last_due=?1",
+                params![
+                    new.due.to_string(),
                     new.title_key,
                     new.occurrence,
                     id,
@@ -108,24 +156,33 @@ impl Store {
                 due TEXT NOT NULL,
                 title_key INTEGER NOT NULL,
                 occurrence INTEGER NOT NULL,
+                last_due TEXT,
                 PRIMARY KEY (entry_id, due, title_key, occurrence)
              ) WITHOUT ROWID;",
         )?;
+        // Old rows implicitly represent the first (one-off) occurrence.
+        // Keep only one delivery mark per anchor, regardless of elapsed days.
+        if !has_last_due(&tx)? {
+            tx.execute_batch("ALTER TABLE task_reminders ADD COLUMN last_due TEXT")?;
+        }
         let mut claim = tx.prepare(
-            "INSERT INTO task_reminders(entry_id, due, title_key, occurrence)
-             VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO task_reminders(entry_id, due, title_key, occurrence, last_due)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET last_due=excluded.last_due
+             WHERE COALESCE(last_due, due) < excluded.last_due",
         )?;
         let mut messages = Vec::new();
         for (task, key) in timed(Self::read_tasks(&tx)?) {
-            let due = key.due;
-            if task.done
-                || due > now
-                || claim.execute(params![
-                    task.entry_id,
-                    due.to_string(),
-                    key.title_key,
-                    key.occurrence
-                ])? == 0
+            let Some(due) = last_due(&task, key.due, now) else {
+                continue;
+            };
+            if claim.execute(params![
+                task.entry_id,
+                key.due.to_string(),
+                key.title_key,
+                key.occurrence,
+                due.to_string()
+            ])? == 0
             {
                 continue;
             }
@@ -278,6 +335,115 @@ mod tests {
         assert_eq!(tasks[0].title, "Сверить цифры");
         assert_eq!(tasks[1].title, "Отправить в чат");
         assert!(reopened.take_due_reminders(now())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unchecked_repeats_notify_once_per_day_and_catch_up_only_the_latest() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let body = concat!(
+            "- [ ] Статус по проекту @due(2026-12-28T16:30) @repeat(mo,we,fr) @p1\n",
+            "- [x] Остановлена @due(2026-12-28T16:30) @repeat(mo,we,fr)\n",
+            "- [ ] Без времени @due(2026-12-28) @repeat(mo,we,fr)"
+        );
+        store.insert(&Draft {
+            body: body.into(),
+            ..Default::default()
+        })?;
+        let first = "2026-12-28T16:30:00".parse::<NaiveDateTime>()?;
+        let minute = chrono::TimeDelta::minutes(1);
+        assert!(store.take_due_reminders(first - minute)?.is_empty());
+        assert_eq!(
+            store.take_due_reminders(first)?,
+            ["16:30 · Статус по проекту"]
+        );
+        assert!(store.take_due_reminders(first + minute)?.is_empty());
+        drop(store);
+
+        let mut store = Store::open(root.path())?;
+        let monday = "2027-01-11T16:30:00".parse::<NaiveDateTime>()?;
+        // Until 16:30 on Monday, the last missed instance is Friday's.
+        assert_eq!(
+            store.take_due_reminders(monday - minute)?,
+            ["08.01.2027 16:30 · Статус по проекту"]
+        );
+        assert_eq!(
+            store.take_due_reminders(monday)?,
+            ["16:30 · Статус по проекту"]
+        );
+        assert!(store.take_due_reminders(monday - minute)?.is_empty());
+        assert_eq!(store.search("", false, 1)?[0].body, body);
+        let count: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM task_reminders", [], |row| row.get(0))?;
+        assert_eq!(count, 1);
+
+        let task = store.tasks()?.remove(0);
+        let mut draft = TaskDraft::from(&task);
+        draft.title = "Статус".into();
+        store.edit_task(&task, &draft)?;
+        assert!(store.take_due_reminders(monday + minute)?.is_empty());
+        let wed = monday + chrono::TimeDelta::days(2);
+        let task = store.tasks()?.remove(0);
+        assert_eq!(
+            store.set_task_done_on(&task, true, monday.date())?,
+            Some(wed.date())
+        );
+        assert!(store.take_due_reminders(wed - minute)?.is_empty());
+        assert_eq!(store.take_due_reminders(wed)?, ["16:30 · Статус"]);
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_on_a_delivered_occurrence_keeps_it_silent() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        store.insert(&Draft {
+            body: "- [ ] Статус @due(2026-12-28T16:30) @repeat(mo,we,fr)".into(),
+            ..Default::default()
+        })?;
+        let last = "2026-12-30T16:30:00".parse::<NaiveDateTime>()?;
+        assert_eq!(store.take_due_reminders(last)?.len(), 1);
+        let task = store.tasks()?.remove(0);
+        let mut draft = TaskDraft::from(&task);
+        draft.repeat = None;
+        draft.due = Some(last.date());
+        store.edit_task(&task, &draft)?;
+        assert!(store
+            .take_due_reminders(last + chrono::TimeDelta::days(7))?
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn existing_delivery_marks_upgrade_without_replaying_old_reminders() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let id = store.insert(&Draft {
+            body: "- [ ] Отчёт @due(2026-04-04T09:30)".into(),
+            ..Default::default()
+        })?;
+        store.db.execute_batch(
+            "CREATE TABLE task_reminders (
+                entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                due TEXT NOT NULL, title_key INTEGER NOT NULL, occurrence INTEGER NOT NULL,
+                PRIMARY KEY (entry_id, due, title_key, occurrence)
+             ) WITHOUT ROWID;",
+        )?;
+        store.db.execute(
+            "INSERT INTO task_reminders VALUES (?, ?, ?, 1)",
+            params![id, now().to_string(), title_key("Отчёт")],
+        )?;
+        assert!(store.take_due_reminders(now())?.is_empty());
+        let task = store.tasks()?.remove(0);
+        let mut draft = TaskDraft::from(&task);
+        draft.repeat = Some(crate::recurrence::Repeat::Weekly(127));
+        store.edit_task(&task, &draft)?;
+        assert!(store.take_due_reminders(now())?.is_empty());
+        let tomorrow = now() + chrono::TimeDelta::days(1);
+        assert_eq!(store.take_due_reminders(tomorrow)?, ["09:30 · Отчёт"]);
+        assert!(store.take_due_reminders(tomorrow)?.is_empty());
         Ok(())
     }
 

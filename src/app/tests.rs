@@ -1566,3 +1566,86 @@ fn note_and_task_list_share_completion_and_cancel_pending_alarms() {
     assert_eq!(s.app.tasks.open_count(), 1);
     assert!(s.app.next_reminder.is_some());
 }
+
+#[test]
+fn recurring_task_highlights_the_phrase_and_weekdays_can_be_changed_by_clicking() {
+    use stash::recurrence::Repeat;
+    let mut s = Session::new();
+    click_label(&mut s, "Задачи");
+    s.key(CTRL, Key::N);
+    s.frame(Default::default());
+    let schedule = "каждый понедельник среду и пятницу в 16:30";
+    let text = format!("{schedule} Статус по проекту");
+    let output = s.event(Event::Paste(text.clone()));
+    let job = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(&t.galley.job),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(&text[job.sections[0].byte_range.clone()], schedule);
+    assert!(job.sections[0].format.underline.width > 0.);
+    assert_eq!(job.sections[1].format.underline.width, 0.);
+    s.frame(Default::default());
+    click_label(&mut s, "Ср");
+    s.frame(Default::default());
+    click_label(&mut s, "P2");
+    s.key(Modifiers::NONE, Key::Enter);
+    let tasks = s.app.db.lock().unwrap().tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let t = &tasks[0];
+    assert_eq!(t.title, "Статус по проекту");
+    assert_eq!(t.priority, 2);
+    assert_eq!(t.repeat, Some(Repeat::Weekly(0b10001)));
+    assert_eq!(t.time, chrono::NaiveTime::from_hms_opt(16, 30, 0));
+    let next = t.repeat.unwrap().after(t.due.unwrap()).unwrap();
+    s.app.toggle_task(t);
+    let tasks = s.app.db.lock().unwrap().tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].due, Some(next));
+    assert!(!tasks[0].done);
+    assert_eq!(
+        s.app.next_reminder,
+        Some(next.and_hms_opt(16, 30, 0).unwrap())
+    );
+    assert!(s.app.errors.is_empty());
+}
+
+#[test]
+fn pending_series_rearms_at_the_next_clock_time_after_a_weekend_and_after_reload() {
+    use chrono::{NaiveDateTime, TimeDelta};
+    let mut s = Session::new();
+    let mon = "2026-12-28T16:30:00".parse::<NaiveDateTime>().unwrap();
+    let wed = mon + TimeDelta::days(2);
+    let fri = mon + TimeDelta::days(4);
+    let next = mon + TimeDelta::days(7);
+    s.app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: "- [ ] Статус по проекту @due(2026-12-28T16:30) @repeat(mo,we,fr)".into(),
+            ..Draft::default()
+        })
+        .unwrap();
+    s.app.changed();
+    assert_eq!(s.app.next_reminder, Some(mon));
+    s.app.poll_reminders(&s.ctx, mon);
+    assert_eq!(s.app.next_reminder, Some(wed));
+    assert_eq!(s.app.reminders.len(), 1);
+    s.app.changed();
+    s.app.poll_reminders(&s.ctx, wed - TimeDelta::seconds(1));
+    assert_eq!(s.app.next_reminder, Some(wed));
+    assert_eq!(s.app.reminders.len(), 1);
+    s.app.poll_reminders(&s.ctx, wed);
+    assert_eq!(s.app.next_reminder, Some(fri));
+    assert_eq!(s.app.reminders.len(), 2);
+    s.app.poll_reminders(&s.ctx, fri + TimeDelta::days(1));
+    assert_eq!(s.app.next_reminder, Some(next));
+    assert_eq!(s.app.reminders.len(), 3);
+    s.app.poll_reminders(&s.ctx, next);
+    assert_eq!(s.app.reminders.len(), 4);
+    assert_eq!(s.app.next_reminder, Some(next + TimeDelta::days(2)));
+}

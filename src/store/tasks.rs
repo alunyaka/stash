@@ -1,7 +1,7 @@
-//! Markdown is the single source of truth. The due date, priority and tags travel
-//! with their checkbox line even when a note is rearranged in the text editor.
+//! Markdown is the single source of truth. The date, recurrence, priority and
+//! tags travel with their checkbox when a note is rearranged in the text editor.
 use super::{tag_icons, Draft, Store, TagIndex};
-use crate::tags;
+use crate::{recurrence::Repeat, tags};
 use anyhow::{ensure, Context, Result};
 use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use pulldown_cmark::{Event, Options, Parser};
@@ -21,6 +21,7 @@ pub struct Task {
     pub done: bool,
     pub due: Option<NaiveDate>,
     pub time: Option<NaiveTime>,
+    pub repeat: Option<Repeat>,
     pub priority: u8,
 }
 
@@ -36,6 +37,7 @@ pub struct TaskDraft {
     pub tags: Vec<String>,
     pub due: Option<NaiveDate>,
     pub time: Option<NaiveTime>,
+    pub repeat: Option<Repeat>,
     pub priority: u8,
 }
 
@@ -46,6 +48,7 @@ impl Default for TaskDraft {
             tags: Vec::new(),
             due: None,
             time: None,
+            repeat: None,
             priority: 4,
         }
     }
@@ -58,6 +61,7 @@ impl From<&Task> for TaskDraft {
             tags: task.tags.clone(),
             due: task.due,
             time: task.time,
+            repeat: task.repeat,
             priority: task.priority,
         }
     }
@@ -68,6 +72,7 @@ struct Suffix {
     range: Option<Range<usize>>,
     due: Option<NaiveDate>,
     time: Option<NaiveTime>,
+    repeat: Option<Repeat>,
     priority: Option<u8>,
 }
 
@@ -91,7 +96,7 @@ fn metadata(source: &str) -> Suffix {
     let line = source.trim_end();
     let mut start = line.len();
     let mut result = Suffix::default();
-    for word in line.split_whitespace().rev().take(2) {
+    for word in line.split_whitespace().rev().take(3) {
         if let Some(value) = word.strip_prefix("@due(").and_then(|s| s.strip_suffix(')')) {
             let Some((day, time)) = parse_due(value) else {
                 break;
@@ -101,6 +106,13 @@ fn metadata(source: &str) -> Suffix {
             }
             result.due = Some(day);
             result.time = time;
+        } else if let Some(raw) = word.strip_prefix("@repeat(") {
+            let Some(rule) = raw.strip_suffix(')').and_then(|v| v.parse().ok()) else {
+                return Suffix::default();
+            };
+            if result.repeat.replace(rule).is_some() {
+                return Suffix::default();
+            }
         } else if let [b'@', b'p', digit @ b'1'..=b'4'] = word.as_bytes() {
             if result.priority.is_some() {
                 break;
@@ -110,6 +122,13 @@ fn metadata(source: &str) -> Suffix {
             break;
         }
         start = line[..start].trim_end().len() - word.len();
+    }
+    // A broken rule must stay visible for correction. In particular, never
+    // silently downgrade a mismatched recurrence to a one-off reminder.
+    if let Some(repeat) = result.repeat {
+        if !result.due.is_some_and(|date| repeat.matches(date)) {
+            return Suffix::default();
+        }
     }
     result.range = (start < line.len()).then(|| {
         let before = &line[..start];
@@ -206,6 +225,7 @@ pub fn parse(entry_id: i64, body: &str, manual: &[String]) -> Vec<Task> {
             done,
             due: suffix.due,
             time: suffix.time,
+            repeat: suffix.repeat,
             priority: suffix.priority.unwrap_or(4),
         });
     }
@@ -295,6 +315,13 @@ impl TaskDraft {
             }
             line.push(')');
         }
+        if let Some(repeat) = self.repeat {
+            ensure!(
+                self.due.is_some_and(|date| repeat.matches(date)),
+                "Выберите дату, которая соответствует повтору"
+            );
+            line.push_str(&format!(" @repeat({repeat})"));
+        }
         if self.priority < 4 {
             line.push_str(&format!(" @p{}", self.priority));
         }
@@ -341,13 +368,40 @@ impl Store {
     }
 
     pub fn set_task_done(&mut self, task: &Task, done: bool) -> Result<()> {
+        self.set_task_done_on(task, done, chrono::Local::now().date_naive())?;
+        Ok(())
+    }
+
+    /// Keep a recurring item open and move just its ISO date to the next
+    /// occurrence. Early completion skips the selected instance, and late
+    /// completion skips missed days without creating copies of the task.
+    pub fn set_task_done_on(
+        &mut self,
+        task: &Task,
+        done: bool,
+        today: NaiveDate,
+    ) -> Result<Option<NaiveDate>> {
+        let mut next = None;
         self.patch_task(task, |current| {
             let mut line = current.source.clone();
-            if current.done != done {
+            if current.done == done {
+                return Ok(line);
+            }
+            if let (true, Some(rule), Some(day)) = (done, current.repeat, current.due) {
+                let date = rule
+                    .after(day.max(today))
+                    .context("Не удалось определить следующую дату повтора")?;
+                // The validated metadata is a suffix. Ignore literal @due
+                // examples in the title and preserve spacing and token order.
+                let start = line.rfind("@due(").context("Не найден срок задачи")? + "@due(".len();
+                line.replace_range(start..start + 10, &date.to_string());
+                next = Some(date);
+            } else {
                 line.replace_range(1..2, if done { "x" } else { " " });
             }
             Ok(line)
-        })
+        })?;
+        Ok(next)
     }
 
     pub fn edit_task(&mut self, task: &Task, draft: &TaskDraft) -> Result<()> {
@@ -452,6 +506,11 @@ mod tests {
             "@due(2027-02-04T1:05)",
             "@due(2027-2-4)",
             "foo@due(2027-09-10)",
+            "@repeat(mo,we,fr)",
+            "@due(2026-12-28T16:30) @repeat(mo,xx)",
+            "@repeat(invalid) @due(2026-12-28T16:30)",
+            "@due(2026-12-28T16:30) @repeat(tu) @p1",
+            "@due(2026-12-28T16:30) @repeat(mo) @repeat(we)",
         ] {
             let tasks = parse(1, &format!("- [ ] {text}"), &[]);
             assert_eq!(tasks[0].title, text);
@@ -576,6 +635,89 @@ mod tests {
         store.delete(id)?;
         assert!(store.set_task_done(&task, true).is_err());
         assert!(store.tasks()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recurring_completion_moves_only_the_due_date_and_skips_missed_days() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let body = concat!(
+            "# Релиз\r\n\r\n",
+            "- [ ] План #работа\r\n",
+            "  - [ ] Статус по проекту #команда \x60@due(2026-12-28)\x60 @p1  ",
+            "@repeat(mo,we,fr) @due(2026-12-28T16:30)  \r\n",
+            "- [x] Согласовано"
+        );
+        store.insert(&Draft {
+            body: body.into(),
+            ..Default::default()
+        })?;
+        let task = store.tasks()?.remove(1);
+        assert_eq!(task.repeat, Some(Repeat::Weekly(0b10101)));
+        assert_eq!(task.tags, ["команда"]);
+        assert_eq!(task.priority, 1);
+        assert_eq!(
+            &body[task.metadata_range().unwrap()],
+            " @p1  @repeat(mo,we,fr) @due(2026-12-28T16:30)"
+        );
+        // Checked early on Sunday, so the next occurrence is Wednesday.
+        let early = "2026-12-27".parse()?;
+        assert_eq!(
+            store.set_task_done_on(&task, true, early)?,
+            Some("2026-12-30".parse()?)
+        );
+        assert!(store.set_task_done_on(&task, true, early).is_err());
+        let next = store.tasks()?.remove(1);
+        assert!(!next.done);
+        let late = "2027-01-08".parse()?;
+        assert_eq!(
+            store.set_task_done_on(&next, true, late)?,
+            Some("2027-01-11".parse()?)
+        );
+        let entry = store.search("#команда", false, 1)?.remove(0);
+        assert_eq!(entry.body, body.replace("2026-12-28T", "2027-01-11T"));
+        assert_eq!(store.tasks()?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn create_edit_and_stop_an_untimed_monthly_repeat() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let mut draft = TaskDraft {
+            title: "Отчёт".into(),
+            repeat: Some(Repeat::Monthly(31)),
+            priority: 2,
+            ..Default::default()
+        };
+        assert!(store.create_task(&draft).is_err());
+        draft.due = Some("2028-01-30".parse()?);
+        assert!(store.create_task(&draft).is_err());
+        let jan = "2028-01-31".parse()?;
+        draft.due = Some(jan);
+        store.create_task(&draft)?;
+        let task = store.tasks()?.remove(0);
+        assert_eq!(
+            task.source,
+            "[ ] Отчёт @due(2028-01-31) @repeat(monthly:31) @p2"
+        );
+        assert_eq!(TaskDraft::from(&task), draft);
+        let feb = "2028-02-29".parse()?;
+        assert_eq!(store.set_task_done_on(&task, true, jan)?, Some(feb));
+        let task = store.tasks()?.remove(0);
+        assert_eq!(
+            store.set_task_done_on(&task, true, feb)?,
+            Some("2028-03-31".parse()?)
+        );
+        let task = store.tasks()?.remove(0);
+        draft = TaskDraft::from(&task);
+        draft.repeat = None;
+        store.edit_task(&task, &draft)?;
+        let task = store.tasks()?.remove(0);
+        assert_eq!(task.source, "[ ] Отчёт @due(2028-03-31) @p2");
+        store.set_task_done(&task, true)?;
+        assert!(store.tasks()?[0].done);
         Ok(())
     }
 

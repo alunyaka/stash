@@ -314,11 +314,11 @@ impl Block<'_> {
 }
 
 fn deadline(ui: &mut Ui, task: &Task, colors: &Palette) {
-    let Some(due) = task.due else {
-        return;
-    };
     let now = chrono::Local::now();
     let today = now.date_naive();
+    let Some(due) = super::tasks::visible_due(task, today) else {
+        return;
+    };
     let color = if task.done {
         colors.muted
     } else if due < today || (due == today && task.time.is_some_and(|time| time < now.time())) {
@@ -333,6 +333,13 @@ fn deadline(ui: &mut Ui, task: &Task, colors: &Palette) {
     let mut label = format!("{calendar}  {date}");
     if let Some(time) = task.time {
         label.push_str(&format!(", {}", time.format("%H:%M")));
+    }
+    if let Some(rule) = task.repeat {
+        label.push_str(&format!(
+            "    {}  {}",
+            egui_phosphor::regular::REPEAT,
+            rule.label()
+        ));
     }
     ui.label(RichText::new(label).size(12.5).color(color));
 }
@@ -371,6 +378,8 @@ fn checkbox(ui: &Ui, center: Pos2, task: &Task, colors: &Palette) -> bool {
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(if task.done {
             "Вернуть в работу"
+        } else if task.repeat.is_some() {
+            "Выполнить и перенести на следующую дату"
         } else {
             "Выполнить задачу"
         })

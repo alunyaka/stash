@@ -14,6 +14,7 @@ mod tag_svg;
 mod tag_tree;
 mod task_date;
 pub(crate) mod task_input;
+mod task_repeat;
 mod tasks;
 mod theme;
 mod thumbnails;

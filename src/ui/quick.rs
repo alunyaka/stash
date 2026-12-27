@@ -197,10 +197,14 @@ impl Quick {
                             ui,
                             Id::new("quick-body"),
                             &mut self.draft.body,
-                            h,
-                            FontId::proportional(18.),
-                            "Текст, #тег или скриншот…",
                             tags,
+                            suggest::Body {
+                                height: h,
+                                font: FontId::proportional(18.),
+                                hint: "Текст, #тег или скриншот…",
+                                previous: None,
+                                auto: !self.task_disabled,
+                            },
                         );
                         if response.changed() {
                             if self.draft.body.is_empty() {
@@ -322,6 +326,67 @@ mod tests {
         assert!(entry.body.ends_with("T10:00)"));
     }
 
+    fn quick_frame(
+        ctx: &Context,
+        quick: &mut Quick,
+        store: &mut Store,
+        events: Vec<Event>,
+    ) -> FullOutput {
+        ctx.run(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(620., 262.))),
+                ..Default::default()
+            },
+            |ctx| {
+                quick.draw(ctx, store, &[]);
+            },
+        )
+    }
+
+    #[test]
+    fn quick_typing_marks_the_current_schedule_and_saves_the_recurrence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick {
+            visible: true,
+            ..Default::default()
+        };
+        let schedule = "каждый понедельник среду и пятницу в 16:30";
+        let input = format!("{schedule} Статус по проекту");
+        ctx.memory_mut(|m| m.request_focus(Id::new("quick-body")));
+        let mut frame = |events| quick_frame(&ctx, &mut quick, &mut store, events);
+        frame(vec![]);
+        let output = frame(vec![Event::Text(input.clone())]);
+        let job = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(label) if label.galley.text() == input => Some(&label.galley.job),
+                _ => None,
+            })
+            .expect("same-frame schedule preview in the actual field");
+        assert_eq!(job.sections.len(), 2);
+        let marked = &job.sections[0];
+        let title = &job.sections[1];
+        assert_eq!(&input[marked.byte_range.clone()], schedule);
+        assert_eq!(&input[title.byte_range.clone()], " Статус по проекту");
+        assert!(marked.format.underline.width > 0.);
+        assert_ne!(marked.format.background, title.format.background);
+        assert_eq!(marked.format.font_id, title.format.font_id);
+        let output = frame(vec![]);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(label) if label.galley.text().contains("Пн, Ср, Пт 16:30")
+                && label.visual_bounding_rect().right() < 450.)));
+        assert_eq!(quick.draft.body, input);
+        assert!(quick.save(&mut store, &ctx));
+        let body = &store.search("", false, 1).unwrap()[0].body;
+        assert!(body.starts_with("- [ ] Статус по проекту @due("));
+        assert!(body.ends_with("T16:30) @repeat(mo,we,fr)"));
+    }
+
     #[test]
     fn clicking_the_deadline_keeps_a_plain_note() {
         let tmp = tempfile::tempdir().unwrap();
@@ -334,18 +399,7 @@ mod tests {
             ..Default::default()
         };
         quick.draft.body = text.into();
-        let mut frame = |events| {
-            ctx.run(
-                RawInput {
-                    events,
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(620., 262.))),
-                    ..Default::default()
-                },
-                |ctx| {
-                    quick.draw(ctx, &mut store, &[]);
-                },
-            )
-        };
+        let mut frame = |events| quick_frame(&ctx, &mut quick, &mut store, events);
         let output = frame(vec![]);
         let pos = output
             .shapes
@@ -364,7 +418,10 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         frame(vec![Event::PointerMoved(pos), button(true)]);
-        frame(vec![button(false)]);
+        let plain = frame(vec![button(false)]);
+        assert!(plain.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(label) if label.galley.text() == text
+                && label.galley.job.sections.iter().all(|s| s.format.underline.width == 0.))));
         frame(vec![Event::Key {
             key: Key::Enter,
             physical_key: None,

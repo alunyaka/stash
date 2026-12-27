@@ -294,23 +294,35 @@ pub(super) fn field(
     out.response
 }
 
+pub(super) struct Body<'a> {
+    pub height: f32,
+    pub font: FontId,
+    pub hint: &'a str,
+    pub previous: Option<&'a str>,
+    pub auto: bool,
+}
+
 pub(super) fn body(
     ui: &mut Ui,
     id: Id,
     text: &mut String,
-    height: f32,
-    font: FontId,
-    hint: &str,
     tags: &[(String, usize)],
+    options: Body<'_>,
 ) -> Response {
     field(ui, id, text, true, tags, |ui, buffer| {
+        let now = chrono::Local::now().naive_local();
+        let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
+            let spans = task_input::spans(text, options.previous, options.auto, now);
+            task_input::highlight(ui, text, wrap_width, options.font.clone(), &spans)
+        };
         TextEdit::multiline(buffer)
             .id(id)
-            .font(font)
+            .font(options.font.clone())
+            .layouter(&mut layouter)
             .frame(false)
-            .min_size(vec2(ui.available_width(), height))
+            .min_size(vec2(ui.available_width(), options.height))
             .desired_rows(3)
-            .hint_text(RichText::new(hint).color(palette(ui.ctx()).muted))
+            .hint_text(RichText::new(options.hint).color(palette(ui.ctx()).muted))
             .desired_width(f32::INFINITY)
             .show(ui)
     })
@@ -386,7 +398,19 @@ mod tests {
             CentralPanel::default().show(ctx, |ui| {
                 if multiline {
                     ScrollArea::vertical().max_height(100.).show(ui, |ui| {
-                        body(ui, id, text, 100., FontId::proportional(15.), "", choices);
+                        body(
+                            ui,
+                            id,
+                            text,
+                            choices,
+                            Body {
+                                height: 100.,
+                                font: FontId::proportional(15.),
+                                hint: "",
+                                previous: None,
+                                auto: true,
+                            },
+                        );
                     });
                 } else {
                     ui.add_space(148.);

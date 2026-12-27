@@ -4,7 +4,8 @@ use crate::{
     app::parse_tags,
     store::tasks::{Task, TaskDraft},
 };
-use chrono::{Local, NaiveDate, NaiveTime};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
+use stash::recurrence::Repeat;
 use theme::mix;
 
 pub(super) fn priority_color(priority: u8, c: &Palette) -> Color32 {
@@ -52,8 +53,22 @@ impl TaskView {
         self.items
             .iter()
             .filter(|t| !t.done)
-            .filter_map(|t| Some(t.due?.and_time(t.time?)))
-            .filter(|time| after.is_none_or(|a| *time > a))
+            .filter_map(|task| {
+                let time = task.time?;
+                let anchor = task.due?.and_time(time);
+                // On startup, wake immediately for any overdue task. After
+                // delivery, arm the next occurrence even if it wasn't checked.
+                let Some(now) = after.filter(|now| *now >= anchor) else {
+                    return Some(anchor);
+                };
+                let rule = task.repeat?;
+                let day = if now.time() < time {
+                    rule.on_or_after(now.date())?
+                } else {
+                    rule.after(now.date())?
+                };
+                Some(day.and_time(time))
+            })
             .min()
     }
 
@@ -148,7 +163,7 @@ impl TaskView {
         indices.sort_by_key(|i| {
             let t = &self.items[*i];
             (
-                t.due.unwrap_or(NaiveDate::MAX),
+                visible_due(t, today).unwrap_or(NaiveDate::MAX),
                 t.priority,
                 t.time.is_none(),
                 t.time,
@@ -158,11 +173,23 @@ impl TaskView {
     }
 }
 
+// Keep the anchor in the note, but show only the most recent occurrence
+// when earlier days were missed. The same date appears in the Markdown view.
+pub(super) fn visible_due(task: &Task, today: NaiveDate) -> Option<NaiveDate> {
+    let due = task.due?;
+    Some(
+        task.repeat
+            .filter(|_| !task.done)
+            .and_then(|r| r.latest(due, today))
+            .unwrap_or(due),
+    )
+}
+
 fn section(t: &Task, today: NaiveDate) -> &'static str {
     if t.done {
         return "Завершённые";
     }
-    match t.due.map(|d| (d - today).num_days()) {
+    match visible_due(t, today).map(|d| (d - today).num_days()) {
         Some(n) if n < 0 => "Просрочено",
         Some(0) => "Сегодня",
         Some(1) => "Завтра",
@@ -205,6 +232,8 @@ fn row(ui: &mut Ui, index: usize, t: &Task, today: NaiveDate, c: Palette) -> Opt
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(if t.done {
             "Вернуть в работу"
+        } else if t.repeat.is_some() {
+            "Выполнить и перенести на следующую дату"
         } else {
             "Выполнить"
         });
@@ -248,20 +277,21 @@ fn row(ui: &mut Ui, index: usize, t: &Task, today: NaiveDate, c: Palette) -> Opt
     }
     let left = area.left() + 41.;
     let right = area.right() - 10.;
-    let due = when(t.due, t.time, today);
-    let late = t.due.is_some_and(|d| {
+    let day = visible_due(t, today);
+    let due = when(day, t.time, today);
+    let late = day.is_some_and(|d| {
         d < today || (d == today && t.time.is_some_and(|v| v < Local::now().time()))
     });
     let date_color = if t.done {
         c.muted
     } else if late {
         c.red
-    } else if t.due == Some(today) {
+    } else if day == Some(today) {
         c.accent
     } else {
         c.muted
     };
-    let date_rect = if t.due.is_some() {
+    let date_rect = if day.is_some() {
         p.text(
             pos2(right, center.y),
             Align2::RIGHT_CENTER,
@@ -327,7 +357,17 @@ fn row(ui: &mut Ui, index: usize, t: &Task, today: NaiveDate, c: Palette) -> Opt
         );
     }
     let mut x = source_area.right() + 12.;
-    let end = right - 50.;
+    let mut end = right - if t.priority < 4 { 50. } else { 0. };
+    if let Some(rule) = t.repeat {
+        let rect = p.text(
+            pos2(end, y),
+            Align2::RIGHT_CENTER,
+            format!("{}  {}", icon::REPEAT, rule.label()),
+            FontId::proportional(12.5),
+            c.muted,
+        );
+        end = rect.left() - 8.;
+    }
     let mut shown = std::collections::HashSet::new();
     for tag in t
         .tags
@@ -589,6 +629,9 @@ struct Form {
     tags: String,
     time: String,
     detected: Option<stash::natural::Parsed>,
+    ignore_schedule: bool,
+    // Preserve a chosen start date while switching individual weekdays.
+    repeat_start: Option<NaiveDate>,
     month: NaiveDate,
     calendar: bool,
     focus: bool,
@@ -613,6 +656,8 @@ impl Form {
                 .collect::<Vec<_>>()
                 .join(" "),
             month: draft.due.unwrap_or_else(|| Local::now().date_naive()),
+            ignore_schedule: original.is_some(),
+            repeat_start: draft.due,
             original,
             draft,
             detected: None,
@@ -627,7 +672,9 @@ impl Form {
         if let Some(date) = self.detected.take() {
             self.draft.title = date.title;
             self.draft.due = Some(date.due);
+            self.draft.repeat = date.repeat;
             self.time = clock(date.time);
+            self.ignore_schedule = false;
         }
     }
 
@@ -635,8 +682,15 @@ impl Form {
         let mut d = self.draft.clone();
         d.tags = parse_tags(&self.tags);
         if let Some(p) = &self.detected {
+            anyhow::ensure!(
+                !stash::tags::rewrite(&p.title, |_| Some(String::new()))
+                    .trim()
+                    .is_empty(),
+                "Введите название задачи"
+            );
             d.title = p.title.clone();
             d.due = Some(p.due);
+            d.repeat = p.repeat;
             d.time = p.time;
         } else {
             d.time = if self.time.trim().is_empty() {
@@ -652,6 +706,59 @@ impl Form {
         Ok(d)
     }
 
+    fn visible_due(&self, today: NaiveDate) -> Option<NaiveDate> {
+        if let Some(p) = &self.detected {
+            return Some(p.due);
+        }
+        let day = self.draft.due?;
+        Some(
+            self.draft
+                .repeat
+                .and_then(|r| r.latest(day, today))
+                .unwrap_or(day),
+        )
+    }
+
+    fn set_day(&mut self, due: Option<NaiveDate>) {
+        self.apply_detection();
+        self.repeat_start = due;
+        self.draft.due = due;
+        match (due, self.draft.repeat) {
+            (None, _) => {
+                self.time.clear();
+                self.draft.repeat = None;
+            }
+            (Some(day), Some(rule @ Repeat::Weekly(_))) => {
+                self.draft.due = rule.on_or_after(day);
+            }
+            (Some(day), Some(Repeat::Monthly(_))) => {
+                self.draft.repeat = Some(Repeat::Monthly(day.day()))
+            }
+            (Some(day), Some(Repeat::Yearly(..))) => {
+                self.draft.repeat = Some(Repeat::Yearly(day.month(), day.day()))
+            }
+            _ => {}
+        }
+        self.error = None;
+    }
+
+    fn set_repeat(&mut self, repeat: Option<Repeat>, now: NaiveDateTime) {
+        let visible = self.visible_due(now.date());
+        self.apply_detection();
+        self.draft.repeat = repeat;
+        if let Some(rule) = repeat {
+            let time = NaiveTime::parse_from_str(self.time.trim(), "%H:%M").ok();
+            self.draft.due = match self.repeat_start.filter(|day| *day > now.date()) {
+                Some(start) => rule.on_or_after(start),
+                None => rule.first(now, time),
+            };
+        } else {
+            // When stopping an old series, keep the visible occurrence.
+            self.draft.due = visible;
+        }
+        self.error = None;
+    }
+
     fn fields(&mut self, ui: &mut Ui, tags: &[(String, usize)], c: Palette) {
         let now = Local::now().naive_local();
         let today = now.date();
@@ -664,11 +771,23 @@ impl Form {
         ui.label(bold(title, 21.));
         ui.add_space(3.);
         let id = Id::new("task-title");
+        let ignore = self.ignore_schedule;
         let input = suggest::field(ui, id, &mut self.draft.title, true, tags, |ui, title| {
+            let mut layouter = |ui: &Ui, text: &str, _: f32| {
+                let spans = if ignore {
+                    Vec::new()
+                } else {
+                    stash::natural::preview(text, now)
+                        .map(|p| p.spans)
+                        .unwrap_or_default()
+                };
+                task_input::highlight(ui, text, f32::INFINITY, FontId::proportional(16.5), &spans)
+            };
             TextEdit::singleline(title)
                 .id(id)
                 .hint_text("Завтра в 10:00 созвон с коллегой")
-                .font(FontId::proportional(17.))
+                .font(FontId::proportional(16.5))
+                .layouter(&mut layouter)
                 .desired_width(width)
                 .margin(Margin::symmetric(8, 9))
                 .show(ui)
@@ -678,14 +797,24 @@ impl Form {
         }
         if input.changed() {
             self.error = None;
-            self.detected = stash::natural::parse(&self.draft.title, now);
+            self.ignore_schedule = false;
+            self.detected = stash::natural::preview(&self.draft.title, now);
+            if let Some(p) = &mut self.detected {
+                // A manual repetition survives typing a clock time into the title.
+                if let Some(rule) = self.draft.repeat.filter(|_| p.repeat.is_none()) {
+                    p.repeat = Some(rule);
+                    p.due = rule.on_or_after(p.due).unwrap_or(p.due);
+                }
+            }
         }
         if let Some(parsed) = &self.detected {
             let label = when(Some(parsed.due), parsed.time, today);
-            let name = if parsed.time.is_some() {
-                "Напоминание"
+            let name = if let Some(rule) = parsed.repeat {
+                rule.label()
+            } else if parsed.time.is_some() {
+                "Напоминание".into()
             } else {
-                "Срок"
+                "Срок".into()
             };
             if tag_chip(
                 ui,
@@ -695,6 +824,7 @@ impl Form {
             .clicked()
             {
                 self.detected = None;
+                self.ignore_schedule = true;
             }
         }
         ui.horizontal(|ui| {
@@ -719,7 +849,7 @@ impl Form {
             }
         }
         ui.horizontal(|ui| {
-            let due = self.detected.as_ref().map(|p| p.due).or(self.draft.due);
+            let due = self.visible_due(today);
             if button(
                 ui,
                 format!("{}  {}", icon::CALENDAR_BLANK, task_date::label(due, today)),
@@ -748,7 +878,11 @@ impl Form {
             if response.changed() {
                 self.apply_detection();
                 self.time = time;
-                if !self.time.is_empty() {
+                if self.draft.repeat.is_some()
+                    && NaiveTime::parse_from_str(self.time.trim(), "%H:%M").is_ok()
+                {
+                    self.set_repeat(self.draft.repeat, now);
+                } else if !self.time.is_empty() {
                     self.draft.due.get_or_insert(today);
                 }
                 self.error = None;
@@ -760,6 +894,13 @@ impl Form {
                 self.time.clear();
             }
         });
+        let mut repeat = self
+            .detected
+            .as_ref()
+            .map_or(self.draft.repeat, |p| p.repeat);
+        if task_repeat::picker(ui, &mut repeat, self.visible_due(today).unwrap_or(today)) {
+            self.set_repeat(repeat, now);
+        }
         ui.horizontal(|ui| {
             ui.label(small("Приоритет"));
             for (p, name) in [
@@ -795,8 +936,10 @@ impl Form {
 pub(super) fn dialog(app: &mut App, ctx: &Context) {
     let c = palette(ctx);
     let mut form = app.tasks.form.take().unwrap();
-    let esc =
-        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) && !dismiss_suggestions(ctx);
+    let popup_open = ctx.memory(|m| m.any_popup_open());
+    let esc = !popup_open
+        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        && !dismiss_suggestions(ctx);
     let mut cancel = false;
     let mut save = false;
     Modal::new(Id::new("edit-task"))
@@ -805,15 +948,10 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
             if form.calendar {
                 ui.set_width(290.);
                 let today = Local::now().date_naive();
-                let mut due = form.detected.as_ref().map(|p| p.due).or(form.draft.due);
+                let mut due = form.visible_due(today);
                 if task_date::picker(ui, &mut due, &mut form.month, today) {
-                    form.apply_detection();
-                    form.draft.due = due;
-                    if due.is_none() {
-                        form.time.clear();
-                    }
+                    form.set_day(due);
                     form.calendar = false;
-                    form.error = None;
                 }
                 if compact_button(ui, format!("{}  Назад", icon::ARROW_LEFT)).clicked() || esc
                 {
@@ -821,7 +959,10 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
                 }
                 return;
             }
-            ui.set_width(446.);
+            ui.set_width(558.);
+            if ctx.screen_rect().height() < 500. {
+                ui.spacing_mut().item_spacing.y = 4.;
+            }
             form.fields(ui, &app.catalog.tags, c);
             if let Some(error) = &form.error {
                 ui.colored_label(c.red, error);
@@ -835,10 +976,11 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
                     "Добавить задачу"
                 };
                 save = primary(ui, label).clicked()
-                    || ctx.input_mut(|i| {
-                        i.consume_key(Modifiers::CTRL, Key::Enter)
-                            || i.consume_key(Modifiers::NONE, Key::Enter)
-                    });
+                    || !popup_open
+                        && ctx.input_mut(|i| {
+                            i.consume_key(Modifiers::CTRL, Key::Enter)
+                                || i.consume_key(Modifiers::NONE, Key::Enter)
+                        });
                 cancel = button(ui, "Отмена").clicked() || esc;
             });
         });

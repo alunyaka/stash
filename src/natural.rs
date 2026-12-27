@@ -1,5 +1,6 @@
 //! Local, minute-precision scheduling for one task title. Ambiguous or invalid
 //! expressions leave the input untouched. All dates use the caller's local day.
+use crate::recurrence::Repeat;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 use std::ops::Range;
 
@@ -8,6 +9,9 @@ pub struct Parsed {
     pub title: String,
     pub due: NaiveDate,
     pub time: Option<NaiveTime>,
+    pub repeat: Option<Repeat>,
+    /// Disjoint UTF-8 byte ranges of the matched phrases in the original input.
+    pub spans: Vec<Range<usize>>,
 }
 
 struct Word {
@@ -41,11 +45,8 @@ fn words(text: &str) -> Vec<Word> {
         .collect()
 }
 
-fn day_offset(s: &str, today: NaiveDate) -> Option<i64> {
-    let weekday = match s {
-        "сегодня" => return Some(0),
-        "завтра" => return Some(1),
-        "послезавтра" => return Some(2),
+fn weekday(s: &str) -> Option<u8> {
+    Some(match s {
         "понедельник" | "пн" => 0,
         "вторник" | "вт" => 1,
         "среда" | "среду" | "ср" => 2,
@@ -54,8 +55,17 @@ fn day_offset(s: &str, today: NaiveDate) -> Option<i64> {
         "суббота" | "субботу" | "сб" => 5,
         "воскресенье" | "вс" => 6,
         _ => return None,
-    };
-    Some((weekday - i64::from(today.weekday().num_days_from_monday())).rem_euclid(7))
+    })
+}
+
+fn day_offset(s: &str, today: NaiveDate) -> Option<i64> {
+    Some(match s {
+        "сегодня" => 0,
+        "завтра" => 1,
+        "послезавтра" => 2,
+        _ => (i64::from(weekday(s)?) - i64::from(today.weekday().num_days_from_monday()))
+            .rem_euclid(7),
+    })
 }
 
 fn month(s: &str) -> Option<u32> {
@@ -186,9 +196,157 @@ fn technical_line(words: &[Word]) -> bool {
     })
 }
 
+// Keep compact lists such as "пн,ср,пт" in one token, so punctuation in
+// unrelated text, tags and code is never rewritten by the tokenizer.
+fn weekday_mask(token: &str) -> Option<u8> {
+    token.split(',').try_fold(0, |mask, day| {
+        let n = match day.trim_end_matches('.') {
+            "понедельникам" | "понедельники" => 0,
+            "вторникам" | "вторники" => 1,
+            "средам" | "среды" => 2,
+            "четвергам" | "четверги" => 3,
+            "пятницам" | "пятницы" => 4,
+            "субботам" | "субботы" => 5,
+            "воскресеньям" | "воскресенья" => 6,
+            name => weekday(name)?,
+        };
+        Some(mask | 1 << n)
+    })
+}
+
+fn every(s: &str) -> bool {
+    matches!(s, "каждый" | "каждую" | "каждое" | "каждые" | "каждого")
+}
+
+fn starts_rule(s: &str, next: &str, third: &str) -> bool {
+    every(s)
+        || matches!(s, "ежедневно" | "еженедельно" | "ежемесячно" | "ежегодно")
+        || (s == "раз" && next == "в" && matches!(third, "день" | "неделю" | "месяц" | "год"))
+        || (s == "по"
+            && (matches!(next, "будням" | "выходным")
+                || (matches!(next, "рабочим" | "будним") && third == "дням")
+                || weekday_mask(next.split_once(',').map_or(next, |(first, _)| first)).is_some()))
+}
+
+// Once an explicit repetition starts, failure must reject the entire schedule.
+// Silently falling back to a one-off reminder would lose future occurrences.
+fn rule(words: &[Word], today: NaiveDate) -> Option<(Repeat, usize)> {
+    let at = |i: usize| words.get(i).map_or("", |w| w.key.as_str());
+    let prefix = match at(0) {
+        "по" => 1,
+        "раз" => 2, // раз в неделю
+        s if every(s) => 1,
+        _ => 0,
+    };
+    let unit = at(prefix);
+    let mut end = prefix + 1;
+    let repeat = match unit {
+        "день" | "ежедневно" if at(end) == "кроме" && at(end + 1) == "выходных" =>
+        {
+            end += 2;
+            Repeat::Weekly(31)
+        }
+        "день" | "ежедневно" => Repeat::Weekly(127),
+        "будни" | "будням" => Repeat::Weekly(31),
+        "выходные" | "выходным" => {
+            end += usize::from(matches!(at(end), "дни" | "дням"));
+            Repeat::Weekly(96)
+        }
+        "будний" | "рабочий" | "выходной" | "рабочим" | "будним"
+            if matches!(at(end), "день" | "дням") =>
+        {
+            end += 1;
+            Repeat::Weekly(if unit == "выходной" { 96 } else { 31 })
+        }
+        "месяц" | "ежемесячно" => {
+            let number = at(end);
+            let day = if digits(number) || number.ends_with("-го") {
+                let day: u32 = number.trim_end_matches("-го").parse().ok()?;
+                if !(1..=31).contains(&day) {
+                    return None;
+                }
+                end += 1;
+                if at(end) == "числа" {
+                    end += 1;
+                }
+                day
+            } else {
+                today.day()
+            };
+            Repeat::Monthly(day)
+        }
+        "год" | "ежегодно" => {
+            let (m, d) = if digits(at(end)) {
+                let date = (month(at(end + 1))?, at(end).parse().ok()?);
+                end += 2;
+                date
+            } else if let Some((day, m, None)) = dotted(at(end), "") {
+                end += 1;
+                (m, day.parse().ok()?)
+            } else {
+                (today.month(), today.day())
+            };
+            NaiveDate::from_ymd_opt(2000, m, d)?;
+            Repeat::Yearly(m, d)
+        }
+        _ => {
+            if matches!(unit, "неделю" | "еженедельно") {
+                let day = end + usize::from(matches!(at(end), "в" | "во" | "по"));
+                if weekday_mask(at(day)).is_none() {
+                    return Some((
+                        Repeat::Weekly(1 << today.weekday().num_days_from_monday()),
+                        end,
+                    ));
+                }
+                end = day;
+            } else {
+                end = prefix;
+            }
+            let mut days = weekday_mask(at(end))?;
+            end += 1;
+            loop {
+                let conjunction = at(end) == "и";
+                let mut next = end + usize::from(conjunction);
+                if every(at(next)) || at(next) == "по" {
+                    next += 1;
+                }
+                let Some(mask) = weekday_mask(at(next)) else {
+                    if conjunction {
+                        return None;
+                    }
+                    break;
+                };
+                days |= mask;
+                end = next + 1;
+            }
+            Repeat::Weekly(days)
+        }
+    };
+    if at(end) == "кроме" {
+        return None;
+    }
+    Some((repeat, end))
+}
+
 /// Russian dates and times may precede, follow or interrupt the title.
 /// A bare clock time refers to its next occurrence, not a time already past.
 pub fn parse(text: &str, now: NaiveDateTime) -> Option<Parsed> {
+    let parsed = preview(text, now)?;
+    // Tags remain in Markdown but the task list strips them from its title.
+    if parsed.title.is_empty()
+        || (parsed.title.starts_with('#')
+            && crate::tags::rewrite(&parsed.title, |_| Some(String::new()))
+                .trim()
+                .is_empty())
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// A draft may contain just the schedule while the user is still typing.
+pub fn preview(text: &str, now: NaiveDateTime) -> Option<Parsed> {
+    let offset = text.len() - text.trim_start().len();
     let text = text.trim();
     if text.contains(['\n', '\r']) {
         return None;
@@ -196,10 +354,11 @@ pub fn parse(text: &str, now: NaiveDateTime) -> Option<Parsed> {
     let words = words(text);
     let at = |i: usize| words.get(i).map_or("", |w| w.key.as_str());
     let today = now.date();
+    let mut repeat = None;
     let mut due = None;
     let mut time = None;
     let mut numeric_only = true;
-    let mut remove = Vec::new();
+    let mut remove: Vec<Range<usize>> = Vec::new();
     let mut i = 0;
     while i < words.len() {
         let start = i;
@@ -212,7 +371,24 @@ pub fn parse(text: &str, now: NaiveDateTime) -> Option<Parsed> {
         let mut len = 1;
         let mut day = None;
         let mut clock = None;
-        if s == "через" {
+        if starts_rule(s, next, at(i + 2)) {
+            let (rule, length) = rule(&words[i..], today)?;
+            if repeat.replace(rule).is_some() {
+                return None;
+            }
+            len = length;
+        } else if digits(s) && at(i + 2) == "каждого" {
+            let day = s.parse().ok()?;
+            let rule = match at(i + 3) {
+                "месяца" if next == "числа" => Repeat::Monthly(day),
+                "года" => Repeat::Yearly(month(next)?, day),
+                _ => return None,
+            };
+            if repeat.replace(rule).is_some() {
+                return None;
+            }
+            len = 4;
+        } else if s == "через" {
             let count = if digits(next) {
                 len = 3;
                 next.parse().ok()?
@@ -263,6 +439,9 @@ pub fn parse(text: &str, now: NaiveDateTime) -> Option<Parsed> {
             {
                 (s, "00")
             } else {
+                if s.split_once(':').is_some_and(|(h, _)| digits(h)) {
+                    return None;
+                }
                 i = start + 1;
                 continue;
             };
@@ -300,31 +479,43 @@ pub fn parse(text: &str, now: NaiveDateTime) -> Option<Parsed> {
         // Explicit phrases like "в 10:00" and "завтра 10:00" convey intent
         // even if the task title itself mentions a log level or a command.
         numeric_only &= start == i && len == 1 && s.contains([':', '.']);
-        remove.push(start..i + len);
         i += len;
+        if let Some(previous) = remove.last_mut().filter(|r| r.end == start) {
+            previous.end = i;
+        } else {
+            remove.push(start..i);
+        }
     }
-    if time.is_some() && numeric_only && technical_line(&words) {
+    if (time.is_some() && numeric_only || repeat.is_some()) && technical_line(&words) {
         return None;
     }
-    let due = match due {
-        Some(date) => date,
-        None if time? <= now.time() => today.succ_opt()?,
-        None => today,
+    let due = match (repeat, due) {
+        (Some(_), Some(_)) => return None,
+        (Some(rule), None) => rule.first(now, time)?,
+        (None, Some(date)) => date,
+        (None, None) if time? <= now.time() => today.succ_opt()?,
+        (None, None) => today,
     };
     if !(1..=9999).contains(&due.year()) {
         return None;
     }
     let title = remaining_title(text, &words, &remove);
-    // Tags remain in Markdown but the task list strips them from its title.
-    if title.is_empty()
-        || (title.starts_with('#')
-            && crate::tags::rewrite(&title, |_| Some(String::new()))
-                .trim()
-                .is_empty())
-    {
-        return None;
-    }
-    Some(Parsed { title, due, time })
+    let spans = remove
+        .into_iter()
+        .map(|r| {
+            let start = words[r.start].span.start;
+            let end = words[r.end - 1].span.end;
+            let matched = text[start..end].trim_end_matches([',', ';', ':', '.', '!', '?']);
+            offset + start..offset + start + matched.len()
+        })
+        .collect();
+    Some(Parsed {
+        title,
+        due,
+        time,
+        repeat,
+        spans,
+    })
 }
 
 fn remaining_title(text: &str, words: &[Word], remove: &[Range<usize>]) -> String {
@@ -394,6 +585,143 @@ mod tests {
             "Оплатить счёт",
             "2026-05-13 11:00",
         );
+    }
+
+    #[test]
+    fn weekdays_are_one_rule_and_keep_the_original_title() {
+        let now = at("2026-04-22 11:15"); // Wednesday
+        let phrase = "каждый понедельник среду и пятницу в 16:30";
+        let title = "Статус по проекту";
+        let text = format!("{phrase} {title}");
+        let parsed = parse(&text, now).unwrap();
+        assert_eq!(parsed.title, title);
+        assert_eq!(
+            parsed.due.and_time(parsed.time.unwrap()),
+            at("2026-04-22 16:30")
+        );
+        assert_eq!(parsed.repeat, Some(Repeat::Weekly(0b10101)));
+        assert_eq!(parsed.spans.len(), 1);
+        assert_eq!(parsed.spans[0], 0..phrase.len());
+        for days in [
+            "каждый понедельник, среду и пятницу",
+            "каждый понедельник, каждую среду и каждую пятницу",
+            "по понедельникам, средам и пятницам",
+            "каждую неделю по понедельникам и средам, пятницам",
+            "Еженедельно в ПН, СР, ПТ",
+            "по пн,ср,пт",
+            "каждый пн., ср. и пт.",
+        ] {
+            let text = format!("{title} #работа {days} в 10:00");
+            let parsed = parse(&text, now).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(parsed.title, format!("{title} #работа"), "{text}");
+            assert_eq!(parsed.repeat, Some(Repeat::Weekly(0b10101)), "{text}");
+            assert_eq!(
+                parsed.due.and_time(parsed.time.unwrap()),
+                at("2026-04-24 10:00")
+            );
+            assert_eq!(parsed.spans.len(), 1);
+            assert_eq!(&text[parsed.spans[0].clone()], format!("{days} в 10:00"));
+        }
+    }
+
+    #[test]
+    fn exact_highlight_ranges_cover_the_schedule_but_never_the_title() {
+        let now = at("2026-04-22 11:15");
+        for (text, title, parts) in [
+            (
+                "  В 10:00 обсудить 📌 #тема по пятницам  ",
+                "обсудить 📌 #тема",
+                vec!["В 10:00", "по пятницам"],
+            ),
+            (
+                "  ЗАВТРА   в 10:00, встреча",
+                "встреча",
+                vec!["ЗАВТРА   в 10:00"],
+            ),
+            (
+                "Звонок завтра с коллегой в 10:00",
+                "Звонок с коллегой",
+                vec!["завтра", "в 10:00"],
+            ),
+            (
+                "Перепроверить `завтра` #встреча через 15 минут",
+                "Перепроверить `завтра` #встреча",
+                vec!["через 15 минут"],
+            ),
+        ] {
+            let parsed = parse(text, now).unwrap();
+            assert_eq!(parsed.title, title);
+            assert_eq!(
+                parsed
+                    .spans
+                    .into_iter()
+                    .map(|r| &text[r])
+                    .collect::<Vec<_>>(),
+                parts
+            );
+        }
+        for phrase in ["каждую пятницу в 16:30", "завтра", "в 10:00"] {
+            let draft = preview(phrase, now).unwrap();
+            assert!(draft.title.is_empty());
+            assert_eq!(&phrase[draft.spans[0].clone()], phrase);
+            assert!(parse(phrase, now).is_none());
+        }
+    }
+
+    #[test]
+    fn recurring_calendar_shortcuts_and_anchor_days() {
+        let now = at("2026-04-22 11:15");
+        for (rule, expected) in [
+            ("каждый день", Repeat::Weekly(127)),
+            ("ежедневно", Repeat::Weekly(127)),
+            ("каждый рабочий день", Repeat::Weekly(31)),
+            ("по рабочим дням", Repeat::Weekly(31)),
+            ("каждый день кроме выходных", Repeat::Weekly(31)),
+            ("по будням", Repeat::Weekly(31)),
+            ("по выходным", Repeat::Weekly(96)),
+            ("каждую неделю", Repeat::Weekly(4)),
+            ("раз в неделю", Repeat::Weekly(4)),
+            ("каждую среду", Repeat::Weekly(4)),
+            ("каждый месяц 31 числа", Repeat::Monthly(31)),
+            ("ежемесячно 1-го", Repeat::Monthly(1)),
+            ("15 числа каждого месяца", Repeat::Monthly(15)),
+            ("12 июня каждого года", Repeat::Yearly(6, 12)),
+            ("каждый месяц", Repeat::Monthly(22)),
+            ("каждый год", Repeat::Yearly(4, 22)),
+            ("ежегодно 1 января", Repeat::Yearly(1, 1)),
+            ("каждый год 29.02", Repeat::Yearly(2, 29)),
+        ] {
+            let parsed =
+                parse(&format!("Проверить {rule}"), now).unwrap_or_else(|| panic!("{rule}"));
+            assert_eq!(parsed.title, "Проверить");
+            assert_eq!(parsed.repeat, Some(expected), "{rule}");
+            assert_eq!(parsed.time, None);
+            assert_eq!(parsed.due, expected.on_or_after(now.date()).unwrap());
+        }
+    }
+
+    #[test]
+    fn ambiguous_rules_do_not_become_partial_or_one_off_reminders() {
+        let now = at("2026-04-22 11:15");
+        for text in [
+            "каждые две недели в 10:00 написать коллеге",
+            "каждый понедельник и в 10:00 отчёт",
+            "каждый день по вторникам в 10:00 отчёт",
+            "по пн,опечатка,пт в 10:00 отчёт",
+            "каждый день кроме пятниц в 10:00 отчёт",
+            "завтра каждый понедельник в 10:00 отчёт",
+            "каждый месяц 0 числа в 10:00 отчёт",
+            "ежемесячно 32 числа в 10:00 отчёт",
+            "каждый год 31 апреля в 10:00 отчёт",
+            "каждую среду в 99:00 отчёт",
+            "по пятницам в 10:мм отчёт",
+            "каждую пятницу в 10:00 #без-названия",
+            "`каждый понедельник в 10:00` шаблон",
+            "[по пятницам в 10:00](https://site.test) шаблон",
+            "echo каждый день в 10:00",
+        ] {
+            assert_eq!(parse(text, now), None, "{text}");
+        }
     }
 
     #[test]

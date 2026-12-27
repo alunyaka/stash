@@ -632,9 +632,25 @@ impl App {
         if self.editing() || self.edit_tags || self.moving() || self.tasks.editing() {
             return;
         }
-        let result = self.db.lock().unwrap().set_task_done(task, !task.done);
+        let today = chrono::Local::now().date_naive();
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .set_task_done_on(task, !task.done, today);
         match result {
-            Ok(()) => self.changed(),
+            Ok(next) => {
+                self.changed();
+                if let Some(date) = next {
+                    let time = task
+                        .time
+                        .map_or_else(String::new, |t| format!(" в {}", t.format("%H:%M")));
+                    self.say(&format!(
+                        "Выполнено · Следующий срок {}{time}",
+                        date.format("%d.%m.%Y")
+                    ));
+                }
+            }
             Err(err) => self.error(format!("Не удалось изменить задачу. {err:#}")),
         }
     }
