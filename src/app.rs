@@ -17,6 +17,7 @@ pub enum Page {
     List,
     Compose,
     Detail,
+    Tasks,
 }
 
 #[derive(PartialEq, Eq, Clone)]
@@ -72,6 +73,9 @@ pub struct App {
     pub settings: ui::Settings,
     pub theme: &'static ui::Preset,
     pub page: Page,
+    pub tasks: ui::TaskView,
+    pub(crate) reminders: Vec<String>,
+    next_reminder: Option<chrono::NaiveDateTime>,
     pub rows: Vec<Entry>,
     pub selected: usize,
     // The reader has one current row. Checkmarks follow entry IDs independently.
@@ -88,6 +92,7 @@ pub struct App {
     pub more: bool,
     pub draft: Draft,
     pub draft_tags: String,
+    pub(crate) disable_schedule: bool,
     pub(crate) edit: Option<Edit>,
     pub detail_tags: String,
     pub focus: bool,
@@ -128,6 +133,9 @@ impl App {
             theme,
             move_job: None,
             page: Page::List,
+            tasks: ui::TaskView::default(),
+            reminders: Vec::new(),
+            next_reminder: None,
             rows: vec![],
             selected: 0,
             selection: None,
@@ -142,6 +150,7 @@ impl App {
             more: false,
             draft: Draft::default(),
             draft_tags: String::new(),
+            disable_schedule: false,
             edit: None,
             detail_tags: String::new(),
             focus: true,
@@ -202,6 +211,16 @@ impl App {
 
     fn reload_catalog(&mut self) {
         self.finder.invalidate();
+        let result = self.db.lock().unwrap().tasks();
+        match result {
+            Ok(tasks) => {
+                self.tasks.replace(tasks);
+                self.next_reminder = self.tasks.next_time(None);
+                #[cfg(windows)]
+                self.schedule_reminder();
+            }
+            Err(err) => self.error(err),
+        }
         let result = self.db.lock().unwrap().catalog();
         match result {
             Ok(catalog) => {
@@ -253,7 +272,7 @@ impl App {
                 self.more = rows.len() > self.limit;
                 rows.truncate(self.limit);
                 let index = rows.iter().position(|e| Some(e.id) == selected_id);
-                if index.is_none() && self.page != Page::Compose {
+                if index.is_none() && matches!(self.page, Page::List | Page::Detail) {
                     self.navigate(Page::List);
                 }
                 // Results are newest first. After dropping several untagged notes,
@@ -293,6 +312,10 @@ impl App {
     }
 
     pub fn toggle_tag(&mut self, query: String) {
+        if self.page == Page::Tasks {
+            self.tasks.toggle_tag(query.trim_start_matches('#'));
+            return;
+        }
         if self.editing() {
             return;
         }
@@ -437,11 +460,19 @@ impl App {
             return;
         }
         edit.draft.tags = parse_tags(&edit.tags);
+        let prepared = ui::task_input::prepare(
+            &edit.draft.body,
+            Some(&edit.original.body),
+            false,
+            chrono::Local::now().naive_local(),
+        );
+        let original = std::mem::replace(&mut edit.draft.body, prepared);
         let result = self
             .db
             .lock()
             .unwrap()
             .update(edit.original.id, &edit.draft);
+        edit.draft.body = original;
         match result {
             Ok(()) => {
                 self.thumbnails.clear();
@@ -453,7 +484,10 @@ impl App {
     }
 
     fn any_draft(&self) -> bool {
-        self.has_draft() || self.quick.has_draft() || self.edit.as_ref().is_some_and(Edit::dirty)
+        self.tasks.editing()
+            || self.has_draft()
+            || self.quick.has_draft()
+            || self.edit.as_ref().is_some_and(Edit::dirty)
     }
 
     pub fn has_draft(&self) -> bool {
@@ -546,6 +580,102 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
+    fn schedule_reminder(&self) {
+        if let Some(shell) = &self.shell {
+            // Recheck local wall time after sleep and time zone changes.
+            let delay = self.next_reminder.map_or(0, |time| {
+                (time - chrono::Local::now().naive_local())
+                    .num_milliseconds()
+                    .clamp(1, 60_000) as u32
+            });
+            shell.schedule(delay);
+        }
+    }
+
+    fn poll_reminders(&mut self, ctx: &Context, now: chrono::NaiveDateTime) {
+        let Some(next) = self.next_reminder else {
+            return;
+        };
+        if next > now {
+            #[cfg(windows)]
+            if self.shell.is_some() {
+                return;
+            }
+            let ms = (next - now).num_milliseconds().clamp(1, 60_000);
+            ctx.request_repaint_after(Duration::from_millis(ms as u64));
+            return;
+        }
+        let result = self.db.lock().unwrap().take_due_reminders(now);
+        match result {
+            Ok(messages) => {
+                self.next_reminder = self.tasks.next_time(Some(now));
+                if !messages.is_empty() {
+                    #[cfg(windows)]
+                    if let Some(shell) = &self.shell {
+                        shell.notify(&messages.join("\n"), true);
+                    }
+                    self.reminders.extend(messages);
+                }
+            }
+            Err(err) => {
+                self.error(format!("Не удалось проверить напоминания. {err:#}"));
+                self.next_reminder = Some(now + chrono::TimeDelta::minutes(1));
+            }
+        }
+        #[cfg(windows)]
+        self.schedule_reminder();
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn toggle_task(&mut self, task: &crate::store::tasks::Task) {
+        if self.editing() || self.edit_tags || self.moving() || self.tasks.editing() {
+            return;
+        }
+        let result = self.db.lock().unwrap().set_task_done(task, !task.done);
+        match result {
+            Ok(()) => self.changed(),
+            Err(err) => self.error(format!("Не удалось изменить задачу. {err:#}")),
+        }
+    }
+
+    pub(crate) fn save_task(
+        &mut self,
+        original: Option<&crate::store::tasks::Task>,
+        draft: &crate::store::tasks::TaskDraft,
+    ) -> anyhow::Result<i64> {
+        anyhow::ensure!(
+            !self.editing() && !self.edit_tags && !self.moving(),
+            "Завершите текущую операцию."
+        );
+        let id = {
+            let mut db = self.db.lock().unwrap();
+            match original {
+                Some(task) => {
+                    db.edit_task(task, draft)?;
+                    task.entry_id
+                }
+                None => db.create_task(draft)?,
+            }
+        };
+        self.changed();
+        Ok(id)
+    }
+
+    pub(crate) fn open_task_note(&mut self, entry_id: i64) {
+        self.select_filter(Filter::All);
+        if self.more && !self.rows.iter().any(|e| e.id == entry_id) {
+            self.limit = self.catalog.count;
+            self.refresh();
+        }
+        if let Some(index) = self.rows.iter().position(|row| row.id == entry_id) {
+            self.selected = index;
+            self.navigate(Page::Detail);
+        } else {
+            self.error("Заметка с этой задачей больше не найдена");
+        }
+    }
+
     pub fn update_tags(&mut self) {
         if self.editing() {
             return;
@@ -577,6 +707,7 @@ impl App {
             .retain(|error| !error.starts_with("Запись не сохранена."));
         self.draft = Draft::default();
         self.draft_tags.clear();
+        self.disable_schedule = false;
         self.previews.clear();
     }
 
@@ -586,7 +717,15 @@ impl App {
             return;
         }
         self.draft.tags = parse_tags(&self.draft_tags);
+        let prepared = ui::task_input::prepare(
+            &self.draft.body,
+            None,
+            !self.disable_schedule,
+            chrono::Local::now().naive_local(),
+        );
+        let original = std::mem::replace(&mut self.draft.body, prepared);
         let result = self.db.lock().unwrap().insert(&self.draft);
+        self.draft.body = original;
         match result {
             Ok(_) => {
                 self.reset_draft(ctx);
@@ -673,6 +812,10 @@ impl App {
                 // Keep unrelated filters, the selected record and draft fields intact.
                 self.reload_catalog();
                 self.query = remap_query(&self.query, &plan, &self.catalog);
+                if !self.tasks.tag.is_empty() {
+                    let tag = remap_query(&format!("#{}", self.tasks.tag), &plan, &self.catalog);
+                    self.tasks.tag = tag.trim_start_matches('#').to_owned();
+                }
                 self.expanded_tags = self
                     .expanded_tags
                     .drain()
@@ -771,11 +914,31 @@ impl App {
                     self.quick.dismiss(ctx);
                     self.finder.open();
                 }
+                Action::ReminderTick => self.schedule_reminder(),
+                Action::NotificationClick => {
+                    self.finder.dismiss(ctx);
+                    self.quick.dismiss(ctx);
+                    if self.tasks.editing()
+                        || self.editing()
+                        || self.edit_tags
+                        || self.confirm.is_some()
+                    {
+                        self.show(ctx, self.page);
+                    } else {
+                        self.end_selection();
+                        self.tasks.reset_filters();
+                        self.show(ctx, Page::Tasks);
+                    }
+                }
                 Action::Library => {
                     self.finder.dismiss(ctx);
                     self.quick.dismiss(ctx);
-                    self.show(ctx, Page::List);
-                    self.select_filter(Filter::All);
+                    if self.tasks.editing() {
+                        self.show(ctx, self.page);
+                    } else {
+                        self.show(ctx, Page::List);
+                        self.select_filter(Filter::All);
+                    }
                 }
                 Action::Capture(data) => {
                     let result = data.and_then(|draft| {
@@ -791,7 +954,7 @@ impl App {
                         Err(e) => e,
                     };
                     if let Some(shell) = &self.shell {
-                        shell.notify(&message);
+                        shell.notify(&message, false);
                     }
                     self.say(&message);
                 }
@@ -911,7 +1074,10 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &Context) {
-        if self.settings.open || self.tag_menu.is_some() {
+        if self.settings.open
+            || self.tag_menu.is_some()
+            || (self.tasks.editing() && self.confirm.is_none())
+        {
             return;
         }
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
@@ -935,6 +1101,12 @@ impl App {
         }
         if ctrl(Key::Num0) {
             self.open_settings();
+        } else if self.page == Page::Tasks {
+            if ctrl(Key::N) {
+                self.tasks.new_task(ctx);
+            } else if ctrl(Key::F) {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::new("task-search")));
+            }
         } else if ctrl(Key::E) {
             self.edit_selected();
         } else if ctrl(Key::N) {
@@ -999,7 +1171,10 @@ impl eframe::App for App {
         }
         #[cfg(windows)]
         self.shell_events(ctx);
-        if self.confirm.is_none() && !self.settings.open {
+        if self.next_reminder.is_some() {
+            self.poll_reminders(ctx, chrono::Local::now().naive_local());
+        }
+        if self.confirm.is_none() && !self.settings.open && !self.tasks.editing() {
             let files = ctx.input(|i| {
                 i.raw
                     .dropped_files
@@ -1019,7 +1194,8 @@ impl eframe::App for App {
             self.quick.dismiss(ctx);
             ctx.request_repaint();
         } else if self.finder.visible() {
-            let blocked = self.editing() || self.edit_tags || self.confirm.is_some();
+            let blocked =
+                self.editing() || self.edit_tags || self.tasks.editing() || self.confirm.is_some();
             let chosen = self.finder.show(
                 ctx,
                 &self.db.lock().unwrap(),

@@ -1,8 +1,9 @@
-//! Read-only Markdown. HTML is inert text and image nodes only contribute alt text.
+//! Markdown preview. Only task checkboxes can request a change to the source.
 use super::{palette, Palette};
 use eframe::egui::{text::LayoutJob, *};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use std::ops::Range;
+use stash::store::tasks::Task;
+use std::{borrow::Cow, ops::Range};
 
 fn parse(body: &str) -> Parser<'_> {
     Parser::new_ext(
@@ -11,11 +12,35 @@ fn parse(body: &str) -> Parser<'_> {
     )
 }
 
+// Keep the preview bounded. Omit only metadata attached to real list
+// markers, never similar text in a code sample or an ordinary paragraph.
+fn preview_source(text: &str) -> Cow<'_, str> {
+    if !text.contains('[') || !(text.contains("@due(") || text.contains("@p")) {
+        return Cow::Borrowed(text);
+    }
+    let mut output = String::new();
+    let mut copied = 0;
+    for (line, _) in stash::store::tasks::lines(text) {
+        let marker = line.start;
+        if let Some(hidden) = stash::store::tasks::metadata_range(&text[line]) {
+            output.push_str(&text[copied..marker + hidden.start]);
+            copied = marker + hidden.end;
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    output.push_str(&text[copied..]);
+    Cow::Owned(output)
+}
+
 /// The list and the finder already show tags on their own line. Suppress a
 /// trailing group of hashtags there without touching the editor or raw text.
 pub(super) fn entry_summary(entry: &crate::store::Entry) -> (String, String) {
-    let text = entry.body.trim_end();
-    if entry.tags.is_empty() || text.len() > 4096 {
+    let body = entry.body.trim_end();
+    let preview = preview_source(&body[..body.floor_char_boundary(4096)]);
+    let text = preview.as_ref();
+    if entry.tags.is_empty() || body.len() > 4096 {
         return summary(text);
     }
     let mut body = text;
@@ -70,10 +95,10 @@ fn web_link(url: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
 }
 
-enum Marker {
+enum Marker<'a> {
     Bullet,
     Number(u64),
-    Task(bool),
+    Task(bool, Option<&'a Task>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -116,11 +141,12 @@ impl Kind {
 }
 
 #[derive(Default)]
-struct Block {
+struct Block<'a> {
     text: LayoutJob,
     previous: Option<Kind>,
     inline: Vec<Inline>,
-    marker: Option<Marker>,
+    marker: Option<Marker<'a>>,
+    clicked: Option<usize>,
     heading: Option<HeadingLevel>,
     language: Option<String>,
     raw_indented_code: bool,
@@ -131,7 +157,7 @@ struct Block {
     links: Vec<(Range<usize>, String)>,
 }
 
-impl Block {
+impl Block<'_> {
     fn append(&mut self, text: &str, kind: Inline, quote: bool, colors: &Palette) {
         if text.is_empty() {
             return;
@@ -151,7 +177,7 @@ impl Block {
             None => (16., 24.),
         };
         let link = self.link.is_some();
-        let done = matches!(self.marker, Some(Marker::Task(true)));
+        let done = matches!(self.marker, Some(Marker::Task(true, _)));
         let emphasized = self.heading.is_some() || self.strong > 0;
         let font_id = if kind == Inline::Code {
             FontId::monospace(size - 2.)
@@ -199,6 +225,7 @@ impl Block {
 
     fn flush(&mut self, ui: &mut Ui, depth: usize, quotes: usize, colors: &Palette) {
         let block = std::mem::take(self);
+        self.clicked = block.clicked;
         if block.text.text.is_empty() && block.marker.is_none() && block.language.is_none() {
             self.previous = block.previous;
             return;
@@ -244,6 +271,9 @@ impl Block {
                 } else {
                     ui.add_space(22.);
                 }
+                if let Some(Marker::Task(_, Some(task))) = block.marker {
+                    deadline(ui, task, colors);
+                }
             })
             .response
             .rect;
@@ -269,30 +299,98 @@ impl Block {
                     colors.muted,
                 );
             }
-            Some(Marker::Task(done)) => {
-                let area = Rect::from_center_size(center, Vec2::splat(16.));
-                p.rect_stroke(
-                    area,
-                    5.,
-                    Stroke::new(
-                        1.25_f32,
-                        colors.muted.gamma_multiply(if done { 0.55 } else { 0.85 }),
-                    ),
-                    StrokeKind::Inside,
-                );
-                if done {
-                    p.add(Shape::line(
-                        vec![
-                            center + vec2(-4., 0.),
-                            center + vec2(-1., 3.),
-                            center + vec2(4., -3.),
-                        ],
-                        Stroke::new(1.8_f32, colors.muted),
-                    ));
+            Some(Marker::Task(done, task)) => {
+                if let Some(task) = task {
+                    if checkbox(ui, center, task, colors) {
+                        self.clicked = Some(task.marker);
+                    }
+                } else {
+                    draw_check(p, center, done, colors.muted, colors.panel);
                 }
             }
             None => {}
         }
+    }
+}
+
+fn deadline(ui: &mut Ui, task: &Task, colors: &Palette) {
+    let Some(due) = task.due else {
+        return;
+    };
+    let now = chrono::Local::now();
+    let today = now.date_naive();
+    let color = if task.done {
+        colors.muted
+    } else if due < today || (due == today && task.time.is_some_and(|time| time < now.time())) {
+        colors.red
+    } else if due == today {
+        colors.accent
+    } else {
+        colors.muted
+    };
+    let calendar = egui_phosphor::regular::CALENDAR_BLANK;
+    let date = super::task_date::label(Some(due), today);
+    let mut label = format!("{calendar}  {date}");
+    if let Some(time) = task.time {
+        label.push_str(&format!(", {}", time.format("%H:%M")));
+    }
+    ui.label(RichText::new(label).size(12.5).color(color));
+}
+
+fn checkbox(ui: &Ui, center: Pos2, task: &Task, colors: &Palette) -> bool {
+    let area = Rect::from_center_size(center, Vec2::splat(22.));
+    let id = ui.make_persistent_id(("markdown-task", task.entry_id, task.marker));
+    let response = ui.interact(area, id, Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::Checkbox,
+            ui.is_enabled(),
+            task.done,
+            &task.title,
+        )
+    });
+    let hot = response.hovered() || response.has_focus();
+    let color = if task.done {
+        colors.muted
+    } else if hot && task.priority == 4 {
+        colors.accent
+    } else {
+        super::tasks::priority_color(task.priority, colors)
+    };
+    if hot {
+        let amount = if response.is_pointer_button_down_on() {
+            30
+        } else {
+            16
+        };
+        ui.painter()
+            .rect_filled(area, 7, super::theme::mix(colors.panel, color, amount));
+    }
+    draw_check(ui.painter(), center, task.done, color, colors.panel);
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if task.done {
+            "Вернуть в работу"
+        } else {
+            "Выполнить задачу"
+        })
+        .clicked()
+}
+
+fn draw_check(p: &Painter, center: Pos2, done: bool, color: Color32, panel: Color32) {
+    let rect = Rect::from_center_size(center, Vec2::splat(16.));
+    if done {
+        p.rect_filled(rect, 5, color);
+        p.add(Shape::line(
+            vec![
+                center + vec2(-4., 0.),
+                center + vec2(-1., 3.),
+                center + vec2(4., -3.),
+            ],
+            Stroke::new(1.8_f32, panel),
+        ));
+    } else {
+        p.rect_stroke(rect, 5, Stroke::new(1.5_f32, color), StrokeKind::Inside);
     }
 }
 
@@ -422,14 +520,15 @@ fn paragraph(
     }
 }
 
-pub(super) fn render(ui: &mut Ui, body: &str) {
+pub(super) fn render(ui: &mut Ui, body: &str, tasks: &[&Task]) -> Option<usize> {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.;
-        render_blocks(ui, body);
-    });
+        render_blocks(ui, body, tasks)
+    })
+    .inner
 }
 
-fn render_blocks(ui: &mut Ui, body: &str) {
+fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task]) -> Option<usize> {
     let colors = palette(ui.ctx());
     // Defer the hashtag parser until a plain text span actually contains '#'.
     let mut tags = std::iter::once(body)
@@ -438,7 +537,19 @@ fn render_blocks(ui: &mut Ui, body: &str) {
     let mut lists = Vec::new();
     let mut quotes = 0;
     let mut block = Block::default();
-    for (event, span) in parse(body).into_offset_iter() {
+    let mut hidden = 0..0;
+    for (mut event, mut span) in parse(body).into_offset_iter() {
+        // Clip the task suffix in the event stream. Parsing the original
+        // source keeps byte offsets valid for nested tasks, tags and links.
+        if let Event::Text(text) = &mut event {
+            if span.start < hidden.end && span.end > hidden.start && span.end <= hidden.end {
+                if span.start >= hidden.start {
+                    continue;
+                }
+                span.end = hidden.start;
+                *text = body[span.clone()].into();
+            }
+        }
         let depth = lists.len();
         let quote = quotes > 0;
         match event {
@@ -459,7 +570,19 @@ fn render_blocks(ui: &mut Ui, body: &str) {
                     _ => Marker::Bullet,
                 });
             }
-            Event::TaskListMarker(done) => block.marker = Some(Marker::Task(done)),
+            Event::TaskListMarker(done) => {
+                // Pulldown may include list indentation before the three-byte marker.
+                let marker = span.end - 3;
+                let task = tasks
+                    .binary_search_by_key(&marker, |task| task.marker)
+                    .ok()
+                    .map(|index| tasks[index])
+                    .filter(|task| {
+                        body[marker..].split(['\r', '\n']).next() == Some(task.source.as_str())
+                    });
+                hidden = task.and_then(Task::metadata_range).unwrap_or_default();
+                block.marker = Some(Marker::Task(done, task));
+            }
             Event::Start(Tag::BlockQuote(_)) => {
                 if !block.text.text.is_empty() {
                     block.flush(ui, depth, quotes, &colors);
@@ -558,6 +681,7 @@ fn render_blocks(ui: &mut Ui, body: &str) {
             _ => {}
         }
     }
+    block.clicked
 }
 
 #[cfg(test)]
@@ -569,7 +693,9 @@ mod tests {
         crate::ui::setup(&ctx);
         crate::ui::by_id(theme).apply(&ctx);
         ctx.run(Default::default(), |ctx| {
-            CentralPanel::default().show(ctx, |ui| render(ui, body));
+            let tasks = stash::store::tasks::parse(1, body, &[]);
+            let refs = tasks.iter().collect::<Vec<_>>();
+            CentralPanel::default().show(ctx, |ui| render(ui, body, &refs));
         })
     }
 
@@ -594,6 +720,90 @@ mod tests {
         assert_eq!(summary("```rs\nfn test() {}\n```").0, "fn test() {}");
         let long = format!("A{}", "я".repeat(2050));
         assert_eq!(summary(&long).0.chars().count(), 128);
+    }
+
+    #[test]
+    fn task_metadata_is_hidden_only_on_actual_checklist_lines() {
+        let body = concat!(
+            "- [ ] **Сверить** [API](https://example.org) #работа/отчёт @due(2001-08-03T08:05) @p1\r\n",
+            "  - [x] Согласовать @p2\r\n\r\n",
+            "Обычный текст @p1\n\n",
+            "```\n- [ ] пример @p1\n```",
+        );
+        let source = preview_source(body);
+        assert!(source.starts_with(
+            "- [ ] **Сверить** [API](https://example.org) #работа/отчёт\r\n  - [x] Согласовать\r\n"
+        ));
+        assert!(source.contains("- [ ] пример @p1"));
+        for theme in ["paper", "dark"] {
+            let output = paint(body, theme);
+            let title = galley(&output, "Сверить API #работа/отчёт");
+            assert!(title
+                .job
+                .sections
+                .iter()
+                .any(|s| s.format.underline.width > 0.));
+            assert_eq!(
+                title.job.sections.last().unwrap().leading_space,
+                Inline::Tag.padding()
+            );
+            galley(&output, "Согласовать");
+            galley(&output, "Обычный текст @p1");
+            galley(&output, "- [ ] пример @p1");
+            let calendar = egui_phosphor::regular::CALENDAR_BLANK;
+            galley(&output, &format!("{calendar}  3 августа 2001, 08:05"));
+        }
+    }
+
+    #[test]
+    fn clicking_a_nested_checkbox_returns_its_original_utf8_offset() {
+        use eframe::egui::Event as Input;
+        let body = "## План\n\n- [ ] Первая @p1\n  - [ ] Вторая @p2\n- [ ] Третья";
+        let tasks = stash::store::tasks::parse(1, body, &[]);
+        let refs = tasks.iter().collect::<Vec<_>>();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let frame = |events| {
+            let mut clicked = None;
+            let out = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        clicked = render(ui, body, &refs);
+                    });
+                },
+            );
+            (out, clicked)
+        };
+        let (output, clicked) = frame(vec![]);
+        assert!(clicked.is_none());
+        let priority = super::super::tasks::priority_color(2, &palette(&ctx));
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.stroke.color == priority && r.rect.size() == Vec2::splat(16.) =>
+                {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            })
+            .expect("second task");
+        let (hover, clicked) = frame(vec![Input::PointerMoved(pos)]);
+        assert!(clicked.is_none());
+        assert_eq!(hover.platform_output.cursor_icon, CursorIcon::PointingHand);
+        let button = |pressed| Input::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(frame(vec![button(true)]).1, None);
+        assert_eq!(frame(vec![button(false)]).1, body.find("[ ] Вторая"));
     }
 
     #[test]

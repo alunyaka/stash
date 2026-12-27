@@ -351,24 +351,17 @@ fn change_entry(tx: &Transaction<'_>, plan: &TagMove, id: i64) -> Result<()> {
 // A valid child such as #topic/abc may become a color when moved to the root.
 // Verify every occurrence, allowing only repeats of merged paths to disappear.
 fn valid_rewrite(plan: &TagMove, body: &str, rewritten: &str) -> bool {
-    let mut merged = HashSet::new();
-    if plan.is_merge() {
-        for span in tags::occurrences(body) {
-            if let Some(mapped) = plan.remap(&body[span]) {
-                merged.insert(mapped.to_lowercase());
-            }
-        }
-    }
-    let mut seen = HashSet::new();
+    let mut merge = plan
+        .is_merge()
+        .then(|| tags::merge_mapping(body, |tag| plan.remap(tag)));
     let wanted = tags::occurrences(body).filter_map(|span| {
+        let offset = span.start;
         let tag = &body[span];
-        let mapped = plan.remap(tag).unwrap_or_else(|| tag.to_owned());
-        if !merged.is_empty() {
-            let key = mapped.to_lowercase();
-            if merged.contains(&key) && !seen.insert(key) {
-                return None;
-            }
+        let mapped = match &mut merge {
+            Some(map) => map(offset, tag),
+            None => plan.remap(tag),
         }
+        .unwrap_or_else(|| tag.to_owned());
         (!mapped.is_empty()).then_some(mapped)
     });
     wanted.eq(tags::occurrences(rewritten).map(|span| &rewritten[span]))

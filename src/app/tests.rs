@@ -589,7 +589,7 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
 }
 
 // Sidebar coordinates shared by the drag and context-menu scenarios.
-const FIRST_TAG_Y: f32 = 250.;
+const FIRST_TAG_Y: f32 = 289.;
 const SECOND_TAG_Y: f32 = FIRST_TAG_Y + 37.;
 
 fn insert_note(s: &mut Session, body: &str, tags: Vec<String>) {
@@ -1501,4 +1501,68 @@ fn sorting_untagged_notes_keeps_the_position_and_shows_when_done() {
     assert!(s.app.rows.iter().all(|e| !e.tags.is_empty()));
     assert_eq!(s.app.filter, Filter::All);
     assert!(s.app.errors.is_empty());
+}
+
+#[test]
+fn task_dialog_parses_user_phrase_and_delivers_one_reminder_at_local_time() {
+    let mut s = Session::new();
+    click_label(&mut s, "Задачи");
+    assert!(s.app.page == Page::Tasks);
+    s.key(CTRL, Key::N);
+    s.frame(Default::default());
+    assert!(s.app.tasks.editing());
+    let tomorrow = chrono::Local::now().date_naive().succ_opt().unwrap();
+    s.event(Event::Text(
+        "завтра в 10:00 созвон с коллегой #работа/встречи".into(),
+    ));
+    s.frame(Default::default());
+    click_label(&mut s, "P1");
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(!s.app.tasks.editing());
+    let tasks = s.app.db.lock().unwrap().tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.title, "созвон с коллегой");
+    assert_eq!(task.priority, 1);
+    assert_eq!(task.tags, ["работа/встречи"]);
+    assert_eq!(task.due, Some(tomorrow));
+    assert_eq!(task.time, chrono::NaiveTime::from_hms_opt(10, 0, 0));
+    let due = tomorrow.and_hms_opt(10, 0, 0).unwrap();
+    assert_eq!(s.app.next_reminder, Some(due));
+    s.app
+        .poll_reminders(&s.ctx, due - chrono::TimeDelta::seconds(1));
+    assert!(s.app.reminders.is_empty());
+    s.app.poll_reminders(&s.ctx, due);
+    assert_eq!(s.app.reminders, ["10:00 · созвон с коллегой"]);
+    s.app.changed();
+    s.app.poll_reminders(&s.ctx, due);
+    assert_eq!(s.app.reminders.len(), 1);
+    assert!(s.app.next_reminder.is_none());
+}
+
+#[test]
+fn note_and_task_list_share_completion_and_cancel_pending_alarms() {
+    let mut s = Session::new();
+    s.key(CTRL, Key::N);
+    s.event(Event::Text("завтра в 10:00 сохранить макет".into()));
+    s.key(CTRL, Key::Enter);
+    assert_eq!(s.app.tasks.open_count(), 1);
+    assert!(s.app.next_reminder.is_some());
+    click_label(&mut s, "Задачи");
+    s.frame(Default::default());
+    let task = s.app.db.lock().unwrap().tasks().unwrap().remove(0);
+    let id = egui::Id::new(("task", task.entry_id, task.marker)).with("done");
+    let pos = s.ctx.read_response(id).unwrap().rect.center();
+    click(&mut s, pos, egui::PointerButton::Primary);
+    assert_eq!(s.app.tasks.open_count(), 0);
+    assert!(s.app.next_reminder.is_none());
+    assert!(s.app.rows[0].body.starts_with("- [x] сохранить макет"));
+    click_label(&mut s, "Завершённые");
+    click_label(&mut s, "Отдельная задача");
+    assert!(s.app.page == Page::Detail);
+    let task = s.app.db.lock().unwrap().tasks().unwrap().remove(0);
+    s.app.toggle_task(&task);
+    assert!(s.app.rows[0].body.starts_with("- [ ] сохранить макет"));
+    assert_eq!(s.app.tasks.open_count(), 1);
+    assert!(s.app.next_reminder.is_some());
 }

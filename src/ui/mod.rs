@@ -12,6 +12,9 @@ mod tag_actions;
 mod tag_icons;
 mod tag_svg;
 mod tag_tree;
+mod task_date;
+pub(crate) mod task_input;
+mod tasks;
 mod theme;
 mod thumbnails;
 use crate::app::{App, Confirm, Page};
@@ -26,6 +29,7 @@ pub use settings::{settings_window, Settings};
 use std::time::Instant;
 pub(crate) use suggest::dismiss_suggestions;
 pub(crate) use tag_icons::{IconChange, TagIcons};
+pub use tasks::TaskView;
 pub use theme::{by_id, Preset};
 use theme::{palette, Palette};
 pub(crate) use thumbnails::Thumbnails;
@@ -160,6 +164,45 @@ pub fn render(app: &mut App, ctx: &Context) {
                 });
             });
     }
+    if !app.reminders.is_empty() {
+        TopBottomPanel::top("reminders")
+            .frame(
+                Frame::new()
+                    .fill(colors.tint)
+                    .inner_margin(Margin::symmetric(14, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::BELL).size(20.).color(colors.accent));
+                    let more = app.reminders.len() - 1;
+                    let label = if more == 0 {
+                        app.reminders[0].clone()
+                    } else {
+                        format!("Ещё {more}   ·   {}", app.reminders[0])
+                    };
+                    ui.add_sized(
+                        [ui.available_width() - 156., 29.],
+                        Label::new(RichText::new(label).color(colors.ink)).truncate(),
+                    )
+                    .on_hover_text(app.reminders.join("\n"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if small_tool(ui, icon::X, "Закрыть напоминания", colors.muted).clicked()
+                        {
+                            app.reminders.clear();
+                        }
+                        if !app.editing()
+                            && !app.edit_tags
+                            && compact_button(ui, "Задачи").clicked()
+                        {
+                            app.reminders.clear();
+                            app.tasks.reset_filters();
+                            app.end_selection();
+                            app.navigate(Page::Tasks);
+                        }
+                    });
+                });
+            });
+    }
     if let Some((msg, until)) = &app.notice {
         let duration = until.saturating_duration_since(Instant::now());
         if duration.is_zero() {
@@ -174,10 +217,13 @@ pub fn render(app: &mut App, ctx: &Context) {
         }
     }
     list::show(app, ctx);
-    if app.page == Page::Compose {
-        editor::compose(app, ctx);
-    } else {
-        editor::detail(app, ctx);
+    match app.page {
+        Page::Tasks => tasks::board(app, ctx),
+        Page::Compose => editor::compose(app, ctx),
+        _ => editor::detail(app, ctx),
+    }
+    if app.tasks.editing() && app.confirm.is_none() {
+        tasks::dialog(app, ctx);
     }
     if app.help {
         // Keep the shortcut list and Close button visible at the 420 pt minimum.
@@ -197,7 +243,7 @@ pub fn render(app: &mut App, ctx: &Context) {
                     ("Ctrl + Alt + Space", "Быстрая запись"),
                     ("Ctrl + Alt + C", "Скопировать и сохранить"),
                     ("Ctrl + Alt + F", "Быстрый поиск"),
-                    ("Ctrl + N", "Новая запись в библиотеке"),
+                    ("Ctrl + N", "Новая запись или задача"),
                     ("Ctrl + E", "Редактировать запись"),
                     ("Ctrl + 0", "Оформление"),
                     ("Ctrl + Enter", "Сохранить"),

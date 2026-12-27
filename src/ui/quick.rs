@@ -10,6 +10,7 @@ pub struct Quick {
     visible: bool,
     activate: bool,
     confirm_clear: bool,
+    task_disabled: bool,
     draft: Draft,
     tags: String,
     previews: Previews,
@@ -54,8 +55,19 @@ impl Quick {
     }
 
     fn save(&mut self, db: &mut Store, ctx: &Context) -> bool {
-        self.draft.tags = parse_tags(&self.tags);
-        if let Err(err) = db.insert(&self.draft) {
+        let saved = Draft {
+            body: task_input::prepare(
+                &self.draft.body,
+                None,
+                !self.task_disabled,
+                chrono::Local::now().naive_local(),
+            ),
+            tags: parse_tags(&self.tags),
+            starred: self.draft.starred,
+            files: std::mem::take(&mut self.draft.files),
+        };
+        if let Err(err) = db.insert(&saved) {
+            self.draft.files = saved.files;
             self.error = Some(format!("{err:#}"));
             return false;
         }
@@ -115,6 +127,12 @@ impl Quick {
                         colors.accent,
                     );
                     ui.label(bold("Быстрая запись", 17.));
+                    if !self.confirm_clear {
+                        let now = chrono::Local::now().naive_local();
+                        if let Some(suggestion) = task_input::suggest(&self.draft.body, now) {
+                            task_input::badge(ui, &suggestion, &mut self.task_disabled, now.date());
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if tool(
                             ui,
@@ -135,6 +153,7 @@ impl Quick {
                             }
                             if compact_danger(ui, "Очистить").clicked() {
                                 self.draft = Draft::default();
+                                self.task_disabled = false;
                                 self.tags.clear();
                                 self.error = None;
                                 self.previews.clear();
@@ -145,10 +164,22 @@ impl Quick {
                                 }
                                 ctx.memory_mut(|m| m.request_focus(Id::new("quick-body")));
                             }
-                        } else if self.has_draft()
-                            && tool(ui, icon::TRASH, "Очистить черновик", colors.muted).clicked()
-                        {
-                            self.confirm_clear = true;
+                        } else {
+                            if self.has_draft()
+                                && tool(ui, icon::TRASH, "Очистить черновик", colors.muted)
+                                    .clicked()
+                            {
+                                self.confirm_clear = true;
+                            }
+                            if tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted)
+                                .clicked()
+                            {
+                                editor::insert_task(
+                                    ctx,
+                                    Id::new("quick-body"),
+                                    &mut self.draft.body,
+                                );
+                            }
                         }
                     });
                 });
@@ -162,7 +193,7 @@ impl Quick {
                     .max_height(h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        suggest::body(
+                        let response = suggest::body(
                             ui,
                             Id::new("quick-body"),
                             &mut self.draft.body,
@@ -171,6 +202,12 @@ impl Quick {
                             "Текст, #тег или скриншот…",
                             tags,
                         );
+                        if response.changed() {
+                            if self.draft.body.is_empty() {
+                                self.task_disabled = false;
+                            }
+                            ctx.request_repaint();
+                        }
                     });
                 if files {
                     editor::incoming(
@@ -249,6 +286,95 @@ pub fn quick_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_task_keeps_the_original_draft_on_error_then_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        let path = tmp.path().join("отчёт.log");
+        let text = "завтра в 10:00 проверить логи #сервер";
+        let mut quick = Quick {
+            visible: true,
+            tags: "#тест".into(),
+            draft: Draft {
+                body: text.into(),
+                starred: true,
+                files: vec![Incoming::File(path.clone())],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!quick.save(&mut store, &ctx));
+        assert!(quick.visible && quick.draft.starred && quick.error.is_some());
+        assert_eq!(quick.draft.body, text);
+        assert_eq!(quick.tags, "#тест");
+        assert!(matches!(quick.files(), [Incoming::File(file)] if file == &path));
+        assert!(store.search("", false, 1).unwrap().is_empty());
+
+        std::fs::write(&path, "ok").unwrap();
+        assert!(quick.save(&mut store, &ctx));
+        let entries = store.search("#тест", true, 1).unwrap();
+        let entry = &entries[0];
+        assert_eq!(entry.files.len(), 1);
+        assert!(entry.tags.iter().any(|tag| tag == "сервер"));
+        assert!(entry.body.starts_with("- [ ] проверить логи #сервер @due("));
+        assert!(entry.body.ends_with("T10:00)"));
+    }
+
+    #[test]
+    fn clicking_the_deadline_keeps_a_plain_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let text = "завтра в 10:00 созвон с коллегой";
+        let mut quick = Quick {
+            visible: true,
+            ..Default::default()
+        };
+        quick.draft.body = text.into();
+        let mut frame = |events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(620., 262.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    quick.draw(ctx, &mut store, &[]);
+                },
+            )
+        };
+        let output = frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(label) if label.galley.text().contains("Задача · Завтра 10:00") => {
+                    Some(label.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("task preview in the quick header");
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), button(true)]);
+        frame(vec![button(false)]);
+        frame(vec![Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        }]);
+        assert!(!quick.visible && !quick.task_disabled);
+        assert_eq!(store.search("", false, 1).unwrap()[0].body, text);
+    }
 
     #[test]
     fn quick_cancel_keeps_draft_and_save_only_closes_the_child() {

@@ -89,6 +89,7 @@ struct Target {
 
 fn can_change(app: &App) -> bool {
     !app.editing()
+        && !app.tasks.editing()
         && !app.edit_tags
         && !app.help
         && !app.settings.open
@@ -187,7 +188,11 @@ fn rows(
     let enabled = can_change(app);
     let mut hidden_under = None;
     let reveal = app.reveal_tag.take();
-    let current = app.query.trim().to_lowercase();
+    let current = if app.page == Page::Tasks {
+        format!("#{}", app.tasks.tag.to_lowercase())
+    } else {
+        app.query.trim().to_lowercase()
+    };
     for (index, (name, count)) in app.catalog.tags.iter().enumerate() {
         let depth = name.matches('/').take(stash::tags::MAX_DEPTH - 1).count();
         if hidden_under.is_some_and(|level| depth > level) {
@@ -197,7 +202,7 @@ fn rows(
         let parent = app.catalog.has_children(index);
         let expanded = app.expanded_tags.contains(&path);
         hidden_under = (parent && !expanded).then_some(depth);
-        let selected = app.filter != crate::store::Filter::Untagged
+        let selected = (app.page == Page::Tasks || app.filter != crate::store::Filter::Untagged)
             && current.strip_prefix('#') == Some(&path);
         let indent = depth.min(5) as f32 * 13.;
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 33.), Sense::hover());

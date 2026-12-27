@@ -49,53 +49,67 @@ pub fn rewrite(text: &str, remap: impl Fn(&str) -> Option<String>) -> String {
     if !text.contains('#') {
         return text.to_owned();
     }
-    render(text, remap, false)
+    render(text, |_, tag| remap(tag), false)
 }
 
-/// Keep only the first spelling of each destination actually mapped in this
-/// note. An existing destination may occur before its source. Discover those
-/// paths first without retaining a separate edit for every repeated hashtag.
+/// Keep the first spelling of each merged path in the note, and independently
+/// on each task. A label on one task must not be erased by one on a sibling.
 pub(crate) fn merge(text: &str, remap: impl Fn(&str) -> Option<String>) -> String {
     if !text.contains('#') {
         return text.to_owned();
     }
+    render(text, merge_mapping(text, remap), true)
+}
+
+pub(crate) fn merge_mapping(
+    text: &str,
+    remap: impl Fn(&str) -> Option<String>,
+) -> impl FnMut(usize, &str) -> Option<String> + '_ {
+    let tasks: Vec<_> = crate::store::tasks::lines(text)
+        .map(|(range, _)| range)
+        .collect();
+    let scope = move |offset| {
+        let n = tasks.partition_point(|r| r.end <= offset);
+        tasks
+            .get(n)
+            .filter(|r| r.contains(&offset))
+            .map(|r| r.start)
+    };
+    // A destination can precede its source. Discover affected paths first.
     let mut changes = HashMap::new();
     let mut seen = HashMap::new();
     for span in occurrences(text) {
-        let original = &text[span];
+        let original = &text[span.clone()];
         if let Some(target) = remap(original) {
-            seen.insert(target.to_lowercase(), false);
+            seen.insert((scope(span.start), target.to_lowercase()), false);
             changes.insert(original, target);
         }
     }
-    if changes.is_empty() {
-        return text.to_owned();
+    move |offset, original| {
+        let replacement = changes.get(original);
+        let key = replacement.map_or(original, String::as_str).to_lowercase();
+        if seen
+            .get_mut(&(scope(offset), key))
+            .is_some_and(|flag| std::mem::replace(flag, true))
+        {
+            Some(String::new())
+        } else {
+            replacement.cloned()
+        }
     }
-    render(
-        text,
-        |original| {
-            let replacement = changes.get(original);
-            let key = replacement.map_or(original, String::as_str).to_lowercase();
-            if seen
-                .get_mut(&key)
-                .is_some_and(|flag| std::mem::replace(flag, true))
-            {
-                Some(String::new())
-            } else {
-                replacement.cloned()
-            }
-        },
-        true,
-    )
 }
 
-fn render(text: &str, mut remap: impl FnMut(&str) -> Option<String>, merge_list: bool) -> String {
+fn render(
+    text: &str,
+    mut remap: impl FnMut(usize, &str) -> Option<String>,
+    merge_list: bool,
+) -> String {
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;
     let mut last_end = 0;
     for span in occurrences(text) {
         let tag = &text[span.clone()];
-        let replacement = remap(tag);
+        let replacement = remap(span.start, tag);
         let name = replacement.as_deref().unwrap_or(tag);
         output.push_str(&text[copied..span.start - 1]);
         copied = span.end;
@@ -171,7 +185,7 @@ pub fn active(text: &str, cursor: usize) -> Option<Range<usize>> {
     Some(start..start + 1 + raw.chars().count())
 }
 
-fn protected(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+pub(crate) fn protected(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     Parser::new(text)
         .into_offset_iter()
         .filter_map(|(event, span)| match event {

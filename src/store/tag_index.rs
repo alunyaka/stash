@@ -43,6 +43,7 @@ impl TagIndex {
             params![self.manual_count, id],
         )?;
         ensure!(n == 1, "Запись не найдена");
+        super::reminders::transfer_claim(tx, id, body)?;
         let n = tx.execute(
             "UPDATE content SET body=?,tags=?,tag_keys=? WHERE rowid=?",
             params![body, self.labels, self.keys, id],

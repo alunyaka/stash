@@ -192,10 +192,23 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
             app.catalog.untagged,
         ),
     ] {
-        let active = app.filter == filter && !is_tag;
+        let active = app.page != Page::Tasks && app.filter == filter && !is_tag;
         if nav(ui, glyph, title, Some(count), active, narrow) {
             app.select_filter(filter);
         }
+    }
+    if nav(
+        ui,
+        icon::CHECK_SQUARE,
+        "Задачи",
+        Some(app.tasks.open_count()),
+        app.page == Page::Tasks,
+        narrow,
+    ) && !app.edit_tags
+    {
+        app.end_selection();
+        app.tasks.reset_filters();
+        app.navigate(Page::Tasks);
     }
     if narrow {
         app.tag_menu.take();
@@ -496,6 +509,9 @@ pub fn show(app: &mut App, ctx: &Context) {
                 .inner_margin(10)
                 .show(ui, |ui| sidebar(app, ui, narrow, width >= 910.));
         });
+    if app.page == Page::Tasks {
+        return;
+    }
     if narrow && tag_tree::peek_sidebar(app, ctx, rail) {
         // Overlay rather than resizing the results under the pointer.
         Area::new(Id::new("note-drop-sidebar"))

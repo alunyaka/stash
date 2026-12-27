@@ -24,6 +24,8 @@ pub enum Action {
     Warning(String),
     Unavailable(String),
     Available,
+    ReminderTick,
+    NotificationClick,
 }
 
 pub struct Shell {
@@ -39,6 +41,7 @@ const LIBRARY: usize = 2;
 const CAPTURE: usize = 3;
 const QUIT: usize = 4;
 const SEARCH: usize = 5;
+const NOTIFICATION: usize = 6;
 const HOTKEYS: [(usize, u32, &str); 3] = [
     (COMPOSE, VK_SPACE as u32, "Ctrl+Alt+Space"),
     (SEARCH, b'F' as u32, "Ctrl+Alt+F"),
@@ -48,6 +51,7 @@ const TRAY: u32 = WM_APP + 1;
 const MENU: u32 = WM_APP + 2;
 const RESTART: u32 = WM_APP + 3;
 const BALLOON: u32 = WM_APP + 4;
+const SCHEDULE: u32 = WM_APP + 5;
 const CLASS: *const u16 = w!("Stash.Tray");
 
 // Opening the EXE again should bring back a hidden tray window.
@@ -110,10 +114,17 @@ pub fn start(ctx: egui::Context, icon: egui::IconData, main_hwnd: isize) -> io::
 }
 
 impl Shell {
-    pub fn notify(&self, message: &str) {
+    /// Arm one wakeup on the existing tray thread, even when winit is hidden.
+    pub fn schedule(&self, delay_ms: u32) {
+        unsafe {
+            PostMessageW(self.hwnd as HWND, SCHEDULE, delay_ms as usize, 0);
+        }
+    }
+
+    pub fn notify(&self, message: &str, reminder: bool) {
         if self.balloons.send(message.to_owned()).is_ok() {
             unsafe {
-                PostMessageW(self.hwnd as HWND, BALLOON, 0, 0);
+                PostMessageW(self.hwnd as HWND, BALLOON, reminder as usize, 0);
             }
         }
     }
@@ -195,7 +206,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     match msg {
         TRAY => {
             let command = match lp as u32 {
-                WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK => LIBRARY,
+                WM_LBUTTONDBLCLK => LIBRARY,
+                NIN_BALLOONUSERCLICK => NOTIFICATION,
                 WM_RBUTTONUP => menu(hwnd),
                 _ => 0,
             };
@@ -288,6 +300,7 @@ fn run(hwnd: HWND, icon: egui::IconData, balloons: mpsc::Receiver<String>, send:
         }
     };
     install();
+    let mut reminder = false;
     let mut msg: MSG = unsafe { zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
         match msg.message {
@@ -295,6 +308,11 @@ fn run(hwnd: HWND, icon: egui::IconData, balloons: mpsc::Receiver<String>, send:
                 COMPOSE => send(Action::Compose),
                 SEARCH if msg.message == WM_HOTKEY => send(Action::Search),
                 LIBRARY if msg.message == MENU => send(Action::Library),
+                NOTIFICATION if msg.message == MENU => send(if reminder {
+                    Action::NotificationClick
+                } else {
+                    Action::Library
+                }),
                 CAPTURE if msg.message == WM_HOTKEY => {
                     send(Action::Capture(crate::capture::selection()))
                 }
@@ -302,13 +320,32 @@ fn run(hwnd: HWND, icon: egui::IconData, balloons: mpsc::Receiver<String>, send:
                 _ => {}
             },
             RESTART => install(),
+            SCHEDULE if msg.hwnd == hwnd => unsafe {
+                KillTimer(hwnd, 1);
+                if msg.wParam != 0 {
+                    SetTimer(hwnd, 1, msg.wParam as u32, None);
+                }
+            },
+            WM_TIMER if msg.hwnd == hwnd && msg.wParam == 1 => {
+                unsafe {
+                    KillTimer(hwnd, 1);
+                }
+                send(Action::ReminderTick);
+            }
             BALLOON => {
                 if let Ok(message) = balloons.try_recv() {
+                    reminder = msg.wParam != 0;
                     let info = NOTIFYICONDATAW {
                         uFlags: NIF_INFO,
-                        szInfoTitle: wide("Stash"),
+                        szInfoTitle: wide(if reminder {
+                            "Stash · Напоминание"
+                        } else {
+                            "Stash"
+                        }),
                         szInfo: wide(&message),
-                        dwInfoFlags: NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME,
+                        dwInfoFlags: NIIF_INFO
+                            | NIIF_RESPECT_QUIET_TIME
+                            | if reminder { 0 } else { NIIF_NOSOUND },
                         ..tray
                     };
                     unsafe {

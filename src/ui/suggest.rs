@@ -239,7 +239,7 @@ impl Menu {
     }
 }
 
-fn field(
+pub(super) fn field(
     ui: &mut Ui,
     id: Id,
     text: &mut String,

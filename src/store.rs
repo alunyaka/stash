@@ -1,9 +1,11 @@
 //! Local SQLite store. External files are imported only on explicit saves.
 
 mod relocation;
+mod reminders;
 mod tag_icons;
 mod tag_index;
 mod tag_move;
+pub mod tasks;
 
 pub use tag_icons::{CustomIcon, TagIcon, MAX_CUSTOM_ICONS, MAX_ICON_BYTES};
 use tag_index::TagIndex;
@@ -223,6 +225,7 @@ impl Store {
                 params![draft.starred, folder, tags.manual_count, id, previous],
             )?;
             ensure!(n == 1, "Запись была удалена или изменена");
+            reminders::transfer_claim(&tx, id, &draft.body)?;
             let file_text = (!unchanged).then_some(&staged.file_text);
             let n = tx.execute(
                 "UPDATE content SET body=?,tags=?,tag_keys=?,file_text=coalesce(?,file_text) WHERE rowid=?",

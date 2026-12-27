@@ -28,10 +28,25 @@ pub(super) fn tag_field(
     suggest::tags(ui, id, buffer, width, tags)
 }
 
+pub(super) fn insert_task(ctx: &Context, id: Id, text: &mut String) {
+    use eframe::egui::text::{CCursor, CCursorRange};
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str("- [ ] ");
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::one(CCursor::new(text.chars().count()))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
 pub fn compose(app: &mut App, ctx: &Context) {
     let colors = palette(ctx);
     let editing = app.editing();
     let mut cancel = false;
+    let body_id = Id::new(if editing { "edit-body" } else { "draft" });
     // Dispatch after the editor so a paste and save in one frame never lose text.
     let mut save = app.confirm.is_none()
         && !app.help
@@ -62,6 +77,10 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     let draft = app.active_draft();
                     if star(ui, draft.starred).clicked() {
                         draft.starred = !draft.starred;
+                    }
+                    if tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted).clicked()
+                    {
+                        insert_task(ctx, body_id, &mut draft.body);
                     }
                     if editing {
                         cancel = button(ui, "Отмена")
@@ -148,7 +167,14 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 } else {
                     (height * 0.32).min(134.)
                 };
-                let text_height = (height - files_height - 96.).max(60.);
+                let now = chrono::Local::now().naive_local();
+                let suggestion = if editing {
+                    None
+                } else {
+                    task_input::suggest(&draft.body, now)
+                };
+                let reserve = if suggestion.is_some() { 36. } else { 0. };
+                let text_height = (height - files_height - reserve - 96.).max(60.);
                 ScrollArea::vertical()
                     .id_salt(("text", editing))
                     .max_height(text_height)
@@ -156,18 +182,24 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     .show(ui, |ui| {
                         let response = suggest::body(
                             ui,
-                            Id::new(if editing { "edit-body" } else { "draft" }),
+                            body_id,
                             &mut draft.body,
                             text_height,
                             FontId::monospace(14.),
                             "Введите текст или вставьте скриншот, код, файлы…",
                             &app.catalog.tags,
                         );
+                        if response.changed() && draft.body.is_empty() && !editing {
+                            app.disable_schedule = false;
+                        }
                         if app.focus && app.page == Page::Compose {
                             response.request_focus();
                             app.focus = false;
                         }
                     });
+                if let Some(parsed) = suggestion {
+                    task_input::badge(ui, &parsed, &mut app.disable_schedule, now.date());
+                }
                 if files_height > 0. {
                     incoming(
                         ui,
@@ -577,6 +609,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
     };
     let mut error = None;
     let mut query = None;
+    let mut toggle_task = None;
     CentralPanel::default()
         .frame(
             Frame::new()
@@ -609,7 +642,12 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                         .wrap(),
                                 );
                             } else {
-                                markdown::render(ui, &entry.body);
+                                let tasks = app.tasks.for_entry(entry.id);
+                                let marker = markdown::render(ui, &entry.body, &tasks);
+                                if let Some(marker) = marker {
+                                    toggle_task =
+                                        tasks.into_iter().find(|t| t.marker == marker).cloned();
+                                }
                             }
                         }
                         if !entry.files.is_empty() && !entry.body.is_empty() {
@@ -636,6 +674,9 @@ pub fn detail(app: &mut App, ctx: &Context) {
         });
     if let Some(err) = error {
         app.error(err);
+    }
+    if let Some(task) = toggle_task {
+        app.toggle_task(&task);
     }
     if let Some(query) = query {
         app.toggle_tag(query);

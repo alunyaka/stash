@@ -1,0 +1,910 @@
+//! Task view and editor. Each item refers to a checkbox in a saved note.
+use super::*;
+use crate::{
+    app::parse_tags,
+    store::tasks::{Task, TaskDraft},
+};
+use chrono::{Local, NaiveDate, NaiveTime};
+use theme::mix;
+
+pub(super) fn priority_color(priority: u8, c: &Palette) -> Color32 {
+    match (priority, c.dark) {
+        (1, false) => Color32::from_rgb(210, 58, 60),
+        (1, true) => Color32::from_rgb(255, 120, 122),
+        (2, false) => Color32::from_rgb(198, 108, 16),
+        (2, true) => Color32::from_rgb(255, 174, 85),
+        (3, false) => Color32::from_rgb(52, 112, 203),
+        (3, true) => Color32::from_rgb(116, 173, 255),
+        _ => c.muted,
+    }
+}
+
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+enum Scope {
+    #[default]
+    Active,
+    Today,
+    Upcoming,
+    Done,
+}
+
+#[derive(Default)]
+pub struct TaskView {
+    items: Vec<Task>,
+    scope: Scope,
+    query: String,
+    pub(crate) tag: String,
+    priority: u8,
+    form: Option<Form>,
+    reset_scroll: bool,
+    reveal: Option<i64>,
+}
+
+impl TaskView {
+    pub(crate) fn replace(&mut self, items: Vec<Task>) {
+        self.items = items;
+    }
+
+    pub(crate) fn next_time(
+        &self,
+        after: Option<chrono::NaiveDateTime>,
+    ) -> Option<chrono::NaiveDateTime> {
+        self.items
+            .iter()
+            .filter(|t| !t.done)
+            .filter_map(|t| Some(t.due?.and_time(t.time?)))
+            .filter(|time| after.is_none_or(|a| *time > a))
+            .min()
+    }
+
+    pub(crate) fn for_entry(&self, id: i64) -> Vec<&Task> {
+        self.items.iter().filter(|t| t.entry_id == id).collect()
+    }
+
+    pub(crate) fn open_count(&self) -> usize {
+        self.items.iter().filter(|t| !t.done).count()
+    }
+
+    pub(crate) fn reset_filters(&mut self) {
+        self.scope = Scope::Active;
+        self.priority = 0;
+        self.query.clear();
+        self.tag.clear();
+        self.reset_scroll = true;
+    }
+
+    pub(crate) fn toggle_tag(&mut self, tag: &str) {
+        if self.tag.to_lowercase() == tag.to_lowercase() {
+            self.tag.clear();
+        } else {
+            self.tag = tag.to_owned();
+        }
+        self.reset_scroll = true;
+    }
+
+    pub(crate) fn editing(&self) -> bool {
+        self.form.is_some()
+    }
+
+    pub(crate) fn new_task(&mut self, ctx: &Context) {
+        let mut draft = TaskDraft::default();
+        let today = Local::now().date_naive();
+        if self.scope == Scope::Today {
+            draft.due = Some(today);
+        } else if self.scope == Scope::Upcoming {
+            draft.due = today.succ_opt();
+        }
+        if self.priority != 0 {
+            draft.priority = self.priority;
+        }
+        if !self.tag.is_empty() {
+            draft.tags.push(self.tag.clone());
+        }
+        self.form = Some(Form::new(ctx, None, draft));
+    }
+
+    fn filtered(&self, today: NaiveDate) -> Vec<usize> {
+        let query = self.query.to_lowercase();
+        let tag = self.tag.to_lowercase();
+        let mut indices: Vec<_> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                if (self.scope == Scope::Done) != t.done
+                    || (self.priority != 0 && t.priority != self.priority)
+                    || (self.scope == Scope::Today && !t.due.is_some_and(|d| d <= today))
+                    || (self.scope == Scope::Upcoming && !t.due.is_some_and(|d| d > today))
+                {
+                    return false;
+                }
+                if query.is_empty() && tag.is_empty() {
+                    return true;
+                }
+                let matches_tag = |key: &str| {
+                    t.tags.iter().chain(&t.inherited_tags).any(|s| {
+                        let s = s.to_lowercase();
+                        s == key || s.strip_prefix(key).is_some_and(|r| r.starts_with('/'))
+                    })
+                };
+                if !tag.is_empty() && !matches_tag(&tag) {
+                    return false;
+                }
+                let haystack = format!(
+                    "{} {} {} {}",
+                    t.title,
+                    t.note,
+                    t.tags.join(" "),
+                    t.inherited_tags.join(" ")
+                )
+                .to_lowercase();
+                query.split_whitespace().all(|word| {
+                    word.strip_prefix('#')
+                        .map_or_else(|| haystack.contains(word), matches_tag)
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        indices.sort_by_key(|i| {
+            let t = &self.items[*i];
+            (
+                t.due.unwrap_or(NaiveDate::MAX),
+                t.priority,
+                t.time.is_none(),
+                t.time,
+            )
+        });
+        indices
+    }
+}
+
+fn section(t: &Task, today: NaiveDate) -> &'static str {
+    if t.done {
+        return "Завершённые";
+    }
+    match t.due.map(|d| (d - today).num_days()) {
+        Some(n) if n < 0 => "Просрочено",
+        Some(0) => "Сегодня",
+        Some(1) => "Завтра",
+        Some(_) => "Позже",
+        None => "Без срока",
+    }
+}
+
+fn when(due: Option<NaiveDate>, time: Option<NaiveTime>, today: NaiveDate) -> String {
+    let mut label = task_date::label(due, today);
+    if let Some(time) = time {
+        label.push_str(&format!(", {}", time.format("%H:%M")));
+    }
+    label
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Toggle(usize),
+    Edit(usize),
+    Open(i64),
+}
+
+fn row(ui: &mut Ui, index: usize, t: &Task, today: NaiveDate, c: Palette) -> Option<Action> {
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::hover());
+    if !ui.is_rect_visible(area) {
+        return None;
+    }
+    let id = Id::new(("task", t.entry_id, t.marker));
+    let body = ui
+        .interact(area, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let center = area.left_top() + vec2(20., 24.);
+    let circle = ui
+        .interact(
+            Rect::from_center_size(center, Vec2::splat(33.)),
+            id.with("done"),
+            Sense::click(),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if t.done {
+            "Вернуть в работу"
+        } else {
+            "Выполнить"
+        });
+    circle.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), t.done, &t.title)
+    });
+    let p = ui.painter();
+    let hot = ui.rect_contains_pointer(area);
+    if hot || body.has_focus() {
+        p.rect_filled(area.shrink2(vec2(0., 2.)), 9, c.hover);
+    }
+    let ink = if t.done {
+        c.muted
+    } else {
+        priority_color(t.priority, &c)
+    };
+    let fill = if t.done {
+        c.muted
+    } else {
+        mix(
+            c.panel,
+            ink,
+            if circle.hovered() {
+                20
+            } else if t.priority < 4 {
+                7
+            } else {
+                0
+            },
+        )
+    };
+    p.circle(center, 9.5, fill, Stroke::new(1.6_f32, ink));
+    if t.done || circle.hovered() {
+        p.text(
+            center,
+            Align2::CENTER_CENTER,
+            icon::CHECK,
+            FontId::proportional(14.),
+            if t.done { c.panel } else { ink },
+        );
+    }
+    let left = area.left() + 41.;
+    let right = area.right() - 10.;
+    let due = when(t.due, t.time, today);
+    let late = t.due.is_some_and(|d| {
+        d < today || (d == today && t.time.is_some_and(|v| v < Local::now().time()))
+    });
+    let date_color = if t.done {
+        c.muted
+    } else if late {
+        c.red
+    } else if t.due == Some(today) {
+        c.accent
+    } else {
+        c.muted
+    };
+    let date_rect = if t.due.is_some() {
+        p.text(
+            pos2(right, center.y),
+            Align2::RIGHT_CENTER,
+            format!("{}  {due}", icon::CALENDAR_BLANK),
+            FontId::proportional(13.),
+            date_color,
+        )
+    } else {
+        Rect::from_min_size(pos2(right, center.y), Vec2::ZERO)
+    };
+    let heading = Rect::from_min_max(
+        pos2(left, center.y - 11.),
+        pos2(date_rect.left() - 14., center.y + 11.),
+    );
+    let title = if t.title.is_empty() {
+        "Без названия"
+    } else {
+        &t.title
+    };
+    let font = FontId::proportional(16.);
+    list::line(
+        p,
+        heading,
+        title,
+        font.clone(),
+        if t.done { c.muted } else { c.ink },
+    );
+    if t.done {
+        let width = p
+            .layout_no_wrap(title.to_owned(), font, c.muted)
+            .size()
+            .x
+            .min(heading.width());
+        p.hline(left..=left + width, center.y, Stroke::new(1_f32, c.muted));
+    }
+    let y = area.top() + 47.;
+    let width = p
+        .layout_no_wrap(t.note.clone(), FontId::proportional(12.5), c.muted)
+        .size()
+        .x;
+    let source_area = Rect::from_min_size(
+        pos2(left, y - 11.),
+        vec2((width + 22.).min(area.width() * 0.38), 22.),
+    );
+    let source = ui
+        .interact(source_area, id.with("note"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!("Открыть запись «{}»", t.note));
+    list::line(
+        p,
+        source_area,
+        &format!("{}  {}", icon::NOTE, t.note),
+        FontId::proportional(12.5),
+        if source.hovered() { c.accent } else { c.muted },
+    );
+    if t.priority < 4 {
+        p.text(
+            pos2(right, y),
+            Align2::RIGHT_CENTER,
+            format!("{}  P{}", icon::FLAG, t.priority),
+            bold_font(12.),
+            ink,
+        );
+    }
+    let mut x = source_area.right() + 12.;
+    let end = right - 50.;
+    let mut shown = std::collections::HashSet::new();
+    for tag in t
+        .tags
+        .iter()
+        .chain(&t.inherited_tags)
+        .filter(|s| shown.insert(s.to_lowercase()))
+        .take(4)
+    {
+        if x + 38. > end {
+            break;
+        }
+        let name = format!("#{tag}");
+        let font = FontId::proportional(12.);
+        let w = (p
+            .layout_no_wrap(name.clone(), font.clone(), c.accent)
+            .size()
+            .x
+            + 14.)
+            .min(end - x);
+        let rect = Rect::from_min_size(pos2(x, y - 10.), vec2(w, 20.));
+        p.rect_filled(rect, 7, c.tint);
+        list::line(p, rect.shrink2(vec2(7., 0.)), &name, font, c.accent);
+        x += w + 5.;
+    }
+    p.hline(
+        left..=right,
+        area.bottom(),
+        Stroke::new(1_f32, mix(c.panel, c.ink, 9)),
+    );
+    if circle.clicked() {
+        Some(Action::Toggle(index))
+    } else if source.clicked() {
+        Some(Action::Open(t.entry_id))
+    } else if body.clicked() {
+        Some(Action::Edit(index))
+    } else {
+        None
+    }
+}
+
+fn filters(view: &mut TaskView, ui: &mut Ui, c: Palette) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.;
+        for (scope, title) in [
+            (Scope::Active, "Активные"),
+            (Scope::Today, "Сегодня"),
+            (Scope::Upcoming, "Предстоит"),
+            (Scope::Done, "Завершённые"),
+        ] {
+            let r = tab_button(ui, title, scope == view.scope);
+            let r = if scope == Scope::Today {
+                r.on_hover_text("На сегодня и просроченные")
+            } else {
+                r
+            };
+            if r.clicked() {
+                view.scope = scope;
+                view.reset_scroll = true;
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let title = if view.priority == 0 {
+                "Приоритет".into()
+            } else {
+                format!("P{}", view.priority)
+            };
+            let color = priority_color(view.priority, &c);
+            ComboBox::from_id_salt("priorities")
+                .width(108.)
+                .selected_text(
+                    RichText::new(format!("{}  {title}", icon::FLAG))
+                        .color(color)
+                        .size(13.),
+                )
+                .show_ui(ui, |ui| {
+                    for (n, title) in [
+                        "Все",
+                        "P1 · Срочный",
+                        "P2 · Высокий",
+                        "P3 · Средний",
+                        "P4 · Обычный",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        if ui
+                            .selectable_value(&mut view.priority, n as u8, *title)
+                            .changed()
+                        {
+                            view.reset_scroll = true;
+                        }
+                    }
+                });
+        });
+    });
+    if !view.tag.is_empty() {
+        ui.horizontal(|ui| {
+            if compact_button(ui, format!("#{}    {}", view.tag, icon::X)).clicked() {
+                view.tag.clear();
+                view.reset_scroll = true;
+            }
+        });
+    }
+}
+
+fn search(view: &mut TaskView, ui: &mut Ui, width: f32, c: Palette) {
+    Frame::new()
+        .fill(c.pale)
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.set_width(width - 20.);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(icon::MAGNIFYING_GLASS)
+                        .color(c.muted)
+                        .size(17.),
+                );
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut view.query)
+                            .id(Id::new("task-search"))
+                            .frame(false)
+                            .font(FontId::proportional(14.))
+                            .desired_width(width - 83.)
+                            .min_size(vec2(0., 26.))
+                            .vertical_align(Align::Center)
+                            .hint_text("Поиск по задачам и #тегам"),
+                    )
+                    .changed()
+                {
+                    view.reset_scroll = true;
+                }
+                if !view.query.is_empty()
+                    && small_tool(ui, icon::X, "Очистить поиск", c.muted).clicked()
+                {
+                    view.query.clear();
+                    view.reset_scroll = true;
+                }
+            });
+        });
+}
+
+pub(super) fn board(app: &mut App, ctx: &Context) {
+    let c = palette(ctx);
+    let today = Local::now().date_naive();
+    let mut action = None;
+    let view = &mut app.tasks;
+    let margin = ((ctx.available_rect().width() - 880.) / 2.).clamp(22., 110.);
+    CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(c.panel)
+                .inner_margin(Margin::symmetric(margin as i8, 18)),
+        )
+        .show(ctx, |ui| {
+            let width = ui.available_width();
+            let compact = width < 690.;
+            ui.horizontal(|ui| {
+                ui.label(bold("Задачи", 28.).color(c.ink));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary(ui, format!("{}  Добавить задачу", icon::PLUS)).clicked()
+                    {
+                        view.new_task(ctx);
+                    }
+                    if !compact {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add_space((ui.available_width() - 280.).max(0.));
+                            search(view, ui, 272., c);
+                        });
+                    }
+                });
+            });
+            if compact {
+                search(view, ui, width, c);
+            }
+            ui.add_space(6.);
+            filters(view, ui, c);
+            let reveal = view.reveal.take();
+            let indices = view.filtered(today);
+            if indices.is_empty() {
+                ui.add_space((ui.available_height() * 0.24).max(10.));
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(icon::LIST_CHECKS).size(48.).color(c.accent));
+                    if view.items.is_empty() {
+                        ui.label(bold("Пока нет задач", 20.));
+                        ui.label(small(
+                            "Добавьте задачу здесь или начните строку в заметке с «- [ ] ».",
+                        ));
+                    } else {
+                        ui.label(bold(
+                            if view.scope == Scope::Active && view.open_count() == 0 {
+                                "Все задачи выполнены"
+                            } else {
+                                "Нет подходящих задач"
+                            },
+                            19.,
+                        ));
+                        if compact_button(ui, "Показать активные задачи").clicked()
+                        {
+                            view.reset_filters();
+                        }
+                    }
+                });
+                return;
+            }
+            let mut list = ScrollArea::vertical()
+                .id_salt("task-list")
+                .auto_shrink([false, false]);
+            if std::mem::take(&mut view.reset_scroll) {
+                list = list.vertical_scroll_offset(0.);
+            }
+            list.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                for group in indices.chunk_by(|a, b| {
+                    section(&view.items[*a], today) == section(&view.items[*b], today)
+                }) {
+                    let label = section(&view.items[group[0]], today);
+                    ui.add_space(20.);
+                    ui.horizontal(|ui| {
+                        let color = if label == "Просрочено" {
+                            c.red
+                        } else {
+                            c.ink
+                        };
+                        ui.label(bold(label, 16.).color(color));
+                        ui.label(small(group.len().to_string()).color(c.muted));
+                    });
+                    ui.add_space(6.);
+                    for i in group {
+                        if Some(view.items[*i].entry_id) == reveal {
+                            ui.scroll_to_cursor(Some(Align::Center));
+                        }
+                        if let Some(a) = row(ui, *i, &view.items[*i], today, c) {
+                            action = Some(a);
+                        }
+                    }
+                }
+            });
+        });
+    match action {
+        Some(Action::Toggle(i)) => {
+            let task = view.items[i].clone();
+            app.toggle_task(&task);
+        }
+        Some(Action::Edit(i)) => {
+            let t = view.items[i].clone();
+            let draft = TaskDraft::from(&t);
+            view.form = Some(Form::new(ctx, Some(t), draft));
+        }
+        Some(Action::Open(id)) => app.open_task_note(id),
+        None => {}
+    }
+}
+
+struct Form {
+    original: Option<Task>,
+    draft: TaskDraft,
+    tags: String,
+    time: String,
+    detected: Option<stash::natural::Parsed>,
+    month: NaiveDate,
+    calendar: bool,
+    focus: bool,
+    error: Option<String>,
+}
+
+fn clock(time: Option<NaiveTime>) -> String {
+    time.map_or_else(String::new, |v| v.format("%H:%M").to_string())
+}
+
+impl Form {
+    fn new(ctx: &Context, original: Option<Task>, draft: TaskDraft) -> Self {
+        for name in ["task-title", "task-tags", "task-time"] {
+            text_edit::TextEditState::default().store(ctx, Id::new(name));
+        }
+        Self {
+            time: clock(draft.time),
+            tags: draft
+                .tags
+                .iter()
+                .map(|s| format!("#{s}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            month: draft.due.unwrap_or_else(|| Local::now().date_naive()),
+            original,
+            draft,
+            detected: None,
+            calendar: false,
+            focus: true,
+            error: None,
+        }
+    }
+
+    // Only remove the phrase when accepting its date, either explicitly or on save.
+    fn apply_detection(&mut self) {
+        if let Some(date) = self.detected.take() {
+            self.draft.title = date.title;
+            self.draft.due = Some(date.due);
+            self.time = clock(date.time);
+        }
+    }
+
+    fn result(&self) -> anyhow::Result<TaskDraft> {
+        let mut d = self.draft.clone();
+        d.tags = parse_tags(&self.tags);
+        if let Some(p) = &self.detected {
+            d.title = p.title.clone();
+            d.due = Some(p.due);
+            d.time = p.time;
+        } else {
+            d.time = if self.time.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    NaiveTime::parse_from_str(self.time.trim(), "%H:%M").map_err(|_| {
+                        anyhow::anyhow!("Укажите время в формате ЧЧ:ММ, например 10:30")
+                    })?,
+                )
+            };
+        }
+        Ok(d)
+    }
+
+    fn fields(&mut self, ui: &mut Ui, tags: &[(String, usize)], c: Palette) {
+        let now = Local::now().naive_local();
+        let today = now.date();
+        let width = ui.available_width();
+        let title = if self.original.is_some() {
+            "Изменить задачу"
+        } else {
+            "Новая задача"
+        };
+        ui.label(bold(title, 21.));
+        ui.add_space(3.);
+        let id = Id::new("task-title");
+        let input = suggest::field(ui, id, &mut self.draft.title, true, tags, |ui, title| {
+            TextEdit::singleline(title)
+                .id(id)
+                .hint_text("Завтра в 10:00 созвон с коллегой")
+                .font(FontId::proportional(17.))
+                .desired_width(width)
+                .margin(Margin::symmetric(8, 9))
+                .show(ui)
+        });
+        if std::mem::take(&mut self.focus) {
+            input.request_focus();
+        }
+        if input.changed() {
+            self.error = None;
+            self.detected = stash::natural::parse(&self.draft.title, now);
+        }
+        if let Some(parsed) = &self.detected {
+            let label = when(Some(parsed.due), parsed.time, today);
+            let name = if parsed.time.is_some() {
+                "Напоминание"
+            } else {
+                "Срок"
+            };
+            if tag_chip(
+                ui,
+                &format!("{}  {name} · {label}   {}", icon::CALENDAR_CHECK, icon::X),
+            )
+            .on_hover_text("Оставить дату в тексте")
+            .clicked()
+            {
+                self.detected = None;
+            }
+        }
+        ui.horizontal(|ui| {
+            editor::tag_field(
+                ui,
+                Id::new("task-tags"),
+                &mut self.tags,
+                width - 38.,
+                c,
+                tags,
+            );
+        });
+        if let Some(original) = &self.original {
+            if !original.inherited_tags.is_empty() {
+                ui.add(
+                    Label::new(small(format!(
+                        "Из заметки   #{}",
+                        original.inherited_tags.join("  #")
+                    )))
+                    .truncate(),
+                );
+            }
+        }
+        ui.horizontal(|ui| {
+            let due = self.detected.as_ref().map(|p| p.due).or(self.draft.due);
+            if button(
+                ui,
+                format!("{}  {}", icon::CALENDAR_BLANK, task_date::label(due, today)),
+            )
+            .clicked()
+            {
+                self.calendar = true;
+                self.month = due.unwrap_or(today);
+            }
+            ui.add_space(5.);
+            ui.label(RichText::new(icon::BELL).size(18.).color(c.muted))
+                .on_hover_text("Время напоминания");
+            let mut time = self
+                .detected
+                .as_ref()
+                .map(|p| clock(p.time))
+                .unwrap_or_else(|| self.time.clone());
+            let response = ui.add(
+                TextEdit::singleline(&mut time)
+                    .id(Id::new("task-time"))
+                    .desired_width(64.)
+                    .hint_text("ЧЧ:ММ")
+                    .char_limit(5)
+                    .margin(Margin::symmetric(8, 6)),
+            );
+            if response.changed() {
+                self.apply_detection();
+                self.time = time;
+                if !self.time.is_empty() {
+                    self.draft.due.get_or_insert(today);
+                }
+                self.error = None;
+            }
+            if (!self.time.is_empty() || self.detected.as_ref().is_some_and(|p| p.time.is_some()))
+                && small_tool(ui, icon::X, "Убрать напоминание", c.muted).clicked()
+            {
+                self.apply_detection();
+                self.time.clear();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(small("Приоритет"));
+            for (p, name) in [
+                (1, "Срочный"),
+                (2, "Высокий"),
+                (3, "Средний"),
+                (4, "Обычный"),
+            ] {
+                let active = self.draft.priority == p;
+                let ink = priority_color(p, &c);
+                let mut control =
+                    Button::new(RichText::new(format!("{} P{p}", icon::FLAG)).color(ink))
+                        .min_size(vec2(62., 30.))
+                        .corner_radius(8);
+                if active {
+                    control = control
+                        .fill(mix(c.panel, ink, 13))
+                        .stroke(Stroke::new(1_f32, ink));
+                }
+                if ui
+                    .add(control)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(name)
+                    .clicked()
+                {
+                    self.draft.priority = p;
+                }
+            }
+        });
+    }
+}
+
+pub(super) fn dialog(app: &mut App, ctx: &Context) {
+    let c = palette(ctx);
+    let mut form = app.tasks.form.take().unwrap();
+    let esc =
+        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) && !dismiss_suggestions(ctx);
+    let mut cancel = false;
+    let mut save = false;
+    Modal::new(Id::new("edit-task"))
+        .frame(border(c).corner_radius(16).inner_margin(18))
+        .show(ctx, |ui| {
+            if form.calendar {
+                ui.set_width(290.);
+                let today = Local::now().date_naive();
+                let mut due = form.detected.as_ref().map(|p| p.due).or(form.draft.due);
+                if task_date::picker(ui, &mut due, &mut form.month, today) {
+                    form.apply_detection();
+                    form.draft.due = due;
+                    if due.is_none() {
+                        form.time.clear();
+                    }
+                    form.calendar = false;
+                    form.error = None;
+                }
+                if compact_button(ui, format!("{}  Назад", icon::ARROW_LEFT)).clicked() || esc
+                {
+                    form.calendar = false;
+                }
+                return;
+            }
+            ui.set_width(446.);
+            form.fields(ui, &app.catalog.tags, c);
+            if let Some(error) = &form.error {
+                ui.colored_label(c.red, error);
+            }
+            ui.add_space(5.);
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if form.original.is_some() {
+                    "Сохранить"
+                } else {
+                    "Добавить задачу"
+                };
+                save = primary(ui, label).clicked()
+                    || ctx.input_mut(|i| {
+                        i.consume_key(Modifiers::CTRL, Key::Enter)
+                            || i.consume_key(Modifiers::NONE, Key::Enter)
+                    });
+                cancel = button(ui, "Отмена").clicked() || esc;
+            });
+        });
+    if save && !cancel {
+        match form
+            .result()
+            .and_then(|draft| app.save_task(form.original.as_ref(), &draft))
+        {
+            Ok(id) => {
+                if form.original.is_none() {
+                    let view = &mut app.tasks;
+                    if !view
+                        .filtered(Local::now().date_naive())
+                        .iter()
+                        .any(|i| view.items[*i].entry_id == id)
+                    {
+                        view.reset_filters();
+                    }
+                    view.reveal = Some(id);
+                }
+                ctx.request_repaint();
+                return;
+            }
+            Err(err) => form.error = Some(err.to_string()),
+        }
+    }
+    if !cancel {
+        app.tasks.form = Some(form);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stash::store::tasks::parse;
+
+    #[test]
+    fn scope_priority_search_and_nested_tags_combine_on_each_checkbox() {
+        let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let mut view = TaskView::default();
+        view.replace(parse(
+            1,
+            concat!(
+                "# Релиз\n",
+                "- [ ] Тест #Работа/Код @due(2026-01-02T10:00) @p1\n",
+                "- [ ] Тест #Дом @due(2025-12-31) @p1\n",
+                "- [ ] Тест #Работа @due(2026-01-01) @p2\n",
+                "- [x] Сдано #Работа\n",
+                "- [ ] Идеи\n"
+            ),
+            &["общий".into()],
+        ));
+        assert_eq!(view.filtered(today), [1, 2, 0, 4]);
+        view.toggle_tag("работа");
+        assert_eq!(view.filtered(today), [2, 0]);
+        view.scope = Scope::Today;
+        assert_eq!(view.filtered(today), [2]);
+        view.toggle_tag("Работа");
+        assert_eq!(view.filtered(today), [1, 2]);
+        view.query = "тест #Общий".into();
+        view.priority = 1;
+        assert_eq!(view.filtered(today), [1]);
+        view.scope = Scope::Upcoming;
+        assert_eq!(view.filtered(today), [0]);
+        view.reset_filters();
+        view.scope = Scope::Done;
+        assert_eq!(view.filtered(today), [3]);
+    }
+}
