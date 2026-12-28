@@ -428,7 +428,7 @@ Stash проверяет контрольную сумму нового EXE. Д�
 
 ## Автоматические сборки и релизы
 
-[Windows x64 в GitHub Actions](https://github.com/alunyaka/stash/actions/workflows/windows.yml) запускает тесты и собирает приложение на Windows с MSVC. При отправке изменений в `main` сборка доступна в артефактах запуска 14 дней. Выпуски остаются в [Releases](https://github.com/alunyaka/stash/releases).
+[Windows x64 в GitHub Actions](https://github.com/alunyaka/stash/actions/workflows/windows.yml) запускает тесты и собирает приложение на Windows с MSVC. При отправке изменений в `main` промежуточные сборки остаются на рабочей машине до окончания проверки. Новый коммит отменяет устаревшую проверку. Только при выпуске версии Actions передаёт ZIP в задание публикации и хранит его один день. Перед публикацией GitHub сверяет SHA-256 извлечённого EXE с контрольной суммой сборки. Выпуски остаются в [Releases](https://github.com/alunyaka/stash/releases).
 
 Для новой версии обновите `version` в `Cargo.toml`, выполните `cargo check` для обновления `Cargo.lock` и отправьте оба файла вместе с изменениями в `main`. После этого выберите один способ публикации.
 
