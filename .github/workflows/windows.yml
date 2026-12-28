@@ -47,6 +47,12 @@ jobs:
           }
           "version=$version" >> $env:GITHUB_OUTPUT
 
+      - name: Check the optional Windows sampler on the current shell
+        shell: pwsh
+        run: |
+          $sample = ./scripts/measure-idle.ps1 -ProcessId $PID -Seconds 1
+          if ($sample.ProcessId -ne $PID -or $sample.PrivateEndMiB -le 0) { throw 'Invalid sample' }
+
       - name: Run Windows tests
         run: cargo +stable test --release --locked
 
