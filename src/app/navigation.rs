@@ -156,7 +156,9 @@ impl App {
         if self.editing() || self.edit_tags || self.moving() || self.tasks.editing() {
             return;
         }
-        let current = if self.page == Page::Tag {
+        let current = if self.page == Page::Search {
+            Some(Origin::Search(self.library_search.query.clone()))
+        } else if self.page == Page::Tag {
             Some(Origin::Tag(self.query.clone(), self.include_nested))
         } else {
             self.current_target()

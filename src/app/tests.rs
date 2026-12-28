@@ -2768,3 +2768,43 @@ mod links;
 mod search;
 mod sections;
 mod tag_overview;
+
+#[test]
+fn crash_recovery_restores_both_editors_and_forgets_cancelled_changes() {
+    let mut s = Session::new();
+    insert_note(&mut s, "Опубликованная заметка", vec![]);
+    let id = s.app.rows[0].id;
+    s.app.navigate(Page::Compose);
+    s.app.draft.body = "Идея".into();
+    let now = Instant::now();
+    s.app.autosave(&s.ctx, now);
+    s.app.autosave(&s.ctx, now + Duration::from_secs(3));
+    s.app.navigate(Page::Detail);
+    s.app.edit_selected();
+    s.app.active_draft().body = "Правка".into();
+    s.app.autosave(&s.ctx, now + Duration::from_secs(5));
+    let mut recovered = App::new(
+        &eframe::CreationContext::_new_kittest(s.ctx.clone()),
+        Store::open(s.dir.path()).unwrap(),
+        Location::new(s.dir.path()).unwrap(),
+    );
+    assert_eq!(recovered.draft.body, "Идея");
+    assert_eq!(recovered.active_draft().body, "Правка");
+    recovered.finish_edit(&s.ctx);
+    assert_eq!(recovered.rows[0].body, "Опубликованная заметка");
+    assert!(recovered
+        .db
+        .lock()
+        .unwrap()
+        .checkpoint_text(id)
+        .unwrap()
+        .is_none());
+    recovered.reset_draft(&s.ctx);
+    assert!(recovered
+        .db
+        .lock()
+        .unwrap()
+        .checkpoint_text(0)
+        .unwrap()
+        .is_none());
+}

@@ -6,7 +6,12 @@ use rusqlite::{params, Connection};
 
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS versions (
+        "CREATE TABLE IF NOT EXISTS editor_drafts (
+           slot INTEGER PRIMARY KEY,
+           entry_id INTEGER REFERENCES entries ON DELETE CASCADE,
+           body TEXT NOT NULL,title TEXT NOT NULL,tags TEXT NOT NULL,starred INTEGER NOT NULL
+       );
+       CREATE TABLE IF NOT EXISTS versions (
         id INTEGER PRIMARY KEY,
         entry_id INTEGER NOT NULL REFERENCES entries ON DELETE CASCADE,
         saved INTEGER NOT NULL DEFAULT (unixepoch()),
@@ -81,6 +86,57 @@ impl Store {
     }
 }
 
+impl Store {
+    pub fn checkpoint(&self, slot: i64, draft: &super::Draft, tags: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO editor_drafts(slot,entry_id,body,title,tags,starred)
+            VALUES(?1,NULLIF(?1,0),?2,?3,?4,?5) ON CONFLICT(slot) DO UPDATE SET
+            body=excluded.body,title=excluded.title,tags=excluded.tags,starred=excluded.starred",
+            params![slot, draft.body, draft.snippet_title, tags, draft.starred],
+        )?;
+        Ok(())
+    }
+
+    pub fn checkpoint_text(&self, slot: i64) -> Result<Option<(Version, bool)>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT body,title,tags,starred FROM editor_drafts WHERE slot=?",
+                [slot],
+                |r| {
+                    Ok((
+                        Version {
+                            body: r.get(0)?,
+                            title: r.get(1)?,
+                            tags: r.get(2)?,
+                        },
+                        r.get(3)?,
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn forget_checkpoint(&self, slot: i64) -> Result<()> {
+        self.db
+            .execute("DELETE FROM editor_drafts WHERE slot=?", [slot])?;
+        Ok(())
+    }
+
+    pub fn interrupted_edit(&self) -> Result<Option<i64>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .db
+            .query_row(
+                "SELECT entry_id FROM editor_drafts WHERE entry_id IS NOT NULL AND
+            entry_id NOT IN (SELECT entry_id FROM shelves) LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

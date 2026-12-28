@@ -1,3 +1,4 @@
+mod autosave;
 mod navigation;
 #[cfg(windows)]
 mod recognition;
@@ -79,6 +80,7 @@ impl Edit {
 }
 
 pub struct App {
+    autosave: autosave::Autosave,
     pub(crate) db: Arc<Mutex<Store>>,
     location: Location,
     root: PathBuf,
@@ -169,6 +171,7 @@ impl App {
         let mut quick = ui::Quick::default();
         quick.set_remember_minutes(quick_minutes);
         let mut app = Self {
+            autosave: Default::default(),
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
             folded: location.sidebar_sections(),
@@ -270,6 +273,7 @@ impl App {
             Err(err) => app.error(format!("Не удалось загрузить значки. {err}")),
         }
         app.changed();
+        app.restore_drafts();
         app
     }
 
@@ -771,11 +775,13 @@ impl App {
             original.manual_tags().join(" ")
         };
         self.show_page(Page::Compose);
+        let slot = original.id;
         self.edit = Some(Edit {
             original,
             draft,
             tags,
         });
+        self.recover_text(slot);
     }
 
     pub fn active_draft(&mut self) -> &mut Draft {
@@ -786,6 +792,9 @@ impl App {
     }
 
     fn finish_edit(&mut self, ctx: &Context) {
+        if let Some(edit) = &self.edit {
+            self.forget_draft(edit.original.id);
+        }
         self.edit = None;
         for field in ["edit-body", "edit-tags", "edit-title"] {
             egui::text_edit::TextEditState::default().store(ctx, egui::Id::new(field));
@@ -1182,6 +1191,7 @@ impl App {
     }
 
     fn reset_draft(&mut self, ctx: &Context) {
+        self.forget_draft(0);
         for field in ["draft", "draft_tags", "draft_title"] {
             // A new draft must never undo into the previous one.
             egui::text_edit::TextEditState::default().store(ctx, egui::Id::new(field));
@@ -1422,6 +1432,9 @@ impl App {
             Confirm::Clear => self.reset_draft(ctx),
             Confirm::DiscardEdit => self.finish_edit(ctx),
             Confirm::Quit => {
+                if let Some(edit) = &self.edit {
+                    self.forget_draft(edit.original.id);
+                }
                 self.edit = None;
                 self.tray = false;
                 self.reset_draft(ctx);
@@ -1897,6 +1910,7 @@ impl eframe::App for App {
         }
         self.keyboard(ctx);
         ui::render(self, ctx);
+        self.autosave(ctx, Instant::now());
         ui::settings_window(self, ctx);
         #[cfg(windows)]
         ui::finish_drag(self, ctx);
