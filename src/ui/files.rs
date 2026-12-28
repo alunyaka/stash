@@ -1,5 +1,6 @@
 //! Attachment browser. A single note can contribute several independently named files.
 mod preview;
+pub(super) mod tools;
 
 use super::*;
 use crate::store::GalleryItem;
@@ -8,6 +9,7 @@ use preview::Preview;
 const PAGE: usize = 100;
 
 pub(crate) struct Files {
+    pub(crate) dialog: Option<tools::Dialog>,
     pub archive: bool,
     pub(crate) exact_tag: bool,
     pub query: String,
@@ -28,6 +30,7 @@ pub(crate) struct Files {
 impl Default for Files {
     fn default() -> Self {
         Self {
+            dialog: None,
             archive: false,
             exact_tag: false,
             query: String::new(),

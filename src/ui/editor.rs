@@ -716,6 +716,14 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                     .wrap(),
                                 );
                             } else if let Some(language) = entry.syntax.as_deref() {
+                                if entry.trashed_at.is_none() {
+                                    ui.horizontal(|ui| {
+                                        files::tools::buttons(
+                                            ui,
+                                            crate::store::links::Target::Snippet(entry.id),
+                                        )
+                                    });
+                                }
                                 note_syntax::read(ui, &entry.body, language);
                             } else {
                                 let hidden;

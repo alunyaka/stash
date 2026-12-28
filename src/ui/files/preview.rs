@@ -275,6 +275,7 @@ impl Preview {
         );
         ui.horizontal(|ui| {
             self.lines.go_to(ui, c);
+            tools::buttons(ui, target);
             ui.add(Label::new(small(info).color(c.muted)).truncate());
         });
         self.lines.status(ui, c);

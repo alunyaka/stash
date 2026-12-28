@@ -17,6 +17,7 @@ resvg = { version = "0.51", default-features = false }
 tempfile = "3"
 ttf-parser = "0.25"
 regex = "1.11"
+serde_json = { version = "1", features = ["raw_value"] }
 
 [target.'cfg(windows)'.dependencies]
 bytemuck = "1"

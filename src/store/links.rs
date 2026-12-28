@@ -2,6 +2,7 @@
 //! and the original Markdown and all attachment bytes intact.
 mod bindings;
 mod bookmarks;
+pub mod source;
 pub(super) use bindings::{init, move_files, move_tasks};
 
 use super::{tasks, Store};

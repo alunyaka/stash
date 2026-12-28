@@ -242,6 +242,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     }
     viewer::show(app, ctx);
     versions::show(app, ctx);
+    files::tools::show(app, ctx);
     links::process(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {
         tasks::dialog(app, ctx);

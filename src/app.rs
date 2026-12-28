@@ -1725,7 +1725,8 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &Context) {
-        if self.viewer.is_some()
+        if self.file_browser.dialog.is_some()
+            || self.viewer.is_some()
             || self.history.is_some()
             || self.link_dialog.is_some()
             || self.settings.open
@@ -1869,6 +1870,7 @@ impl eframe::App for App {
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.viewer = None;
+            self.file_browser.dialog = None;
             self.settings = ui::Settings::default();
             if self.tray {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -1887,6 +1889,7 @@ impl eframe::App for App {
             self.poll_reminders(ctx, chrono::Local::now().naive_local());
         }
         if self.viewer.is_none()
+            && self.file_browser.dialog.is_none()
             && self.link_dialog.is_none()
             && self.confirm.is_none()
             && !self.settings.open
