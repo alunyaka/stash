@@ -1,0 +1,403 @@
+//! A save has three phases. Snapshot the destination on the database thread,
+//! copy + index new files without a database handle, then publish in one short
+//! transaction. Appending keeps existing files and their slot identities.
+use super::*;
+use rusqlite::{Transaction, TransactionBehavior};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use tempfile::{TempDir, TempPath};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SaveTo {
+    New,
+    Edit(i64),
+    Append(i64),
+}
+
+const CONFLICT: &str =
+    "Запись изменилась во время редактирования. Скопируйте свои правки и откройте её заново.";
+
+struct Plan {
+    destination: SaveTo,
+    root: PathBuf,
+    previous: Option<String>,
+    originals: Vec<Attachment>,
+    // Retaining the entire prefix avoids disturbing existing OCR, image widths,
+    // manual links, bookmarks, renamed files and the attachment search index.
+    retain: bool,
+    budget: usize,
+}
+
+#[derive(Default)]
+struct Staged {
+    dir: Option<TempDir>,
+    files: Vec<Attachment>,
+    text: String,
+    // If SQL fails, roll back files moved from staging to an existing folder.
+    published: Vec<TempPath>,
+}
+
+pub struct ImportPlan {
+    plan: Plan,
+    draft: Arc<Draft>,
+}
+
+pub struct ReadyImport {
+    plan: Plan,
+    draft: Arc<Draft>,
+    staged: Staged,
+}
+
+impl Store {
+    pub fn plan_import(&self, destination: SaveTo, draft: Arc<Draft>) -> Result<ImportPlan> {
+        let plan = self.plan(destination, &draft)?;
+        Ok(ImportPlan { plan, draft })
+    }
+
+    /// The public editing API for UI snapshots. Check the original inside the
+    /// write transaction, even if all files are unchanged.
+    pub fn update_checked(&mut self, original: &Entry, draft: &Draft) -> Result<()> {
+        self.save_sync(SaveTo::Edit(original.id), draft, Some(original))?;
+        Ok(())
+    }
+
+    pub(super) fn save_sync(
+        &self,
+        destination: SaveTo,
+        draft: &Draft,
+        original: Option<&Entry>,
+    ) -> Result<i64> {
+        let plan = self.plan(destination, draft)?;
+        let staged = plan.copy(draft, &AtomicBool::new(false))?;
+        plan.commit(self, draft, original, staged)
+    }
+
+    fn plan(&self, destination: SaveTo, draft: &Draft) -> Result<Plan> {
+        ensure!(
+            !draft.body.trim().is_empty() || !draft.files.is_empty(),
+            "Пустая запись"
+        );
+        let mut plan = Plan {
+            destination,
+            root: self.attachments.clone(),
+            previous: None,
+            originals: Vec::new(),
+            retain: false,
+            budget: ENTRY_INDEX_LIMIT,
+        };
+        let id = match destination {
+            SaveTo::New => return Ok(plan),
+            SaveTo::Append(_) if draft.files.is_empty() => return Ok(plan),
+            SaveTo::Edit(id) | SaveTo::Append(id) => id,
+        };
+        plan.previous = self
+            .db
+            .query_row("SELECT folder FROM entries WHERE id=?", [id], |r| r.get(0))
+            .context("Не удалось найти запись")?;
+        plan.originals = self.read_files(id, plan.previous.as_deref())?;
+        plan.retain = matches!(destination, SaveTo::Append(_))
+            || (plan.originals.len() <= draft.files.len()
+                && plan.originals.iter().zip(&draft.files).all(
+                    |(old, input)| matches!(input, Incoming::File(path) if path == &old.path),
+                ));
+        if plan.retain && plan.previous.is_some() && !plan.added(draft).is_empty() {
+            let used: usize = self.db.query_row(
+                "SELECT length(CAST(file_text AS BLOB)) FROM content WHERE rowid=?",
+                [id],
+                |r| r.get(0),
+            )?;
+            plan.budget = ENTRY_INDEX_LIMIT.saturating_sub(used);
+        }
+        Ok(plan)
+    }
+}
+
+impl ImportPlan {
+    /// This phase does no database work. Dropping its result cancels a save.
+    pub fn stage(self, cancel: &AtomicBool) -> Result<ReadyImport> {
+        let staged = self.plan.copy(&self.draft, cancel)?;
+        Ok(ReadyImport {
+            plan: self.plan,
+            draft: self.draft,
+            staged,
+        })
+    }
+}
+
+impl ReadyImport {
+    pub fn commit(self, store: &mut Store, original: Option<&Entry>) -> Result<i64> {
+        ensure!(
+            matches!(self.plan.destination, SaveTo::Edit(_)) == original.is_some(),
+            "Нет исходной версии записи"
+        );
+        self.plan.commit(store, &self.draft, original, self.staged)
+    }
+}
+
+impl Plan {
+    fn first(&self) -> usize {
+        if self.retain {
+            self.originals.len()
+        } else {
+            0
+        }
+    }
+
+    fn added<'a>(&self, draft: &'a Draft) -> &'a [Incoming] {
+        let skip = if matches!(self.destination, SaveTo::Edit(_)) {
+            self.first()
+        } else {
+            0
+        };
+        &draft.files[skip..]
+    }
+
+    fn copy(&self, draft: &Draft, cancel: &AtomicBool) -> Result<Staged> {
+        let mut staged = Staged::default();
+        let inputs = self.added(draft);
+        if inputs.is_empty() {
+            return Ok(staged);
+        }
+        ensure!(
+            relocation::real_dir(&self.root)?,
+            "Некорректная папка вложений"
+        );
+        let dir = tempfile::Builder::new()
+            .prefix("stash-")
+            .rand_bytes(16)
+            .tempdir_in(&self.root)?;
+        let originals: HashMap<_, _> = self
+            .originals
+            .iter()
+            .map(|f| (f.path.as_path(), f))
+            .collect();
+        let mut budget = self.budget;
+        for (i, input) in inputs.iter().enumerate() {
+            ensure!(!cancel.load(Ordering::Relaxed), "Сохранение отменено");
+            let original = match input {
+                Incoming::File(path) => originals.get(path.as_path()).copied(),
+                Incoming::Png(_) => None,
+            };
+            let file = save_file(dir.path(), self.first() + i, input, original, cancel)?;
+            staged.text.push_str(&file.name);
+            staged.text.push('\n');
+            if matches!(input, Incoming::File(_)) && budget > 0 {
+                index_file(&file.path, &mut budget, &mut staged.text)?;
+            }
+            staged.files.push(file);
+        }
+        staged.dir = Some(dir);
+        Ok(staged)
+    }
+
+    fn validate(&self, store: &Store, id: i64, original: Option<&Entry>) -> Result<()> {
+        let current: Option<String> = store
+            .db
+            .query_row("SELECT folder FROM entries WHERE id=?", [id], |r| r.get(0))
+            .context(CONFLICT)?;
+        ensure!(
+            current == self.previous && store.read_files(id, current.as_deref())? == self.originals,
+            CONFLICT
+        );
+        if let Some(old) = original {
+            ensure!(old.id == id && old.files == self.originals, CONFLICT);
+            let unchanged = store
+                .db
+                .prepare_cached(
+                    "SELECT 1 FROM entries e JOIN content c ON c.rowid=e.id
+                 LEFT JOIN shelves s ON s.entry_id=e.id
+                 WHERE e.id=? AND s.trashed_at IS NULL AND e.starred=? AND e.syntax IS ?
+                   AND c.body=? AND c.tags=? AND coalesce(c.snippet_title,'')=?
+                   AND coalesce(e.manual_tag_count,?)=?",
+                )?
+                .exists(params![
+                    id,
+                    old.starred,
+                    old.syntax,
+                    old.body,
+                    old.tags.join("\n"),
+                    old.snippet_title,
+                    old.tags.len(),
+                    old.manual_tags().len()
+                ])?;
+            ensure!(unchanged, CONFLICT);
+        }
+        Ok(())
+    }
+
+    fn commit(
+        &self,
+        store: &Store,
+        draft: &Draft,
+        original: Option<&Entry>,
+        mut staged: Staged,
+    ) -> Result<i64> {
+        ensure!(store.attachments == self.root, "Изменилось хранилище");
+        let append = self.retain && self.previous.is_some();
+        let folder = if append {
+            self.previous.as_deref()
+        } else if let Some(dir) = &staged.dir {
+            Some(
+                dir.path()
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .context("Не удалось создать папку вложений")?,
+            )
+        } else {
+            None
+        };
+        let prepared = if matches!(self.destination, SaveTo::Append(_)) {
+            None
+        } else {
+            let tags = TagIndex::new(&draft.body, &draft.tags);
+            let title = if tags.syntax.is_some() {
+                draft.snippet_title.trim()
+            } else {
+                ""
+            };
+            ensure!(
+                !title.contains(['\r', '\n', '\0']),
+                "Название должно занимать одну строку"
+            );
+            Some((tags, title))
+        };
+        let tx = Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
+        let id = match self.destination {
+            SaveTo::Append(id) => {
+                if !draft.files.is_empty() {
+                    self.validate(store, id, None)?;
+                }
+                // Read the latest text only now. Concurrent text-only edits may
+                // have completed while staging the user's attachments.
+                super::quick_append::append_text(&tx, id, draft)?;
+                if !draft.files.is_empty() {
+                    tx.execute("UPDATE entries SET folder=? WHERE id=?", (folder, id))?;
+                    tx.execute(
+                        "UPDATE content SET file_text=file_text||char(10)||? WHERE rowid=?",
+                        params![staged.text, id],
+                    )?;
+                }
+                id
+            }
+            SaveTo::New | SaveTo::Edit(_) => {
+                let (tags, title) = prepared.context("Не удалось подготовить запись")?;
+                if let SaveTo::Edit(id) = self.destination {
+                    self.validate(store, id, original)?;
+                    versions::remember(
+                        &tx,
+                        id,
+                        &draft.body,
+                        Some(title),
+                        &tags.labels,
+                        tags.manual_count,
+                    )?;
+                    links::move_tasks(&tx, id, &draft.body, tags.syntax.is_some())?;
+                    tx.execute(
+                        "UPDATE entries SET starred=?,folder=?,manual_tag_count=?,syntax=? WHERE id=?",
+                        params![draft.starred, folder, tags.manual_count, tags.syntax, id],
+                    )?;
+                    if tags.syntax.is_none() {
+                        reminders::transfer_claim(&tx, id, &draft.body)?;
+                    }
+                    let n = tx.execute(
+                        "UPDATE content SET body=?,tags=?,tag_keys=?,snippet_title=?,
+                         file_text=CASE WHEN NOT ?5 THEN ?6 WHEN ?6='' THEN file_text
+                                        ELSE file_text||char(10)||?6 END WHERE rowid=?7",
+                        params![
+                            draft.body,
+                            tags.labels,
+                            tags.keys,
+                            title,
+                            append,
+                            staged.text,
+                            id
+                        ],
+                    )?;
+                    ensure!(n == 1, "Не удалось обновить содержимое записи");
+                    if original.is_none_or(|old| tags.labels != old.tags.join("\n")) {
+                        tag_icons::reconcile(&tx, None)?;
+                    }
+                    if !self.retain {
+                        links::move_files(&tx, id, &self.originals, &draft.files)?;
+                        tx.execute("DELETE FROM files WHERE entry_id=?", [id])?;
+                        if let Some(old) = &self.previous {
+                            tx.execute("INSERT INTO pending_removal(folder) VALUES (?)", [old])?;
+                        }
+                    }
+                    id
+                } else {
+                    tx.execute(
+                        "INSERT INTO entries(starred,folder,manual_tag_count,syntax) VALUES (?,?,?,?)",
+                        params![draft.starred, folder, tags.manual_count, tags.syntax],
+                    )?;
+                    let id = tx.last_insert_rowid();
+                    tx.execute(
+                        "INSERT INTO content(rowid,body,tags,file_text,tag_keys,snippet_title) VALUES (?,?,?,?,?,?)",
+                        params![id, draft.body, tags.labels, staged.text, tags.keys, title],
+                    )?;
+                    id
+                }
+            }
+        };
+        if !staged.files.is_empty() {
+            let existing = self
+                .previous
+                .as_deref()
+                .filter(|_| append)
+                .map(|name| store.folder_path(name))
+                .transpose()?;
+            staged.publish(&tx, id, self.first(), existing.as_deref())?;
+        }
+        tx.commit()?;
+        if !append {
+            if let Some(dir) = staged.dir {
+                let _ = dir.keep();
+            }
+        }
+        for path in &mut staged.published {
+            path.disable_cleanup(true);
+        }
+        if !self.retain && self.previous.is_some() {
+            let _ = store.retry_removals();
+        }
+        Ok(id)
+    }
+}
+
+impl Staged {
+    fn publish(
+        &mut self,
+        tx: &Transaction<'_>,
+        id: i64,
+        first: usize,
+        target: Option<&Path>,
+    ) -> Result<()> {
+        if let Some(dir) = target {
+            ensure!(relocation::real_dir(dir)?, "Некорректная папка вложений");
+        }
+        for (i, file) in self.files.iter().enumerate() {
+            let position = first + i;
+            tx.execute(
+                "INSERT INTO files(entry_id,position,name,size) VALUES (?,?,?,?)",
+                params![id, position, file.name, file.size],
+            )?;
+            if let Some(width) = file.width_pct {
+                tx.execute(
+                    "INSERT INTO image_layout VALUES(?,?,?)",
+                    params![id, position, width],
+                )?;
+            }
+            if let Some(dir) = target {
+                let path = copy_path(dir, position, &file.name);
+                TempPath::try_from_path(file.path.clone())?.persist_noclobber(&path)?;
+                self.published.push(TempPath::try_from_path(path)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

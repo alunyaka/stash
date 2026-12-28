@@ -64,7 +64,11 @@ pub(crate) struct Edit {
 
 impl Edit {
     fn files_changed(&self) -> bool {
-        self.draft.files.len() != self.original.files.len()
+        self.draft.files.len() != self.original.files.len() || self.replaces_files()
+    }
+
+    fn replaces_files(&self) -> bool {
+        self.draft.files.len() < self.original.files.len()
             || self
                 .draft
                 .files
@@ -852,7 +856,7 @@ impl App {
         };
         // Replacing an attachment set retires its old storage directory. Another
         // draft may still refer directly to a copied file from this entry.
-        if edit.files_changed() && self.draft.files.iter().chain(self.quick.files()).any(|input| {
+        if edit.replaces_files() && self.draft.files.iter().chain(self.quick.files()).any(|input| {
             matches!(input, Incoming::File(path) if edit.original.files.iter().any(|f| f.path == *path))
         }) {
             self.error("Изменения не сохранены. Другое вложение в черновике ссылается на эту запись. Сначала сохраните черновик.");
@@ -875,7 +879,7 @@ impl App {
             .db
             .lock()
             .unwrap()
-            .update(edit.original.id, &edit.draft);
+            .update_checked(&edit.original, &edit.draft);
         edit.draft.body = original;
         match result {
             Ok(()) => {

@@ -14,9 +14,11 @@ pub use file_library::{file_format, valid_file_name};
 mod note_syntax;
 pub use crate::snippets::SYNTAXES;
 pub mod backup;
+mod imports;
 mod page;
 mod pins;
 mod quick_append;
+pub use imports::{ImportPlan, ReadyImport, SaveTo};
 mod recognition;
 mod relocation;
 mod shelves;
@@ -79,7 +81,7 @@ impl Draft {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
     pub path: PathBuf,
     pub name: String,
@@ -274,124 +276,12 @@ impl Store {
     }
 
     pub fn insert(&mut self, draft: &Draft) -> Result<i64> {
-        self.write(None, draft)
+        self.save_sync(SaveTo::New, draft, None)
     }
 
     /// Existing attachments are identified by their paths in Entry::files.
     pub fn update(&mut self, id: i64, draft: &Draft) -> Result<()> {
-        self.write(Some(id), draft).map(|_| ())
-    }
-
-    fn write(&mut self, id: Option<i64>, draft: &Draft) -> Result<i64> {
-        ensure!(
-            !draft.body.trim().is_empty() || !draft.files.is_empty(),
-            "Пустая запись"
-        );
-        let (previous, originals) = match id {
-            Some(id) => {
-                let folder: Option<String> = self
-                    .db
-                    .query_row("SELECT folder FROM entries WHERE id=?", [id], |row| {
-                        row.get(0)
-                    })
-                    .context("Не удалось найти запись")?;
-                let files = self.read_files(id, folder.as_deref())?;
-                (folder, files)
-            }
-            None => (None, Vec::new()),
-        };
-        let unchanged = id.is_some()
-            && originals.len() == draft.files.len()
-            && originals
-                .iter()
-                .zip(&draft.files)
-                .all(|(old, input)| matches!(input, Incoming::File(path) if path == &old.path));
-        let mut staged = StagedFiles::default();
-        let folder = if unchanged {
-            // A text-only edit reuses the folder, metadata and file search index.
-            previous.as_deref()
-        } else {
-            staged = StagedFiles::copy(&self.attachments, &draft.files, &originals)?;
-            staged.folder()
-        };
-        let tags = TagIndex::new(&draft.body, &draft.tags);
-        let title = if tags.syntax.is_some() {
-            draft.snippet_title.trim()
-        } else {
-            ""
-        };
-        ensure!(
-            !title.contains(['\r', '\n', '\0']),
-            "Название должно занимать одну строку"
-        );
-        let tx = self.db.transaction()?;
-        let id = if let Some(id) = id {
-            versions::remember(
-                &tx,
-                id,
-                &draft.body,
-                Some(title),
-                &tags.labels,
-                tags.manual_count,
-            )?;
-            links::move_tasks(&tx, id, &draft.body, tags.syntax.is_some())?;
-            // Refuse to replace a folder if another writer changed it during staging.
-            let n = tx.execute(
-                "UPDATE entries SET starred=?,folder=?,manual_tag_count=?,syntax=? WHERE id=? AND folder IS ?",
-                params![draft.starred, folder, tags.manual_count, tags.syntax, id, previous],
-            )?;
-            ensure!(n == 1, "Запись была удалена или изменена");
-            if tags.syntax.is_none() {
-                reminders::transfer_claim(&tx, id, &draft.body)?;
-            }
-            let file_text = (!unchanged).then_some(&staged.file_text);
-            let n = tx.execute(
-                "UPDATE content SET body=?,tags=?,tag_keys=?,file_text=coalesce(?,file_text),snippet_title=? WHERE rowid=?",
-                params![draft.body, tags.labels, tags.keys, file_text, title, id],
-            )?;
-            ensure!(n == 1, "Не удалось обновить содержимое записи");
-            tag_icons::reconcile(&tx, None)?;
-            if !unchanged {
-                links::move_files(&tx, id, &originals, &draft.files)?;
-                tx.execute("DELETE FROM files WHERE entry_id=?", [id])?;
-                if let Some(old) = &previous {
-                    tx.execute("INSERT INTO pending_removal(folder) VALUES (?)", [old])?;
-                }
-            }
-            id
-        } else {
-            tx.execute(
-                "INSERT INTO entries(starred,folder,manual_tag_count,syntax) VALUES (?,?,?,?)",
-                params![draft.starred, folder, tags.manual_count, tags.syntax],
-            )?;
-            let id = tx.last_insert_rowid();
-            tx.execute(
-                "INSERT INTO content(rowid,body,tags,file_text,tag_keys,snippet_title) VALUES (?,?,?,?,?,?)",
-                params![id, draft.body, tags.labels, staged.file_text, tags.keys, title],
-            )?;
-            id
-        };
-        for (i, file) in staged.files.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO files(entry_id,position,name,size) VALUES (?,?,?,?)",
-                params![id, i, file.name, file.size],
-            )?;
-            if let Some(width) = file.width_pct {
-                tx.execute(
-                    "INSERT INTO image_layout VALUES(?,?,?)",
-                    params![id, i, width],
-                )?;
-            }
-        }
-        tx.commit()?;
-        if let Some(dir) = staged.dir {
-            let _ = dir.keep();
-        }
-        if !unchanged && previous.is_some() {
-            // The edit is committed. A failed cleanup can be retried on next open.
-            let _ = self.retry_removals();
-        }
-        Ok(id)
+        self.save_sync(SaveTo::Edit(id), draft, None).map(|_| ())
     }
 
     fn read_files(&self, id: i64, folder: Option<&str>) -> Result<Vec<Attachment>> {
@@ -832,57 +722,12 @@ fn copy_path(dir: &Path, position: usize, name: &str) -> PathBuf {
     path
 }
 
-/// The directory is discarded automatically on a copy, indexing, or transaction error.
-#[derive(Default)]
-struct StagedFiles {
-    dir: Option<tempfile::TempDir>,
-    files: Vec<Attachment>,
-    file_text: String,
-}
-
-impl StagedFiles {
-    fn copy(root: &Path, inputs: &[Incoming], originals: &[Attachment]) -> Result<Self> {
-        if inputs.is_empty() {
-            return Ok(Self::default());
-        }
-        let dir = tempfile::Builder::new()
-            .prefix("stash-")
-            .rand_bytes(16)
-            .tempdir_in(root)?;
-        let originals: HashMap<_, _> = originals.iter().map(|f| (f.path.as_path(), f)).collect();
-        let mut files = Vec::new();
-        let mut file_text = String::new();
-        let mut budget = ENTRY_INDEX_LIMIT;
-        for (i, input) in inputs.iter().enumerate() {
-            let original = match input {
-                Incoming::File(path) => originals.get(path.as_path()).copied(),
-                Incoming::Png(_) => None,
-            };
-            let file = save_file(dir.path(), i, input, original)?;
-            file_text.push_str(&file.name);
-            file_text.push('\n');
-            if matches!(input, Incoming::File(_)) && budget > 0 {
-                index_file(&file.path, &mut budget, &mut file_text)?;
-            }
-            files.push(file);
-        }
-        Ok(Self {
-            dir: Some(dir),
-            files,
-            file_text,
-        })
-    }
-
-    fn folder(&self) -> Option<&str> {
-        self.dir.as_ref()?.path().file_name()?.to_str()
-    }
-}
-
 fn save_file(
     dir: &Path,
     position: usize,
     input: &Incoming,
     original: Option<&Attachment>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Attachment> {
     let name = match (original, input) {
         (Some(old), _) => old.name.clone(),
@@ -898,8 +743,24 @@ fn save_file(
     let size = match input {
         Incoming::File(src) => {
             ensure!(src.is_file(), "Файл недоступен: {name}");
-            io::copy(&mut File::open(src)?, &mut dest)
-                .with_context(|| format!("Не удалось скопировать {name}"))?
+            let mut source = File::open(src)?;
+            let mut written = 0;
+            loop {
+                ensure!(
+                    !cancel.load(std::sync::atomic::Ordering::Relaxed),
+                    "Сохранение отменено"
+                );
+                let n = io::copy(
+                    &mut Read::by_ref(&mut source).take(4 * 1024 * 1024),
+                    &mut dest,
+                )
+                .with_context(|| format!("Не удалось скопировать {name}"))?;
+                if n == 0 {
+                    break;
+                }
+                written += n;
+            }
+            written
         }
         Incoming::Png(bytes) => {
             dest.write_all(bytes)?;
@@ -908,8 +769,8 @@ fn save_file(
     };
     if let Some(old) = original {
         ensure!(size == old.size, "Изменился размер вложения «{name}»");
-        dest.sync_all()?;
     }
+    dest.sync_all()?;
     Ok(Attachment {
         name,
         path,

@@ -1,8 +1,7 @@
 //! A quick capture appends to the latest committed note. Never write back a
 //! snapshot taken when the user opened the picker or first selected the note.
 use super::*;
-use rusqlite::{Transaction, TransactionBehavior};
-use tempfile::{TempDir, TempPath};
+use rusqlite::Transaction;
 
 fn notes(fields: &str, query: &str) -> (String, Vec<Value>) {
     let mut sql = format!(
@@ -51,135 +50,37 @@ impl Store {
     }
 
     pub fn append_quick(&mut self, id: i64, addition: &Draft) -> Result<()> {
-        ensure!(
-            !addition.body.trim().is_empty() || !addition.files.is_empty(),
-            "Пустая запись"
-        );
-        let (mut sql, mut args) = notes("c.body,c.tags,e.manual_tag_count,e.folder", "");
-        sql.push_str(" AND e.id=?");
-        args.push(id.into());
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let (mut body, labels, count, folder): (String, String, Option<usize>, Option<String>) = tx
-            .query_row(&sql, params_from_iter(args), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .context("Эта заметка больше недоступна. Выберите другую или создайте новую.")?;
-        if !addition.body.is_empty() {
-            if !body.is_empty() && !body.ends_with('\n') {
-                body.push('\n');
-            }
-            body.push_str(&addition.body);
-        }
-        let count = count.unwrap_or_else(|| labels.lines().count());
-        let mut manual: Vec<_> = labels.lines().take(count).map(str::to_owned).collect();
-        ensure!(manual.len() == count, "Повреждены данные тегов");
-        manual.extend(addition.tags.iter().cloned());
-        let index = TagIndex::new(&body, &manual);
-        ensure!(index.syntax.is_none(), "Сниппет нужно сохранить отдельно");
-        index.apply(&tx, id, &body)?;
-        if addition.starred {
-            tx.execute("UPDATE entries SET starred=1 WHERE id=?", [id])?;
-        }
-        let mut added = AddedFiles::default();
-        if !addition.files.is_empty() {
-            added = self.append_files(&tx, id, folder.as_deref(), &addition.files)?;
-        }
-        tx.commit()?;
-        added.keep();
-        Ok(())
-    }
-
-    // Keep existing slots, image sizes and OCR results. Only copy the new
-    // inputs, even when the original note holds a very large attachment.
-    fn append_files(
-        &self,
-        tx: &Transaction<'_>,
-        id: i64,
-        folder: Option<&str>,
-        inputs: &[Incoming],
-    ) -> Result<AddedFiles> {
-        ensure!(
-            relocation::real_dir(&self.attachments)?,
-            "Некорректная папка вложений"
-        );
-        let staging = tempfile::Builder::new()
-            .prefix("stash-")
-            .rand_bytes(16)
-            .tempdir_in(&self.attachments)?;
-        let target = match folder {
-            Some(key) => {
-                let path = self.folder_path(key)?;
-                ensure!(relocation::real_dir(&path)?, "Некорректная папка вложений");
-                Some(path)
-            }
-            None => {
-                let key = staging
-                    .path()
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .context("Не удалось создать папку вложений")?;
-                tx.execute("UPDATE entries SET folder=? WHERE id=?", params![key, id])?;
-                None
-            }
-        };
-        let first: usize = tx.query_row(
-            "SELECT coalesce(max(position)+1,0) FROM files WHERE entry_id=?",
-            [id],
-            |r| r.get(0),
-        )?;
-        let used: usize = tx.query_row(
-            "SELECT length(CAST(file_text AS BLOB)) FROM content WHERE rowid=?",
-            [id],
-            |r| r.get(0),
-        )?;
-        let mut budget = ENTRY_INDEX_LIMIT.saturating_sub(used);
-        let mut text = String::new();
-        let mut added = AddedFiles::default();
-        for (offset, input) in inputs.iter().enumerate() {
-            let position = first + offset;
-            let file = save_file(staging.path(), position, input, None)?;
-            text.push_str(&file.name);
-            text.push('\n');
-            if budget > 0 && matches!(input, Incoming::File(_)) {
-                index_file(&file.path, &mut budget, &mut text)?;
-            }
-            tx.execute(
-                "INSERT INTO files(entry_id,position,name,size) VALUES(?,?,?,?)",
-                params![id, position, file.name, file.size],
-            )?;
-            if let Some(dir) = &target {
-                let path = copy_path(dir, position, &file.name);
-                TempPath::try_from_path(file.path)?.persist_noclobber(&path)?;
-                added.files.push(TempPath::try_from_path(path)?);
-            }
-        }
-        if target.is_none() {
-            added.directory = Some(staging);
-        }
-        tx.execute(
-            "UPDATE content SET file_text=file_text||char(10)||? WHERE rowid=?",
-            params![text, id],
-        )?;
-        Ok(added)
+        self.save_sync(SaveTo::Append(id), addition, None)
+            .map(|_| ())
     }
 }
 
-// Roll back new files alongside the SQLite rows on copy or commit failure.
-#[derive(Default)]
-struct AddedFiles {
-    directory: Option<TempDir>,
-    files: Vec<TempPath>,
-}
-
-impl AddedFiles {
-    fn keep(mut self) {
-        if let Some(dir) = self.directory {
-            let _ = dir.keep();
+pub(super) fn append_text(tx: &Transaction<'_>, id: i64, addition: &Draft) -> Result<()> {
+    let (mut sql, mut args) = notes("c.body,c.tags,e.manual_tag_count", "");
+    sql.push_str(" AND e.id=?");
+    args.push(id.into());
+    let (mut body, labels, count): (String, String, Option<usize>) = tx
+        .query_row(&sql, params_from_iter(args), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .context("Эта заметка больше недоступна. Выберите другую или создайте новую.")?;
+    if !addition.body.is_empty() {
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
         }
-        for path in &mut self.files {
-            path.disable_cleanup(true);
-        }
+        body.push_str(&addition.body);
     }
+    let count = count.unwrap_or_else(|| labels.lines().count());
+    let mut manual: Vec<_> = labels.lines().take(count).map(str::to_owned).collect();
+    ensure!(manual.len() == count, "Повреждены данные тегов");
+    manual.extend(addition.tags.iter().cloned());
+    let index = TagIndex::new(&body, &manual);
+    ensure!(index.syntax.is_none(), "Сниппет нужно сохранить отдельно");
+    index.apply(tx, id, &body)?;
+    if addition.starred {
+        tx.execute("UPDATE entries SET starred=1 WHERE id=?", [id])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -3040,3 +3040,31 @@ fn old_link_keeps_one_body_and_bounded_neighbours() {
     s.app.edit_selected();
     assert_eq!(s.app.active_draft().body, format!("{text} 5"));
 }
+
+#[test]
+fn stale_editor_keeps_unsaved_text_and_newer_attachment() {
+    let mut s = Session::new();
+    s.app.draft.body = "Исходная".into();
+    s.app.save(&s.ctx);
+    let id = s.app.rows[0].id;
+    s.key(CTRL, Key::E);
+    s.app.active_draft().body = "Не потерять".into();
+    let mut other = Store::open(s.dir.path()).unwrap();
+    other
+        .append_quick(
+            id,
+            &Draft {
+                body: "Из другого окна".into(),
+                files: vec![Incoming::Png(vec![5])],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.key(CTRL, Key::Enter);
+    assert!(s.app.editing());
+    assert_eq!(s.app.active_draft().body, "Не потерять");
+    assert!(s.app.errors.iter().any(|e| e.contains("изменилась")));
+    let entry = other.search("", false, 1).unwrap().remove(0);
+    assert_eq!(entry.body, "Исходная\nИз другого окна");
+    assert_eq!(std::fs::read(&entry.files[0].path).unwrap(), [5]);
+}
