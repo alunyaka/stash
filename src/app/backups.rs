@@ -51,8 +51,26 @@ impl Operation {
 }
 
 #[derive(Default)]
+struct Worker {
+    handle: Option<JoinHandle<anyhow::Result<Outcome>>>,
+    writing: bool,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // A normal process exit must not detach a copy or interrupt rotation
+        // halfway through. Read-only checks need not delay shutdown.
+        if self.writing {
+            if let Some(job) = self.handle.take() {
+                let _ = job.join();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Backups {
-    job: Option<JoinHandle<anyhow::Result<Outcome>>>,
+    job: Worker,
     restoring: bool,
     automatic: bool,
     last_auto: Option<i64>,
@@ -83,7 +101,7 @@ impl Backups {
     }
 
     pub fn running(&self) -> bool {
-        self.job.is_some()
+        self.job.handle.is_some()
     }
 
     pub fn restoring(&self) -> bool {
@@ -148,6 +166,7 @@ impl App {
         if self.moving() || self.backups.running() {
             return;
         }
+        let writing = !matches!(operation, Operation::Inspect | Operation::Verify(_));
         let restoring = matches!(operation, Operation::Restore { .. });
         let automatic = matches!(operation, Operation::Automatic(_));
         if restoring && self.any_draft() {
@@ -165,7 +184,10 @@ impl App {
             .spawn(move || operation.run(&root, &directory, &location))
         {
             Ok(job) => {
-                self.backups.job = Some(job);
+                self.backups.job = Worker {
+                    handle: Some(job),
+                    writing,
+                };
                 self.backups.restoring = restoring;
                 self.backups.automatic = automatic;
             }
@@ -177,7 +199,7 @@ impl App {
     }
 
     pub(super) fn poll_backups(&mut self, ctx: &Context) {
-        let Some(job) = self.backups.job.as_ref() else {
+        let Some(job) = self.backups.job.handle.as_ref() else {
             self.schedule_backup(ctx, chrono::Utc::now().timestamp());
             return;
         };
@@ -187,7 +209,7 @@ impl App {
         }
         self.backups.restoring = false;
         let automatic = std::mem::take(&mut self.backups.automatic);
-        let job = self.backups.job.take().unwrap();
+        let job = self.backups.job.handle.take().unwrap();
         let result = job
             .join()
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Операция прервана.")));
@@ -330,6 +352,21 @@ mod tests {
         app.schedule_backup(&ctx, now + 900);
         assert!(app.backups.running());
         wait(&mut app, &ctx);
+    }
+
+    #[test]
+    fn closing_the_app_waits_until_a_started_backup_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let profile = Location::new(dir.path()).unwrap();
+        let mut app = App::new(&cc, Store::open_profile(&profile).unwrap(), profile);
+        app.storage_operation(Operation::Create);
+        let directory = app.backups.directory.clone();
+        drop(app);
+        let saved = backup::list(&directory).unwrap();
+        assert_eq!(saved.len(), 1);
+        backup::verify(&saved[0].path).unwrap();
     }
 
     #[test]

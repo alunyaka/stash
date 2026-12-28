@@ -18,13 +18,8 @@ pub(crate) fn show(app: &mut App, ui: &mut Ui) {
             }
             if compact_button(ui, "Папка копий").clicked() {
                 let folder = &app.backups.directory;
-                let opener = if cfg!(windows) {
-                    "explorer.exe"
-                } else {
-                    "xdg-open"
-                };
-                if let Err(err) = std::fs::create_dir_all(folder)
-                    .and_then(|_| std::process::Command::new(opener).arg(folder).spawn())
+                if let Err(err) =
+                    std::fs::create_dir_all(folder).and_then(|_| settings::open_folder(folder))
                 {
                     app.backups.error = Some(format!("Не удалось открыть папку. {err}"));
                 }
@@ -256,5 +251,92 @@ fn schedule(app: &mut App, ui: &mut Ui) {
     });
     if app.backups.edited.enabled || app.backups.policy.enabled {
         ui.label(small("Расписание действует, пока Stash запущен. После проверки новой копии удаляются только старые автокопии. Ручные сохраняются."));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::App as _;
+    use stash::{location::Location, store::Store};
+
+    fn frame(app: &mut App, ctx: &Context, events: Vec<Event>) -> FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(990., 850.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            app.update(ctx, &mut eframe::Frame::_new_kittest())
+        })
+    }
+
+    fn click(app: &mut App, ctx: &Context, button: &str) {
+        // The centered settings modal settles after its content changes height.
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+        let out = frame(app, ctx, vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == button => Some(t.pos + t.galley.size() / 2.),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing button {button:?}"));
+        frame(app, ctx, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                app,
+                ctx,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
+    #[test]
+    fn storage_settings_create_verify_and_cancel_restore_without_switching() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let location = Location::new(dir.path()).unwrap();
+        let mut app = App::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            Store::open_profile(&location).unwrap(),
+            location.clone(),
+        );
+        app.open_settings();
+        app.settings.section = settings::Section::Storage;
+        for label in ["Создать копию", "Проверить копию"] {
+            click(&mut app, &ctx, label);
+            let start = Instant::now();
+            while app.backups.running() {
+                frame(&mut app, &ctx, vec![]);
+                assert!(start.elapsed().as_secs() < 15);
+            }
+            assert!(app.backups.error.is_none());
+            assert!(
+                app.backups.selected.is_some(),
+                "{label:?} status={} open={} storage={}",
+                app.backups.status,
+                app.settings.open,
+                app.settings.section == settings::Section::Storage
+            );
+        }
+        assert!(app.backups.status.contains("совпадает"));
+        click(&mut app, &ctx, "Восстановить…");
+        assert!(app.settings.restore_copy.is_some());
+        click(&mut app, &ctx, "Отмена");
+        assert!(app.settings.restore_copy.is_none());
+        assert_eq!(location.resolve().unwrap(), dir.path());
+        click(&mut app, &ctx, "Автокопии");
+        assert!(!location.backup_policy().enabled);
+        click(&mut app, &ctx, "Сохранить расписание");
+        assert!(location.backup_policy().enabled);
     }
 }
