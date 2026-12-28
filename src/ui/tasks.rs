@@ -6,6 +6,7 @@ use crate::{
 };
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use stash::recurrence::Repeat;
+use std::{cell::RefCell, cmp::Reverse};
 use theme::mix;
 
 pub(super) fn priority_color(priority: u8, c: &Palette) -> Color32 {
@@ -31,16 +32,20 @@ pub(super) enum Scope {
 }
 
 impl Scope {
-    fn includes(self, task: &Task, today: NaiveDate) -> bool {
-        if task.done {
-            return self == Self::Done;
+    fn bucket(task: &Task, today: NaiveDate) -> Self {
+        match task.due {
+            _ if task.done => Self::Done,
+            None => Self::Backlog,
+            Some(due) if due <= today => Self::Today,
+            Some(_) => Self::Upcoming,
         }
-        match self {
-            Self::Active => true,
-            Self::Today => task.due.is_some_and(|d| d <= today),
-            Self::Backlog => task.due.is_none(),
-            Self::Upcoming => task.due.is_some_and(|d| d > today),
-            Self::Done => false,
+    }
+
+    fn includes(self, task: &Task, today: NaiveDate) -> bool {
+        if self == Self::Active {
+            !task.done
+        } else {
+            self == Self::bucket(task, today)
         }
     }
 }
@@ -53,8 +58,18 @@ fn matches_tag(task: &Task, key: &str, exact: bool) -> bool {
 }
 
 #[derive(Default)]
+struct SidebarCounts {
+    date: Option<NaiveDate>,
+    tag: String,
+    exact: bool,
+    by_scope: [usize; 5],
+}
+
+#[derive(Default)]
 pub struct TaskView {
     items: Vec<Task>,
+    open: usize,
+    sidebar: RefCell<SidebarCounts>,
     scope: Scope,
     query: String,
     pub(crate) tag: String,
@@ -67,7 +82,12 @@ pub struct TaskView {
 }
 
 impl TaskView {
-    pub(crate) fn replace(&mut self, items: Vec<Task>) {
+    pub(crate) fn replace(&mut self, mut items: Vec<Task>) {
+        // The store already supplies this order. Keep it even for a merged
+        // snapshot so entry lookups and Markdown marker searches can bisect.
+        items.sort_unstable_by_key(|task| (Reverse(task.entry_id), task.marker));
+        self.open = items.iter().filter(|task| !task.done).count();
+        *self.sidebar.get_mut() = SidebarCounts::default();
         self.items = items;
     }
 
@@ -97,12 +117,18 @@ impl TaskView {
             .min()
     }
 
+    fn entry_tasks(&self, id: i64) -> &[Task] {
+        let start = self.items.partition_point(|t| t.entry_id > id);
+        let rest = &self.items[start..];
+        &rest[..rest.partition_point(|t| t.entry_id == id)]
+    }
+
     pub(crate) fn for_entry(&self, id: i64) -> Vec<&Task> {
-        self.items.iter().filter(|t| t.entry_id == id).collect()
+        self.entry_tasks(id).iter().collect()
     }
 
     pub(crate) fn open_count(&self) -> usize {
-        self.items.iter().filter(|t| !t.done).count()
+        self.open
     }
 
     pub(super) fn scope(&self) -> Scope {
@@ -121,23 +147,37 @@ impl TaskView {
     }
 
     pub(super) fn scope_count(&self, scope: Scope, tag: &str) -> usize {
-        let today = Local::now().date_naive();
-        let tag = tag.to_lowercase();
-        self.items
-            .iter()
-            .filter(|task| {
-                scope.includes(task, today)
-                    && (tag.is_empty() || matches_tag(task, &tag, self.exact_tag))
-            })
-            .count()
+        self.scope_count_on(scope, tag, Local::now().date_naive())
+    }
+
+    fn scope_count_on(&self, scope: Scope, tag: &str, today: NaiveDate) -> usize {
+        // Both sidebar rows share a single pass. Keep just the current tag,
+        // which may come from the note list rather than the task board.
+        let mut counts = self.sidebar.borrow_mut();
+        if counts.date != Some(today) || counts.tag != tag || counts.exact != self.exact_tag {
+            counts.date = Some(today);
+            counts.tag = tag.to_owned();
+            counts.exact = self.exact_tag;
+            counts.by_scope.fill(0);
+            let key = tag.to_lowercase();
+            for task in &self.items {
+                if !key.is_empty() && !matches_tag(task, &key, self.exact_tag) {
+                    continue;
+                }
+                let bucket = Scope::bucket(task, today);
+                counts.by_scope[bucket as usize] += 1;
+                counts.by_scope[Scope::Active as usize] += usize::from(!task.done);
+            }
+        }
+        counts.by_scope[scope as usize]
     }
 
     pub(crate) fn show_target(&mut self, id: i64, marker: usize) {
         self.reset_filters();
         if self
-            .items
+            .entry_tasks(id)
             .iter()
-            .any(|t| t.entry_id == id && t.marker == marker && t.done)
+            .any(|t| t.marker == marker && t.done)
         {
             self.scope = Scope::Done;
         }
@@ -147,12 +187,7 @@ impl TaskView {
 
     pub(crate) fn show_saved(&mut self, id: i64) {
         self.reset_filters();
-        if self
-            .items
-            .iter()
-            .filter(|t| t.entry_id == id)
-            .all(|t| t.done)
-        {
+        if self.entry_tasks(id).iter().all(|t| t.done) {
             self.scope = Scope::Done;
         }
         self.reveal = Some(id);
@@ -1136,6 +1171,54 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
 mod tests {
     use super::*;
     use stash::store::tasks::parse;
+
+    #[test]
+    fn sidebar_cache_tracks_date_tag_exact_mode_and_replacement() {
+        let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let tomorrow = today.succ_opt().unwrap();
+        let mut view = TaskView::default();
+        view.replace(parse(
+            7,
+            concat!(
+                "- [ ] Звонок #Проект/Код @due(2026-01-02)\n",
+                "- [ ] План #Проект\n",
+                "- [x] Сдано #Проект\n",
+                "- [ ] Дом #Дом\n"
+            ),
+            &["Команда/Общий".into()],
+        ));
+        assert_eq!(view.open_count(), 3);
+        assert_eq!(view.scope_count_on(Scope::Today, "проект", today), 0);
+        assert_eq!(view.scope_count_on(Scope::Upcoming, "проект", today), 1);
+        assert_eq!(view.scope_count_on(Scope::Today, "проект", tomorrow), 1);
+        assert_eq!(view.scope_count_on(Scope::Done, "проект", tomorrow), 1);
+        assert_eq!(view.scope_count_on(Scope::Active, "команда", tomorrow), 3);
+        assert_eq!(view.scope_count_on(Scope::Active, "проект", tomorrow), 2);
+        view.exact_tag = true;
+        assert_eq!(view.scope_count_on(Scope::Active, "проект", tomorrow), 1);
+        assert_eq!(view.scope_count_on(Scope::Backlog, "проект", tomorrow), 1);
+        view.replace(parse(7, "- [x] План #Проект", &[]));
+        assert_eq!(view.scope_count_on(Scope::Backlog, "проект", tomorrow), 0);
+        assert_eq!(view.open_count(), 0);
+    }
+
+    #[test]
+    fn entry_lookup_keeps_markers_ordered_and_handles_gaps() {
+        let mut view = TaskView::default();
+        let mut items = parse(3, "- [ ] Первый\n- [x] Второй", &[]);
+        items.reverse();
+        items.extend(parse(9, "- [ ] Другой", &[]));
+        view.replace(items);
+        let tasks = view.for_entry(3);
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks[0].marker < tasks[1].marker);
+        assert_eq!(view.for_entry(9).len(), 1);
+        for id in [1, 4, 10] {
+            assert!(view.for_entry(id).is_empty());
+        }
+        view.replace(Vec::new());
+        assert!(view.for_entry(3).is_empty());
+    }
 
     #[test]
     fn sidebar_counts_and_new_tasks_share_the_selected_scope_and_tag() {
