@@ -1,5 +1,6 @@
 //! Read-only view of one saved attachment. Each request owns its result slot,
 //! so closing the pane or switching files also discards any late reply.
+mod expressions;
 mod find;
 mod lines;
 mod search;

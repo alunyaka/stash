@@ -16,6 +16,7 @@ rusqlite = { version = "0.32", features = ["bundled", "backup", "functions"] }
 resvg = { version = "0.51", default-features = false }
 tempfile = "3"
 ttf-parser = "0.25"
+regex = "1.11"
 
 [target.'cfg(windows)'.dependencies]
 bytemuck = "1"

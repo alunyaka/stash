@@ -1,5 +1,5 @@
-//! Streaming literal search over the same pages as the viewer. Never retain the
-//! decoded file or a list of every hit in a log. Only the visible page needs
+//! Streaming search over the same pages as the viewer. Never retain the
+//! decoded file. For literal queries only the visible page needs
 //! exact ranges, the worker returns counts and byte offsets for navigation.
 use crate::store::{Attachment, TextReader, TextRequest};
 use std::{
@@ -71,13 +71,14 @@ impl Pattern {
     }
 }
 
-#[derive(Default, Clone, Copy, Debug)]
-struct Block {
-    offset: u64,
-    first: u64, // zero-based global ordinal of the first hit starting here
-    count: u64,
-    leading: usize,  // continuation of a hit from the previous page
-    trailing: usize, // beginning of a hit finishing on the next page
+#[derive(Default, Debug)]
+pub(super) struct Block {
+    pub exact: Vec<Range<usize>>, // bounded regex results
+    pub offset: u64,
+    pub first: u64, // zero-based global ordinal of the first hit starting here
+    pub count: u64,
+    pub leading: usize,  // continuation of a hit from the previous page
+    pub trailing: usize, // beginning of a hit finishing on the next page
 }
 
 fn scan_file(
@@ -140,6 +141,14 @@ pub(super) struct Search {
 
 impl Search {
     pub fn start(file: &Attachment, query: &str) -> Self {
+        Self::spawn(file, query, None)
+    }
+
+    pub fn expression(file: &Attachment, regex: regex::Regex) -> Self {
+        Self::spawn(file, "", Some(regex))
+    }
+
+    fn spawn(file: &Attachment, query: &str, regex: Option<regex::Regex>) -> Self {
         let pattern = Arc::new(Pattern::new(query));
         let needle = pattern.clone();
         let file = file.clone();
@@ -149,7 +158,13 @@ impl Search {
         let worker = std::thread::Builder::new()
             .name("stash-file-search".into())
             .spawn(move || {
-                if let Err(err) = scan_file(&file, &needle, |page| tx.send(Ok(page)).is_ok()) {
+                let send = |page| tx.send(Ok(page)).is_ok();
+                let result = if let Some(regex) = regex {
+                    super::expressions::scan(&file, &regex, send)
+                } else {
+                    scan_file(&file, &needle, send)
+                };
+                if let Err(err) = result {
                     let _ = tx.send(Err(err.to_string()));
                 }
             });
@@ -194,7 +209,14 @@ impl Search {
             .pages
             .binary_search_by_key(&offset, |p| p.offset)
             .ok()?;
-        let block = self.pages[i];
+        let block = &self.pages[i];
+        if !block.exact.is_empty() {
+            return Some(Ranges {
+                offset,
+                first: block.first - u64::from(block.leading > 0),
+                hits: block.exact.clone(),
+            });
+        }
         let mut hits = Vec::with_capacity(block.count as usize + 1);
         let len = self.pattern.term.len();
         let prefix = if block.leading > 0 {

@@ -5,9 +5,26 @@ use super::{
 
 const TYPING_DELAY: Duration = Duration::from_millis(120);
 
+struct Pinned {
+    label: String,
+    color: Color32,
+    search: Search,
+    ranges: Option<Ranges>,
+}
+
+const COLORS: [Color32; 4] = [
+    Color32::from_rgb(39, 177, 108),
+    Color32::from_rgb(225, 83, 106),
+    Color32::from_rgb(56, 154, 236),
+    Color32::from_rgb(171, 106, 235),
+];
+
 #[derive(Default)]
 pub(super) struct Find {
     query: String,
+    regex: bool,
+    invalid: Option<String>,
+    pinned: Vec<Pinned>,
     changed: Option<Instant>,
     search: Option<Search>,
     selected: u64,
@@ -44,6 +61,93 @@ impl Preview {
 }
 
 impl Find {
+    fn reset(&mut self, ctx: &Context) {
+        self.search = None;
+        self.invalid = None;
+        self.ranges = None;
+        self.selected = 0;
+        self.reveal = true;
+        self.changed = (!self.query.is_empty()).then(Instant::now);
+        ctx.request_repaint();
+    }
+
+    fn tools(&mut self, ui: &mut Ui, c: Palette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            if tab_button(ui, ".*", self.regex)
+                .on_hover_text("Регулярное выражение по строкам. Пустые совпадения пропускаются")
+                .clicked()
+            {
+                self.regex = !self.regex;
+                self.reset(ui.ctx());
+                ui.memory_mut(|m| m.request_focus(field_id()));
+            }
+            if let Some(color) = COLORS
+                .iter()
+                .find(|color| !self.pinned.iter().any(|p| p.color == **color))
+            {
+                let ready = self.search.as_ref().is_some_and(|s| s.total > 0);
+                if ui
+                    .add_enabled(
+                        ready,
+                        Button::new(RichText::new("+ Цвет").color(c.ink))
+                            .fill(theme::mix(c.pale, *color, 35)),
+                    )
+                    .on_hover_text("Оставить подсветку и найти ещё одно выражение")
+                    .clicked()
+                {
+                    let prefix = if self.regex { ".* " } else { "" };
+                    self.pinned.push(Pinned {
+                        label: format!("{prefix}{}", self.query),
+                        color: *color,
+                        search: self.search.take().unwrap(),
+                        ranges: self.ranges.take(),
+                    });
+                    self.query.clear();
+                    self.reset(ui.ctx());
+                    ui.memory_mut(|m| m.request_focus(field_id()));
+                }
+            }
+        });
+        if !self.pinned.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                self.pinned.retain_mut(|p| {
+                    if p.search.poll() {
+                        ui.ctx().request_repaint_after(Duration::from_millis(45));
+                    }
+                    let color = theme::mix(c.pale, p.color, 38);
+                    let mut label = p.label.chars().take(17).collect::<String>();
+                    if label.len() < p.label.len() {
+                        label.push('…');
+                    }
+                    let status = p
+                        .search
+                        .error
+                        .as_deref()
+                        .unwrap_or("Нажмите, чтобы убрать подсветку");
+                    !ui.add(
+                        Button::new(RichText::new(format!("{label}  ×")).color(c.ink)).fill(color),
+                    )
+                    .on_hover_text(format!("{}  ·  {}\n{status}", p.label, p.search.total))
+                    .clicked()
+                });
+            });
+        }
+        let error = self
+            .invalid
+            .as_ref()
+            .or_else(|| self.search.as_ref().and_then(|s| s.error.as_ref()));
+        if let Some(message) = error {
+            let short = if self.invalid.is_some() {
+                "Некорректное выражение"
+            } else {
+                message
+            };
+            ui.add(Label::new(small(short).color(c.red)).truncate())
+                .on_hover_text(message);
+        }
+    }
+
     fn refresh(&mut self, ctx: &Context, file: &Attachment) -> String {
         if let Some(changed) = self.changed {
             if self.query.len() > MAX_QUERY && self.query.chars().nth(MAX_QUERY).is_some() {
@@ -54,7 +158,14 @@ impl Find {
                 return "Поиск…".into();
             }
             self.changed = None;
-            self.search = Some(Search::start(file, &self.query));
+            if self.regex {
+                match expressions::compile(&self.query, true) {
+                    Ok(regex) => self.search = Some(Search::expression(file, regex)),
+                    Err(err) => self.invalid = Some(err),
+                }
+            } else {
+                self.search = Some(Search::start(file, &self.query));
+            }
         }
         let Some(search) = &mut self.search else {
             return String::new();
@@ -63,7 +174,7 @@ impl Find {
         if running {
             ctx.request_repaint_after(Duration::from_millis(45));
         }
-        if search.error.is_some() {
+        if search.error.is_some() && search.total == 0 {
             "Ошибка".into()
         } else if search.total > 0 {
             let more = if running { "+" } else { "" };
@@ -116,12 +227,7 @@ impl Find {
                             .hint_text("Найти в файле"),
                     );
                     if field.changed() {
-                        self.search = None;
-                        self.ranges = None;
-                        self.selected = 0;
-                        self.reveal = true;
-                        self.changed = (!self.query.is_empty()).then(Instant::now);
-                        ui.ctx().request_repaint();
+                        self.reset(ui.ctx());
                     }
                     let error = self.search.as_ref().and_then(|s| s.error.as_deref());
                     let label =
@@ -150,6 +256,7 @@ impl Find {
                     close = small_tool(ui, icon::X, "Закрыть поиск  (Esc)", c.muted).clicked();
                 });
             });
+        self.tools(ui, c);
         ui.add_space(3.);
         close
     }
@@ -165,6 +272,14 @@ impl Find {
     // Draw behind the original syntax galley. Only the visible hit rectangles
     // are painted, even for a one-letter query in a minified file.
     pub fn paint(&mut self, ui: &Ui, offset: u64, galley: &Galley, c: Palette) {
+        for pin in &mut self.pinned {
+            if pin.ranges.as_ref().is_none_or(|r| r.offset != offset) {
+                pin.ranges = pin.search.ranges(offset, galley.text());
+            }
+            if let Some(ranges) = &pin.ranges {
+                paint_ranges(ui, galley, c, ranges, None, pin.color);
+            }
+        }
         let Some(search) = &self.search else { return };
         if self.ranges.as_ref().is_none_or(|r| r.offset != offset) {
             self.ranges = search.ranges(offset, galley.text());
@@ -184,41 +299,53 @@ impl Find {
             }
         }
 
-        let clip = ui.clip_rect().translate(-origin);
-        let background = theme::mix(c.pale, c.gold, 34);
-        let active = theme::mix(c.pale, c.accent, 34);
-        let mut start = 0;
-        for row in &galley.rows {
-            if row.min_y() > clip.bottom() {
-                break;
-            }
-            if row.max_y() >= clip.top() {
-                let left = start + row.glyphs.partition_point(|g| g.max_x() < clip.left());
-                let right = start + row.glyphs.partition_point(|g| g.pos.x <= clip.right());
-                let first = ranges.hits.partition_point(|r| r.end <= left);
-                for (i, hit) in ranges.hits.iter().enumerate().skip(first) {
-                    if hit.start >= right {
-                        break;
-                    }
-                    let a = row.x_offset(hit.start.saturating_sub(start));
-                    let b = row.x_offset(hit.end - start);
-                    let rect = Rect::from_min_max(pos2(a, row.min_y()), pos2(b, row.max_y()))
-                        .translate(origin);
-                    if selected == Some(i) {
-                        ui.painter().rect(
-                            rect,
-                            2,
-                            active,
-                            Stroke::new(1_f32, c.accent),
-                            StrokeKind::Inside,
-                        );
-                    } else {
-                        ui.painter().rect_filled(rect, 1, background);
-                    }
+        paint_ranges(ui, galley, c, ranges, selected, c.gold);
+    }
+}
+
+fn paint_ranges(
+    ui: &Ui,
+    galley: &Galley,
+    c: Palette,
+    ranges: &Ranges,
+    selected: Option<usize>,
+    color: Color32,
+) {
+    let origin = ui.next_widget_position().to_vec2();
+    let clip = ui.clip_rect().translate(-origin);
+    let background = theme::mix(c.pale, color, 34);
+    let active = theme::mix(c.pale, c.accent, 34);
+    let mut start = 0;
+    for row in &galley.rows {
+        if row.min_y() > clip.bottom() {
+            break;
+        }
+        if row.max_y() >= clip.top() {
+            let left = start + row.glyphs.partition_point(|g| g.max_x() < clip.left());
+            let right = start + row.glyphs.partition_point(|g| g.pos.x <= clip.right());
+            let first = ranges.hits.partition_point(|r| r.end <= left);
+            for (i, hit) in ranges.hits.iter().enumerate().skip(first) {
+                if hit.start >= right {
+                    break;
+                }
+                let a = row.x_offset(hit.start.saturating_sub(start));
+                let b = row.x_offset(hit.end - start);
+                let rect = Rect::from_min_max(pos2(a, row.min_y()), pos2(b, row.max_y()))
+                    .translate(origin);
+                if selected == Some(i) {
+                    ui.painter().rect(
+                        rect,
+                        2,
+                        active,
+                        Stroke::new(1_f32, c.accent),
+                        StrokeKind::Inside,
+                    );
+                } else {
+                    ui.painter().rect_filled(rect, 1, background);
                 }
             }
-            start += row.char_count_including_newline();
         }
+        start += row.char_count_including_newline();
     }
 }
 
