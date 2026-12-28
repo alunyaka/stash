@@ -1,6 +1,7 @@
-//! Whole-note formatting is metadata. The reader, editor, search and clipboard share the same text.
+//! The snippet tag belongs to the note. The code and clipboard share the original text.
 use super::*;
-use crate::store::SYNTAXES;
+use crate::{app::parse_tags, store::SYNTAXES};
+use stash::snippets;
 
 pub(super) fn label(syntax: &str) -> &'static str {
     SYNTAXES
@@ -9,25 +10,41 @@ pub(super) fn label(syntax: &str) -> &'static str {
         .map_or("Код", |(_, title)| title)
 }
 
-pub(super) fn picker(ui: &mut Ui, syntax: &mut Option<String>, compact: bool) -> bool {
+#[derive(Clone, Copy)]
+pub(super) struct Snippet {
+    language: &'static str,
+    inline: bool,
+}
+
+pub(super) fn snippet(body: &str, tags: &str) -> Option<Snippet> {
+    let manual = parse_tags(tags);
+    snippets::language(body, &manual).map(|language| Snippet {
+        language,
+        inline: !manual.iter().any(|t| snippets::is_snippet(t)),
+    })
+}
+
+// A shortcut for editing the tag field. It never changes the note body, and
+// its selection is derived from the tags even before the first save.
+pub(super) fn tag_menu(ui: &mut Ui, buffer: &mut String) -> bool {
     let c = palette(ui.ctx());
-    let title = syntax.as_deref().map_or("Markdown", label);
-    let hint = format!("Синтаксис всей заметки · {title}");
-    let button = if compact {
-        tool(
-            ui,
-            icon::BRACKETS_CURLY,
-            &hint,
-            if syntax.is_some() { c.accent } else { c.muted },
-        )
-    } else {
-        compact_button(
-            ui,
-            format!("{}  {title}  {}", icon::BRACKETS_CURLY, icon::CARET_DOWN),
-        )
-        .on_hover_text(hint)
-    };
-    let id = button.id.with("syntax");
+    let mut tags = parse_tags(buffer);
+    let selected = snippets::language("", &tags);
+    let button = tool(
+        ui,
+        icon::BRACKETS_CURLY,
+        if selected.is_some() {
+            "Изменить тег сниппета"
+        } else {
+            "Добавить тег сниппета"
+        },
+        if selected.is_some() {
+            c.accent
+        } else {
+            c.muted
+        },
+    );
+    let id = button.id.with("snippets");
     if button.clicked() {
         ui.memory_mut(|m| m.toggle_popup(id));
     }
@@ -47,32 +64,46 @@ pub(super) fn picker(ui: &mut Ui, syntax: &mut Option<String>, compact: bool) ->
         |ui| {
             let short = screen.height() < 320.;
             let row_height = if short { 20. } else { 26. };
-            ui.set_width(288.);
+            let width = 440_f32.min(screen.width() - 30.);
+            ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(6., if short { 0. } else { 2. });
             ui.spacing_mut().interact_size.y = row_height;
             ui.spacing_mut().button_padding.y = 1.;
             if !short {
-                ui.label(small("Синтаксис заметки").color(c.muted));
+                ui.label(small("Тег сниппета").color(c.muted));
                 ui.separator();
             }
             let rows = (SYNTAXES.len() + 1).div_ceil(2);
             for row in 0..rows {
                 ui.horizontal(|ui| {
                     for index in [row, row + rows] {
-                        let (key, name) = if index == 0 {
-                            (None, "Markdown")
-                        } else if let Some(&(key, name)) = SYNTAXES.get(index - 1) {
-                            (Some(key), name)
+                        let (path, title, active) = if index == SYNTAXES.len() {
+                            if selected.is_none() {
+                                continue;
+                            }
+                            (String::new(), "Вернуть форматирование Markdown", false)
+                        } else if let Some(&(key, name)) = SYNTAXES.get(index) {
+                            (snippets::path(key), name, selected == Some(key))
                         } else {
                             continue;
                         };
-                        let active = syntax.as_deref() == key;
+                        let label = if path.is_empty() {
+                            "Убрать тег".to_owned()
+                        } else {
+                            format!("#{path}")
+                        };
+                        let label = RichText::new(label).size(if short { 13. } else { 14. });
                         if ui
-                            .add_sized([141., row_height], SelectableLabel::new(active, name))
+                            .add_sized(
+                                [(width - 6.) * 0.5, row_height],
+                                SelectableLabel::new(active, label),
+                            )
+                            .on_hover_text(title)
                             .clicked()
                         {
-                            changed = !active;
-                            *syntax = key.map(str::to_owned);
+                            snippets::assign(&mut tags, &path);
+                            *buffer = tags.join(" ");
+                            changed = true;
                             ui.memory_mut(|m| m.close_popup());
                         }
                     }
@@ -80,6 +111,9 @@ pub(super) fn picker(ui: &mut Ui, syntax: &mut Option<String>, compact: bool) ->
             }
         },
     );
+    if changed {
+        ui.ctx().request_repaint();
+    }
     changed
 }
 
@@ -96,36 +130,44 @@ pub(super) fn editor(
     ui: &mut Ui,
     id: Id,
     body: &mut String,
-    syntax: &str,
+    snippet: Snippet,
     height: f32,
+    tags: &[(String, usize)],
 ) -> Response {
-    let colors = palette(ui.ctx());
-    let editor = TextEdit::multiline(body)
-        .id(id)
-        .frame(false)
-        .desired_width(f32::INFINITY)
-        .min_size(vec2(ui.available_width(), height))
-        .desired_rows(3);
-    if syntax == "text" {
-        return editor
-            .font(fonts::note(ui.ctx(), 16., false))
-            .hint_text(RichText::new("Введите текст…").color(colors.muted))
+    let draw = |ui: &mut Ui, body: &mut String| {
+        let colors = palette(ui.ctx());
+        let editor = TextEdit::multiline(body)
+            .id(id)
+            .frame(false)
+            .desired_width(f32::INFINITY)
+            .min_size(vec2(ui.available_width(), height))
+            .desired_rows(3);
+        if snippet.language == "text" {
+            return editor
+                .font(fonts::note(ui.ctx(), 16., false))
+                .hint_text(RichText::new("Введите текст…").color(colors.muted))
+                .show(ui);
+        }
+        let font = fonts::code(ui.ctx(), 14.);
+        let mut layouter = |ui: &Ui, text: &str, width: f32| {
+            let mut job = highlight(text, snippet.language, &colors, font.clone());
+            job.wrap.max_width = width;
+            ui.fonts(|f| f.layout_job(job))
+        };
+        editor
+            .code_editor()
+            .font(font.clone())
+            .layouter(&mut layouter)
+            .hint_text(RichText::new("Вставьте код без разметки…").color(colors.muted))
             .show(ui)
-            .response;
-    }
-    let font = fonts::code(ui.ctx(), 14.);
-    let mut layouter = |ui: &Ui, text: &str, width: f32| {
-        let mut job = highlight(text, syntax, &colors, font.clone());
-        job.wrap.max_width = width;
-        ui.fonts(|f| f.layout_job(job))
     };
-    editor
-        .code_editor()
-        .font(font.clone())
-        .layouter(&mut layouter)
-        .hint_text(RichText::new("Вставьте код без разметки…").color(colors.muted))
-        .show(ui)
-        .response
+    if snippet.inline {
+        // Keep completing #snippets/… after typing the root has already
+        // switched this editor to code. Never suggest tags for comments.
+        suggest::field(ui, id, body, suggest::Source::InlineSnippet, tags, draw)
+    } else {
+        draw(ui, body).response
+    }
 }
 
 pub(super) fn read(ui: &mut Ui, text: &str, syntax: &str) {

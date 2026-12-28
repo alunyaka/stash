@@ -10,13 +10,10 @@ pub(super) struct TagIndex {
     pub labels: String,
     pub keys: String,
     pub manual_count: usize,
+    pub syntax: Option<&'static str>,
 }
 
 impl TagIndex {
-    pub fn for_note(body: &str, manual: &[String], literal: bool) -> Self {
-        Self::new(if literal { "" } else { body }, manual)
-    }
-
     pub fn new(body: &str, manual: &[String]) -> Self {
         let mut seen = HashSet::new();
         let mut names: Vec<_> = manual
@@ -27,27 +24,38 @@ impl TagIndex {
             .map(str::to_owned)
             .collect();
         let manual_count = names.len();
-        names.extend(
-            crate::tags::inline(body)
-                .into_iter()
-                .filter(|t| seen.insert(t.to_lowercase())),
-        );
+        // A snippet is literal. Source lines such as #include, YARA counts
+        // and task-like strings are not additional tags or reminders.
+        let mut syntax = crate::snippets::manual(&names);
+        if syntax.is_none() {
+            let inline = crate::tags::inline(body);
+            syntax = crate::snippets::manual(&inline);
+            names.extend(
+                inline
+                    .into_iter()
+                    .filter(|t| syntax.is_none() || crate::snippets::is_snippet(t))
+                    .filter(|t| seen.insert(t.to_lowercase())),
+            );
+        }
         let labels = names.join("\n");
         let keys = format!("\n{}\n", labels.to_lowercase());
         Self {
             labels,
             keys,
             manual_count,
+            syntax,
         }
     }
 
     pub fn apply(&self, tx: &rusqlite::Transaction<'_>, id: i64, body: &str) -> Result<()> {
         let n = tx.execute(
-            "UPDATE entries SET manual_tag_count=? WHERE id=?",
-            params![self.manual_count, id],
+            "UPDATE entries SET manual_tag_count=?,syntax=? WHERE id=?",
+            params![self.manual_count, self.syntax, id],
         )?;
         ensure!(n == 1, "Запись не найдена");
-        super::reminders::transfer_claim(tx, id, body)?;
+        if self.syntax.is_none() {
+            super::reminders::transfer_claim(tx, id, body)?;
+        }
         let n = tx.execute(
             "UPDATE content SET body=?,tags=?,tag_keys=? WHERE rowid=?",
             params![body, self.labels, self.keys, id],

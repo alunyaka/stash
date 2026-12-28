@@ -3,6 +3,8 @@
 use super::{Color32, FontId, LayoutJob, Palette, TextFormat};
 use crate::ui::theme::mix;
 
+mod yara;
+
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_SECTIONS: usize = 4096;
 
@@ -20,6 +22,7 @@ enum Language {
     CSharp,
     Java,
     Go,
+    Yara,
 }
 
 impl Language {
@@ -38,6 +41,7 @@ impl Language {
             "csharp" | "c#" | "cs" => Self::CSharp,
             "java" => Self::Java,
             "go" | "golang" => Self::Go,
+            "yar" | "yara" => Self::Yara,
             _ => return None,
         })
     }
@@ -69,6 +73,7 @@ impl Language {
                           sum table then top true union update values view when where with"
             }
             Self::Json => "true false null",
+            Self::Yara => yara::KEYWORDS,
             Self::Shell => {
                 "case do done echo elif else esac exit export fi for function if in \
                             local printf return set then until while"
@@ -144,6 +149,9 @@ pub(in crate::ui) fn label<'a>(name: &'a str, code: &str) -> &'a str {
                 _ => {}
             }
         }
+    }
+    if yara::detect(prefix) {
+        return "YARA";
     }
     let object = prefix.strip_prefix('[').unwrap_or(prefix).trim_start();
     if let Some(key) = object
@@ -334,7 +342,7 @@ impl CodeColors {
 fn token(text: &str, lang: Language, palette: &CodeColors) -> (usize, Color32) {
     use Language::*;
     let c = text.chars().next().unwrap();
-    let slash = matches!(lang, Rust | Script | C | Cpp | CSharp | Java | Go);
+    let slash = matches!(lang, Rust | Script | C | Cpp | CSharp | Java | Go | Yara);
     let comment = (slash && text.starts_with("//"))
         || (lang == Sql && text.starts_with("--"))
         || (matches!(lang, Python | Shell | PowerShell) && c == '#');
@@ -434,8 +442,13 @@ pub(in crate::ui) fn highlight(
     if let Some(lang) = Language::parse(name).filter(|_| code.len() <= MAX_BYTES) {
         let palette = CodeColors::new(colors);
         let mut i = 0;
+        let mut yara = yara::State::default();
         while i < code.len() && job.sections.len() + 2 < MAX_SECTIONS {
-            let (len, color) = token(&code[i..], lang, &palette);
+            let (len, color) = if lang == Language::Yara {
+                yara.next(&code[i..], &palette)
+            } else {
+                token(&code[i..], lang, &palette)
+            };
             if color != colors.ink {
                 if plain < i {
                     job.append(&code[plain..i], 0., format(colors.ink));

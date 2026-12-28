@@ -202,8 +202,11 @@ fn refreshing_the_library_preserves_the_open_note_and_main_draft() {
     assert_eq!(s.app.rows[s.app.selected].id, first);
     assert_eq!(s.app.catalog.count, 2);
     assert_eq!(s.app.catalog.starred, 1);
-    assert_eq!(s.app.catalog.tags.len(), 1);
-    assert_eq!(s.app.catalog.tags[0].1, 2);
+    assert_eq!(
+        s.app.catalog.tags.iter().filter(|(_, n)| *n != 0).count(),
+        1
+    );
+    assert!(s.app.catalog.tags.contains(&("Работа".into(), 2)));
     s.key(CTRL, Key::N);
     s.event(Event::Text("Отдельный черновик".into()));
     s.app.db.lock().unwrap().insert(&entry).unwrap();
@@ -589,7 +592,7 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
 }
 
 // Sidebar coordinates shared by the drag and context-menu scenarios.
-const FIRST_TAG_Y: f32 = 284.;
+const FIRST_TAG_Y: f32 = 312.;
 const SECOND_TAG_Y: f32 = FIRST_TAG_Y + 28.;
 
 fn insert_note(s: &mut Session, body: &str, tags: Vec<String>) {
@@ -720,7 +723,7 @@ fn note_drop_cancellation_and_star_drag_leave_the_note_untouched() {
     let target = egui::pos2(68., FIRST_TAG_Y);
     click(&mut s, card, egui::PointerButton::Primary);
     assert!(s.app.page == Page::Detail);
-    drag_to(&mut s, card, egui::pos2(68., FIRST_TAG_Y - 30.), false);
+    drag_to(&mut s, card, egui::pos2(68., FIRST_TAG_Y - 58.), false);
     drag_to(&mut s, star, target, false);
     drag_to(&mut s, card, target, true);
     assert!(s.app.page == Page::Detail && s.app.confirm.is_none());
@@ -1182,7 +1185,7 @@ fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
     assert_eq!(s.app.rows[0].body, "Пример #работа/блог/макеты #работа");
     assert!(s.app.expanded_tags.contains("работа"));
     s.frame(RawInput::default());
-    drag_to(&mut s, parent, pos2(65., FIRST_TAG_Y - 30.), false);
+    drag_to(&mut s, parent, pos2(65., FIRST_TAG_Y - 58.), false);
     assert!(matches!(&s.app.confirm, Some(Confirm::MoveOrMergeTag(plan)) if plan.to()=="блог"));
     s.key(Modifiers::NONE, Key::Enter);
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
@@ -1492,8 +1495,9 @@ fn dragging_into_a_matching_branch_can_be_cancelled_or_merged_once() {
         ["работа/блог/эскизы", "работа/блог/идеи"]
     );
     assert_eq!(s.app.rows[0].tags.len(), 3);
-    assert_eq!(s.app.catalog.tags.len(), 5);
-    assert!(s.app.catalog.tags.iter().all(|(_, count)| *count == 1));
+    let used: Vec<_> = s.app.catalog.tags.iter().filter(|(_, n)| *n != 0).collect();
+    assert_eq!(used.len(), 5);
+    assert!(used.iter().all(|(_, count)| *count == 1));
 }
 
 #[test]
@@ -2134,24 +2138,26 @@ fn pinning_a_nested_tag_lifts_its_branch_once_and_unpin_restores_position() {
 }
 
 #[test]
-fn whole_note_picker_preserves_code_on_copy_edit_and_reopening() {
+fn snippet_tag_preserves_code_on_copy_edit_and_reopening() {
     use egui_phosphor::regular::BRACKETS_CURLY;
     let mut s = Session::new();
     let code = "#include <stdio.h>\n  // #пример\n- [ ] завтра в 10:00 звонок\n";
     insert_note(&mut s, code, vec!["код".into()]);
     assert_eq!(s.app.rows[0].tags, ["код", "пример"]);
+    click_label(&mut s, egui_phosphor::regular::TAG);
     click_label(&mut s, BRACKETS_CURLY);
-    click_label(&mut s, "C++");
+    click_label(&mut s, "#snippets/cpp");
+    click_label(&mut s, "Применить");
     assert_eq!(s.app.rows[0].syntax.as_deref(), Some("cpp"));
-    assert_eq!(s.app.rows[0].tags, ["код"]);
+    assert_eq!(s.app.rows[0].tags, ["код", "snippets/cpp"]);
     assert!(s.app.db.lock().unwrap().tasks().unwrap().is_empty());
     s.key(CTRL, Key::E);
-    assert_eq!(s.app.active_draft().syntax.as_deref(), Some("cpp"));
+    assert_eq!(s.app.edit.as_ref().unwrap().tags, "код snippets/cpp");
     let edited = format!("{code}- [ ] завтра в 11:00 пример #строка\n");
     s.app.active_draft().body = edited.clone();
     s.key(CTRL, Key::Enter);
     assert_eq!(s.app.rows[0].body, edited);
-    assert_eq!(s.app.rows[0].tags, ["код"]);
+    assert_eq!(s.app.rows[0].tags, ["код", "snippets/cpp"]);
     let output = s
         .ctx
         .run(RawInput::default(), |ctx| s.app.copy_selected(ctx));
@@ -2162,8 +2168,10 @@ fn whole_note_picker_preserves_code_on_copy_edit_and_reopening() {
         .any(|cmd| matches!(cmd,egui::OutputCommand::CopyText(text) if text==&edited)));
     s.app.refresh();
     assert_eq!(s.app.rows[0].syntax.as_deref(), Some("cpp"));
+    click_label(&mut s, egui_phosphor::regular::TAG);
     click_label(&mut s, BRACKETS_CURLY);
-    click_label(&mut s, "Markdown");
+    click_label(&mut s, "Убрать тег");
+    click_label(&mut s, "Применить");
     assert_eq!(s.app.rows[0].syntax, None);
     assert_eq!(s.app.rows[0].body, edited);
     assert_eq!(s.app.rows[0].tags, ["код", "пример", "строка"]);
@@ -2241,7 +2249,7 @@ fn dragging_pinned_tags_by_handle_or_edge_keeps_nesting_explicit() {
     for path in ["работа", "блог"] {
         s.app.toggle_tag_pin(path);
     }
-    s.frame(RawInput::default());
+    finish_sidebar_animation(&mut s);
     let first = widget_pos(&s, ("filter-tag", "блог"));
     let second = widget_pos(&s, ("filter-tag", "работа"));
     let grip = egui::pos2(
@@ -2349,4 +2357,62 @@ fn fonts_preview_reset_cancel_and_persist_without_modifying_notes() {
     click_label(&mut s, "Отмена");
     assert_eq!(ui::fonts::current(&s.ctx).as_ref(), &expected);
     assert_eq!(s.app.rows[0].body, text);
+}
+
+#[test]
+fn builtin_snippets_can_create_the_first_note_in_an_empty_language() {
+    let mut s = Session::new();
+    finish_sidebar_animation(&mut s);
+    let root = widget_pos(&s, ("filter-tag", "snippets"));
+    click(&mut s, root, egui::PointerButton::Secondary);
+    assert!(s.app.tag_menu.is_none());
+    click(&mut s, root, egui::PointerButton::Primary);
+    finish_sidebar_animation(&mut s);
+    assert_eq!(s.app.query, "#snippets");
+    let python = widget_pos(&s, ("filter-tag", "snippets/python"));
+    click(&mut s, python, egui::PointerButton::Primary);
+    assert_eq!(s.app.query, "#snippets/python");
+    s.key(CTRL, Key::N);
+    assert_eq!(s.app.draft_tags, "snippets/python");
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(!s.app.has_draft());
+    click_label(&mut s, "Новый сниппет");
+    let text = "  print('завтра в 10:00')\n- [ ] завтра в 10:30 тест #текст\n";
+    s.app.draft.body = text.to_owned();
+    s.key(CTRL, Key::Enter);
+    assert_eq!(s.app.rows.len(), 1);
+    assert_eq!(s.app.rows[0].body, text);
+    assert_eq!(s.app.rows[0].tags, ["snippets/python"]);
+    assert_eq!(s.app.rows[0].syntax.as_deref(), Some("python"));
+    assert_eq!(s.app.query, "#snippets/python");
+    assert!(s.app.db.lock().unwrap().tasks().unwrap().is_empty());
+    s.app.navigate(Page::Tasks);
+    s.app.toggle_tag("#snippets".to_owned());
+    assert!(s.app.page == Page::List);
+    assert_eq!(s.app.rows.len(), 1);
+}
+
+#[test]
+fn snippet_language_drop_replaces_language_and_keeps_the_open_draft() {
+    let mut s = Session::new();
+    insert_note(
+        &mut s,
+        "rule Hello { condition: true }",
+        vec!["lab".into(), "snippets/yara".into()],
+    );
+    s.app.draft.body = "текст черновика".into();
+    s.app.draft_tags = "другое".into();
+    finish_sidebar_animation(&mut s);
+    let arrow = widget_pos(&s, ("expand-tag", "snippets"));
+    click(&mut s, arrow, egui::PointerButton::Primary);
+    finish_sidebar_animation(&mut s);
+    let card = card_pos(&s, 0, "open");
+    let target = widget_pos(&s, ("filter-tag", "snippets/python"));
+    drag_to(&mut s, card, target, false);
+    assert_eq!(s.app.rows[0].syntax.as_deref(), Some("python"));
+    assert_eq!(s.app.rows[0].manual_tags(), ["lab", "snippets/python"]);
+    s.app.toggle_tag("#snippets/python".into());
+    s.key(CTRL, Key::N);
+    assert_eq!(s.app.draft.body, "текст черновика");
+    assert_eq!(s.app.draft_tags, "другое");
 }

@@ -126,7 +126,7 @@ impl Finder {
             if !exact {
                 self.tags = catalog
                     .iter()
-                    .filter(|(name, _)| name.to_lowercase().starts_with(&prefix))
+                    .filter(|(name, count)| *count > 0 && name.to_lowercase().starts_with(&prefix))
                     .cloned()
                     .collect();
                 return;

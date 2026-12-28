@@ -4,13 +4,24 @@ use eframe::egui::{
     text::{CCursor, CCursorRange},
     text_edit::TextEditOutput,
 };
+use stash::snippets;
 use std::{ops::Range, sync::Arc};
 
 const ROW: f32 = 27.;
 const PAD: f32 = 4.;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Body,
+    Manual,
+    InlineSnippet,
+    TaskTitle,
+    TaskTags,
+}
+
 #[derive(Clone)]
 struct Menu {
+    source: Source,
     field: Id,
     pass: u64,
     span: Range<usize>,
@@ -59,10 +70,10 @@ impl Menu {
         field: Id,
         text: &str,
         cursor: usize,
-        body: bool,
+        source: Source,
         tags: &[(String, usize)],
     ) -> Option<Self> {
-        let span = if body {
+        let span = if !matches!(source, Source::Manual | Source::TaskTags) {
             stash::tags::active(text, cursor)?
         } else {
             manual_span(text, cursor)?
@@ -73,16 +84,35 @@ impl Menu {
             .char_range(span.start..cursor)
             .trim_start_matches('#')
             .to_lowercase();
-        let choices: Vec<_> = tags
+        if source == Source::InlineSnippet && !snippets::is_snippet(&prefix) {
+            return None;
+        }
+        // Enter after an exact #snippets/c or #snippets/js should not turn
+        // that tag into #snippets/cpp or #snippets/json.
+        if snippets::builtin(&prefix)
+            && prefix.eq_ignore_ascii_case(fragment.trim_start_matches('#'))
+        {
+            return None;
+        }
+        let languages = prefix.len() >= 3;
+        let task = matches!(source, Source::TaskTitle | Source::TaskTags);
+        let mut choices: Vec<_> = tags
             .iter()
-            .filter(|(tag, _)| prefix.is_empty() || tag.to_lowercase().starts_with(&prefix))
+            .filter(|(tag, _)| {
+                (!snippets::is_snippet(tag) || (!task && (languages || !tag.contains('/'))))
+                    && (prefix.is_empty() || tag.to_lowercase().starts_with(&prefix))
+            })
             .map(|(tag, _)| if hash { format!("#{tag}") } else { tag.clone() })
             .filter(|replacement| replacement != fragment)
             .collect();
         if choices.is_empty() {
             return None;
         }
+        if !languages {
+            choices.sort_by_key(|tag| snippets::is_snippet(tag));
+        }
         Some(Self {
+            source,
             field,
             pass: 0,
             span,
@@ -130,8 +160,17 @@ impl Menu {
     fn apply(&self, ctx: &Context, text: &mut String) {
         let chosen = &self.choices[self.selected];
         text.delete_char_range(self.span.clone());
-        let offset = text.insert_text(chosen, self.span.start);
-        let cursor = CCursor::new(self.span.start + offset);
+        let previous = (self.source == Source::Manual && snippets::is_snippet(chosen))
+            .then(|| crate::app::parse_tags(text))
+            .filter(|tags| tags.iter().any(|t| snippets::is_snippet(t)));
+        let position = if let Some(mut tags) = previous {
+            snippets::assign(&mut tags, chosen);
+            *text = tags.join(" ");
+            text.chars().count()
+        } else {
+            self.span.start + text.insert_text(chosen, self.span.start)
+        };
+        let cursor = CCursor::new(position);
         let mut state = TextEdit::load_state(ctx, self.field).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::one(cursor)));
         state.store(ctx, self.field);
@@ -243,7 +282,7 @@ pub(super) fn field(
     ui: &mut Ui,
     id: Id,
     text: &mut String,
-    body: bool,
+    source: Source,
     tags: &[(String, usize)],
     draw: impl FnOnce(&mut Ui, &mut String) -> TextEditOutput,
 ) -> Response {
@@ -269,7 +308,7 @@ pub(super) fn field(
     if let Some(range) = out.cursor_range.filter(|r| r.is_empty()) {
         let cursor = range.primary.ccursor.index;
         let menu = if out.response.changed() {
-            Menu::new(id, text, cursor, body, tags)
+            Menu::new(id, text, cursor, source, tags)
         } else {
             previous.filter(|m| m.cursor == cursor && m.fragment == text.char_range(m.span.clone()))
         };
@@ -309,7 +348,7 @@ pub(super) fn body(
     tags: &[(String, usize)],
     options: Body<'_>,
 ) -> Response {
-    field(ui, id, text, true, tags, |ui, buffer| {
+    field(ui, id, text, Source::Body, tags, |ui, buffer| {
         let now = chrono::Local::now().naive_local();
         let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
             let spans = task_input::spans(text, options.previous, options.auto, now);
@@ -337,8 +376,14 @@ pub(super) fn tags(
     text: &mut String,
     width: f32,
     tags: &[(String, usize)],
+    task: bool,
 ) -> Response {
-    field(ui, id, text, false, tags, |ui, buffer| {
+    let source = if task {
+        Source::TaskTags
+    } else {
+        Source::Manual
+    };
+    field(ui, id, text, source, tags, |ui, buffer| {
         TextEdit::singleline(buffer)
             .id(id)
             .frame(false)
@@ -417,7 +462,7 @@ mod tests {
                     });
                 } else {
                     ui.add_space(148.);
-                    tags(ui, id, text, 250., choices);
+                    tags(ui, id, text, 250., choices, false);
                 }
             });
         });
@@ -429,6 +474,67 @@ mod tests {
         frame(&ctx, text, multiline, vec![]);
         frame(&ctx, text, multiline, vec![Event::Text(prefix.into())]);
         ctx
+    }
+
+    #[test]
+    fn built_in_snippet_choices_stay_out_of_generic_lists_and_code_comments() {
+        let tags = vec![
+            ("snippets".into(), 0),
+            ("snippets/python".into(), 0),
+            ("snippets/yara".into(), 0),
+            ("работа".into(), 1),
+        ];
+        let menu = |s: &str, field| Menu::new(Id::new("body"), s, s.chars().count(), field, &tags);
+        assert_eq!(
+            &*menu("#", Source::Body).unwrap().choices,
+            &["#работа", "#snippets"]
+        );
+        assert_eq!(
+            &*menu("sni", Source::Manual).unwrap().choices,
+            &["snippets", "snippets/python", "snippets/yara"]
+        );
+        assert!(menu("#snippets", Source::Body).is_none());
+        assert_eq!(
+            &*menu("#", Source::TaskTitle).unwrap().choices,
+            &["#работа"]
+        );
+        assert!(menu("sni", Source::TaskTags).is_none());
+        let js = [("snippets/js".into(), 0), ("snippets/json".into(), 0)];
+        let exact = "#snippets/js";
+        assert!(Menu::new(Id::new("tags"), exact, exact.len(), Source::Manual, &js).is_none());
+        assert_eq!(
+            &*menu("#snippets/", Source::InlineSnippet).unwrap().choices,
+            &["#snippets/python", "#snippets/yara"]
+        );
+        assert!(menu("#snippets/yara\n// #ра", Source::InlineSnippet).is_none());
+    }
+
+    #[test]
+    fn completing_another_snippet_tag_switches_the_manual_language() {
+        let ctx = Context::default();
+        let tags = vec![("snippets/yara".into(), 0)];
+        let mut text = "работа, snippets/python #snippets/y".to_owned();
+        let choice = Menu::new(
+            Id::new("tags"),
+            &text,
+            text.chars().count(),
+            Source::Manual,
+            &tags,
+        )
+        .unwrap();
+        choice.apply(&ctx, &mut text);
+        assert_eq!(text, "работа snippets/yara");
+        let mut body = "snippets/python #snippets/y".to_owned();
+        let choice = Menu::new(
+            Id::new("body"),
+            &body,
+            body.chars().count(),
+            Source::InlineSnippet,
+            &tags,
+        )
+        .unwrap();
+        choice.apply(&ctx, &mut body);
+        assert_eq!(body, "snippets/python #snippets/yara");
     }
 
     #[test]
@@ -505,12 +611,12 @@ mod tests {
     fn completing_in_the_middle_preserves_surrounding_text() {
         let ctx = Context::default();
         let mut text = "📂 «#рАзное» потом".to_string();
-        let menu = Menu::new(Id::new("edit"), &text, 6, true, &catalog()).unwrap();
+        let menu = Menu::new(Id::new("edit"), &text, 6, Source::Body, &catalog()).unwrap();
         menu.apply(&ctx, &mut text);
         assert_eq!(text, "📂 «#Работа» потом");
         for source in ["обычный текст", "`#ра`", "~~~\n#ра\n~~~"] {
             let cursor = source.trim_end_matches(['`', '~', '\n']).chars().count();
-            assert!(Menu::new(Id::new("edit"), source, cursor, true, &catalog()).is_none());
+            assert!(Menu::new(Id::new("edit"), source, cursor, Source::Body, &catalog()).is_none());
         }
     }
 

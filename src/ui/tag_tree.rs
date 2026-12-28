@@ -1,6 +1,7 @@
 //! Dropping a note adds one tag. Moving a tag branch requires confirmation.
 use super::*;
 use crate::store::TagMove;
+use stash::snippets;
 use std::sync::Arc;
 
 enum Drag {
@@ -250,26 +251,34 @@ pub(crate) struct TagRow {
     pinned: bool,
 }
 
-// Keep the catalog in its searchable, alphabetical order. Lift each pinned
-// branch once, retaining its unpinned descendants and original drop targets.
+// Keep drop targets and the searchable catalog in their original order.
+// The display order is pins, Snippets (used languages first), other tags.
 pub(crate) fn tag_rows(catalog: &crate::store::Catalog) -> Vec<TagRow> {
     let pins: std::collections::HashMap<_, _> = catalog
         .pinned_tags
         .iter()
+        .filter(|name| !snippets::builtin(name))
         .enumerate()
         .map(|(i, name)| (name.as_str(), i))
         .collect();
-    let normal = pins.len();
+    let snippet_group = pins.len();
+    let unused = snippet_group + 1;
+    let normal = unused + 1;
     let mut groups: Vec<Vec<TagRow>> = (0..=normal).map(|_| Vec::new()).collect();
     let mut stack = Vec::new();
-    for (index, (name, _)) in catalog.tags.iter().enumerate() {
+    for (index, (name, count)) in catalog.tags.iter().enumerate() {
         let depth = name.matches('/').take(stash::tags::MAX_DEPTH - 1).count();
         stack.truncate(depth);
         let pin = pins.get(name.as_str());
-        let (group, base) = pin.map_or_else(
-            || stack.last().copied().unwrap_or((normal, 0)),
-            |&group| (group, depth),
-        );
+        let (group, base) = if let Some(&group) = pin {
+            (group, depth)
+        } else if name.eq_ignore_ascii_case(snippets::ROOT) {
+            (snippet_group, 0)
+        } else if depth == 1 && *count == 0 && snippets::builtin(name) {
+            (unused, 0)
+        } else {
+            stack.last().copied().unwrap_or((normal, 0))
+        };
         groups[group].push(TagRow {
             index,
             depth: depth - base,
@@ -338,6 +347,8 @@ fn rows(
         if !ui.is_rect_visible(area) {
             continue;
         }
+        let builtin = snippets::builtin(name);
+        let root = name.eq_ignore_ascii_case(snippets::ROOT);
         let over = ui.rect_contains_pointer(area);
         if over {
             in_target_branch = pinned;
@@ -374,21 +385,25 @@ fn rows(
                 icon::FOLDER_SIMPLE
             };
             if arrow.clicked() && !app.expanded_tags.remove(&path) {
-                app.expanded_tags.insert(path);
+                app.expanded_tags.insert(path.clone());
             }
             arrow_response = Some(arrow);
         }
         let id = Id::new(("filter-tag", name));
         let grip = Rect::from_center_size(area.right_center() - vec2(35., 0.), vec2(22., height));
         let grip_hot = pinned && enabled && ui.rect_contains_pointer(grip);
-        let row = ui
-            .interact(label, id, Sense::click_and_drag())
-            .on_hover_cursor(if grip_hot {
-                CursorIcon::Grab
-            } else {
-                CursorIcon::PointingHand
-            });
-        if enabled
+        let sense = if builtin {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
+        let row = ui.interact(label, id, sense).on_hover_cursor(if grip_hot {
+            CursorIcon::Grab
+        } else {
+            CursorIcon::PointingHand
+        });
+        if !builtin
+            && enabled
             && row.enabled()
             && row.is_pointer_button_down_on()
             && ui.input(|i| i.pointer.primary_pressed())
@@ -403,6 +418,9 @@ fn rows(
             );
         }
         if row.clicked() {
+            if root && !selected {
+                app.expanded_tags.insert(path);
+            }
             tag = Some(format!("#{name}"));
         }
         let arrow_hot = arrow_response
@@ -414,7 +432,7 @@ fn rows(
             || (over && dragging_notes(ui.ctx()).is_some());
         let mut menu_here = false;
         if !DragAndDrop::has_payload_of_type::<Drag>(ui.ctx()) {
-            if enabled {
+            if enabled && !builtin {
                 for part in std::iter::once(&row).chain(arrow_response.as_ref()) {
                     if let Some(choice) =
                         tag_actions::context_menu(&mut app.tag_menu, part, colors, pinned)
@@ -425,23 +443,37 @@ fn rows(
                 }
                 menu_shown |= menu_here;
             }
-            if app.edit_tags {
-                row.on_hover_text("Для изменения тега сначала завершите правку тегов записи");
-            } else if grip_hot {
-                row.on_hover_text("Перетащите за булавку, чтобы изменить порядок тегов");
-            } else if pinned && app.tag_menu.is_none() {
-                row.on_hover_text(format!(
-                    "#{name}\nК краю строки — изменить порядок, в центр — вложить тег"
-                ));
-            } else if app.tag_menu.is_none() {
-                row.on_hover_text(format!(
-                    "#{name}\nПеретащите для переноса или нажмите правой кнопкой для изменения"
-                ));
+            if app.tag_menu.is_none() {
+                row.on_hover_ui(|ui| {
+                    // The initial tooltip estimate can overlap the next row and
+                    // swallow a drag. Resolve its final bounds in this frame.
+                    if ui.is_sizing_pass() {
+                        ui.ctx().request_discard("Measure sidebar tag hint");
+                    }
+                    if app.edit_tags {
+                        ui.label("Для изменения тега сначала завершите правку тегов записи");
+                    } else if grip_hot {
+                        ui.label("Перетащите за булавку, чтобы изменить порядок тегов");
+                    } else {
+                        let hint = if root {
+                            "Перетащите сюда запись, чтобы определить язык автоматически"
+                        } else if name.eq_ignore_ascii_case("snippets/text") {
+                            "Перетащите сюда запись, чтобы сохранить её как текст без подсветки"
+                        } else if builtin {
+                            "Перетащите сюда запись для подсветки кода на этом языке"
+                        } else if pinned {
+                            "К краю строки — изменить порядок, в центр — вложить тег"
+                        } else {
+                            "Перетащите для переноса или нажмите правой кнопкой для изменения"
+                        };
+                        ui.label(format!("#{name}\n{hint}"));
+                    }
+                });
             }
         }
         let p = ui.painter();
         list::rail_highlight(ui, id, area, selected, hovered || menu_here, colors);
-        let icon_color = if selected {
+        let icon_color = if selected || root {
             colors.rail_accent
         } else if hovered {
             colors.rail_title
@@ -471,9 +503,23 @@ fn rows(
         }
         // Reserve the same gutter on every level, including leaves.
         let x = indent + 27.;
-        let badge = tag_icons::get(ui.ctx(), name).unwrap_or(tag_icons::Mark::Glyph(glyph));
+        let badge = if root {
+            tag_icons::Mark::Glyph(icon::CODE_BLOCK)
+        } else if builtin {
+            tag_icons::Mark::Glyph(icon::FILE_CODE)
+        } else {
+            tag_icons::get(ui.ctx(), name).unwrap_or(tag_icons::Mark::Glyph(glyph))
+        };
         badge.paint(ui, area.left_center() + vec2(x, 0.), 17., icon_color);
-        let leaf = if pinned {
+        let leaf = if root {
+            "Snippets"
+        } else if builtin {
+            let key = name.rsplit('/').next().unwrap_or(name);
+            snippets::SYNTAXES
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(key))
+                .map_or(key, |(_, title)| *title)
+        } else if pinned {
             if grip_hot {
                 p.rect_filled(
                     grip.shrink2(vec2(0., 3.)),
@@ -503,24 +549,34 @@ fn rows(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(name)
         };
+        let show_count = root || *count > 0;
+        let gutter = if pinned {
+            46.
+        } else if show_count {
+            30.
+        } else {
+            8.
+        };
         list::line(
             p,
-            Rect::from_min_max(
-                area.min + vec2(x + 17., 0.),
-                area.max - vec2(if pinned { 46. } else { 30. }, 0.),
-            ),
+            Rect::from_min_max(area.min + vec2(x + 17., 0.), area.max - vec2(gutter, 0.)),
             leaf,
-            if selected {
+            if selected || root {
                 bold_font(14.5)
             } else {
                 FontId::proportional(14.5)
             },
-            if selected || hovered {
+            if selected || hovered || root {
                 colors.rail_title
+            } else if *count == 0 {
+                colors.rail_muted
             } else {
                 colors.rail_text
             },
         );
+        if !show_count {
+            continue;
+        }
         p.text(
             area.right_center() - vec2(10., 0.),
             Align2::RIGHT_CENTER,
@@ -563,7 +619,12 @@ fn drag_notes(app: &mut App, ui: &Ui, ids: &[i64], target: Option<Target>, color
         if let Some(index) = target.and_then(|t| t.row) {
             DragAndDrop::clear_payload(ctx);
             let path = app.catalog.tags[index].0.clone();
+            let unused = app.catalog.tags[index].1 == 0 && snippets::builtin(&path);
             app.add_tag_to_entries(ids, &path);
+            if unused {
+                // First use lifts this language above the remaining empty ones.
+                app.reveal_tag = Some(path.to_lowercase());
+            }
             ctx.request_repaint();
         }
         return;
@@ -596,7 +657,11 @@ fn drag_notes(app: &mut App, ui: &Ui, ids: &[i64], target: Option<Target>, color
             text = format!("{}  Уже есть #{path}", icon::CHECK);
             colors.rail_muted
         } else {
-            text = format!("{}  Добавить #{path}", icon::PLUS);
+            text = if snippets::builtin(path) {
+                format!("{}  Назначить #{path}", icon::CODE_BLOCK)
+            } else {
+                format!("{}  Добавить #{path}", icon::PLUS)
+            };
             colors.rail_accent
         };
         if total > 1 {
@@ -729,7 +794,8 @@ fn drag(
             );
             if let Some(i) = target.row {
                 // Hovering can still reveal a deeper target before dropping.
-                if app.catalog.has_children(i)
+                if snippets::is_snippet(parent) == snippets::is_snippet(source)
+                    && app.catalog.has_children(i)
                     && !app.expanded_tags.contains(&parent.to_lowercase())
                 {
                     expand = Some(parent.to_lowercase());

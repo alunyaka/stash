@@ -26,9 +26,10 @@ pub(super) fn tag_field(
     width: f32,
     colors: Palette,
     tags: &[(String, usize)],
+    task: bool,
 ) -> Response {
     ui.label(RichText::new(icon::TAG).size(19.).color(colors.muted));
-    suggest::tags(ui, id, buffer, width, tags)
+    suggest::tags(ui, id, buffer, width, tags, task)
 }
 
 pub(super) fn insert_task(ctx: &Context, id: Id, text: &mut String) {
@@ -48,6 +49,10 @@ pub(super) fn insert_task(ctx: &Context, id: Id, text: &mut String) {
 pub fn compose(app: &mut App, ctx: &Context) {
     let colors = palette(ctx);
     let editing = app.editing();
+    let snippet = match &app.edit {
+        Some(edit) => note_syntax::snippet(&edit.draft.body, &edit.tags),
+        None => note_syntax::snippet(&app.draft.body, &app.draft_tags),
+    };
     let mut cancel = false;
     let body_id = Id::new(if editing { "edit-body" } else { "draft" });
     // Dispatch after the editor so a paste and save in one frame never lose text.
@@ -69,10 +74,11 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 {
                     app.navigate(Page::List);
                 }
-                let title = if editing {
-                    "Правка записи"
-                } else {
-                    "Новая запись"
+                let title = match (editing, snippet.is_some()) {
+                    (true, true) => "Правка сниппета",
+                    (true, false) => "Правка записи",
+                    (false, true) => "Новый сниппет",
+                    (false, false) => "Новая запись",
                 };
                 ui.label(bold(title, 19.));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -80,7 +86,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     if star(ui, draft.starred).clicked() {
                         draft.starred = !draft.starred;
                     }
-                    if draft.syntax.is_none()
+                    if snippet.is_none()
                         && tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted).clicked()
                     {
                         insert_task(ctx, body_id, &mut draft.body);
@@ -172,7 +178,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     (height * 0.32).min(134.)
                 };
                 let now = chrono::Local::now().naive_local();
-                let suggestion = if editing || draft.syntax.is_some() {
+                let suggestion = if editing || snippet.is_some() {
                     None
                 } else {
                     task_input::suggest(&draft.body, now)
@@ -184,8 +190,15 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     .max_height(text_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let response = if let Some(syntax) = draft.syntax.as_deref() {
-                            note_syntax::editor(ui, body_id, &mut draft.body, syntax, text_height)
+                        let response = if let Some(snippet) = snippet {
+                            note_syntax::editor(
+                                ui,
+                                body_id,
+                                &mut draft.body,
+                                snippet,
+                                text_height,
+                                &app.catalog.tags,
+                            )
                         } else {
                             suggest::body(
                                 ui,
@@ -224,9 +237,8 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if note_syntax::picker(ui, &mut draft.syntax, ui.available_width() < 352.) {
+                    if note_syntax::tag_menu(ui, tags) {
                         app.focus = true;
-                        ui.ctx().request_repaint();
                     }
                     tag_field(
                         ui,
@@ -235,6 +247,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                         ui.available_width() - 38.,
                         colors,
                         &app.catalog.tags,
+                        false,
                     );
                 });
             });
@@ -344,6 +357,29 @@ fn empty(app: &mut App, ctx: &Context) {
                     }
                     return;
                 }
+                if let Some(path) = app.snippet_scope() {
+                    ui.label(
+                        RichText::new(icon::BRACKETS_CURLY)
+                            .size(45.)
+                            .color(colors.accent),
+                    );
+                    ui.label(bold(format!("#{path}"), 21.));
+                    ui.label(small("Нажмите Ctrl+N или перетащите запись на этот тег."));
+                    ui.add_space(6.);
+                    if primary(
+                        ui,
+                        if app.has_draft() {
+                            "Продолжить черновик"
+                        } else {
+                            "Новый сниппет"
+                        },
+                    )
+                    .clicked()
+                    {
+                        app.navigate(Page::Compose);
+                    }
+                    return;
+                }
                 let searching = app.catalog.count != 0;
                 let sorted =
                     searching && app.filter == Filter::Untagged && app.query.trim().is_empty();
@@ -401,8 +437,6 @@ pub fn detail(app: &mut App, ctx: &Context) {
     let starred = entry.starred;
     let pinned = entry.pinned;
     let mut pin = false;
-    let mut syntax = entry.syntax.clone();
-    let mut syntax_changed = false;
     let date = list::date(entry.created_at);
     let mut toggle = false;
     let mut edit = false;
@@ -501,7 +535,6 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             if trash {
                                 return;
                             }
-                            syntax_changed = note_syntax::picker(ui, &mut syntax, true);
                             if tool(
                                 ui,
                                 icon::TAG,
@@ -554,11 +587,6 @@ pub fn detail(app: &mut App, ctx: &Context) {
         ctx.request_repaint();
         return;
     }
-    if syntax_changed {
-        app.set_syntax(syntax.as_deref());
-        ctx.request_repaint();
-        return;
-    }
     if let Some(action) = transition {
         app.shelf_action(action);
         ctx.request_repaint();
@@ -578,13 +606,18 @@ pub fn detail(app: &mut App, ctx: &Context) {
             .frame(toolbar(colors))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let id = Id::new(("entry_tags", app.rows[idx].id));
+                    if note_syntax::tag_menu(ui, &mut app.detail_tags) {
+                        ctx.memory_mut(|m| m.request_focus(id));
+                    }
                     let response = tag_field(
                         ui,
-                        Id::new(("entry_tags", app.rows[idx].id)),
+                        id,
                         &mut app.detail_tags,
                         ui.available_width() - 148.,
                         colors,
                         &app.catalog.tags,
+                        false,
                     );
                     if button(ui, "Применить").clicked()
                         || (!app.settings.open

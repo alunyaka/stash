@@ -37,8 +37,13 @@ impl QuickDraft {
 
     fn save(&mut self, db: &mut Store, as_task: bool) -> bool {
         let now = chrono::Local::now().naive_local();
+        let tags = parse_tags(&self.tags);
         let body = if as_task {
             let source = task_markdown(self.draft.body.trim_start());
+            if stash::snippets::language(&source, &tags).is_some() {
+                self.error = Some("Для задачи уберите тег #snippets или его вложенный тег.".into());
+                return false;
+            }
             let body = task_input::prepare(&source, None, false, now);
             if tasks::parse(0, &body, &[])
                 .first()
@@ -48,15 +53,14 @@ impl QuickDraft {
                 return false;
             }
             body
-        } else if self.draft.syntax.is_some() {
+        } else if stash::snippets::language(&self.draft.body, &tags).is_some() {
             self.draft.body.clone()
         } else {
             task_input::prepare(&self.draft.body, None, !self.task_disabled, now)
         };
         let saved = Draft {
             body,
-            syntax: self.draft.syntax.clone(),
-            tags: parse_tags(&self.tags),
+            tags,
             starred: self.draft.starred,
             files: std::mem::take(&mut self.draft.files),
         };
@@ -186,6 +190,7 @@ impl Quick {
                     .filter_map(|d| d.path.clone().map(Incoming::File)),
             )
         });
+        let snippet = note_syntax::snippet(&current.draft.body, &current.tags);
         let colors = palette(ctx);
         let mut submit = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
         let mut cancel = false;
@@ -201,6 +206,8 @@ impl Quick {
                         Align2::CENTER_CENTER,
                         if as_task {
                             icon::CHECK_SQUARE
+                        } else if snippet.is_some() {
+                            icon::CODE
                         } else {
                             icon::NOTE_PENCIL
                         },
@@ -210,12 +217,14 @@ impl Quick {
                     ui.label(bold(
                         if as_task {
                             "Новая задача"
+                        } else if snippet.is_some() {
+                            "Сниппет"
                         } else {
                             "Быстрая запись"
                         },
                         17.,
                     ));
-                    if !current.confirm_clear && !as_task && current.draft.syntax.is_none() {
+                    if !current.confirm_clear && !as_task && snippet.is_none() {
                         let now = chrono::Local::now().naive_local();
                         if let Some(suggestion) = task_input::suggest(&current.draft.body, now) {
                             task_input::badge(
@@ -260,7 +269,7 @@ impl Quick {
                                 current.confirm_clear = true;
                             }
                             if !as_task
-                                && current.draft.syntax.is_none()
+                                && snippet.is_none()
                                 && tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted)
                                     .clicked()
                             {
@@ -282,8 +291,15 @@ impl Quick {
                     .show(ui, |ui| {
                         let response = if as_task {
                             task_field(ui, body_id, &mut current.draft.body, tags, h)
-                        } else if let Some(syntax) = current.draft.syntax.as_deref() {
-                            note_syntax::editor(ui, body_id, &mut current.draft.body, syntax, h)
+                        } else if let Some(snippet) = snippet {
+                            note_syntax::editor(
+                                ui,
+                                body_id,
+                                &mut current.draft.body,
+                                snippet,
+                                h,
+                                tags,
+                            )
                         } else {
                             suggest::body(
                                 ui,
@@ -329,18 +345,24 @@ impl Quick {
                                 .extend(files.into_iter().map(Incoming::File));
                         }
                     }
-                    if !as_task && note_syntax::picker(ui, &mut current.draft.syntax, true) {
-                        current.task_disabled = false;
+                    if !as_task && note_syntax::tag_menu(ui, &mut current.tags) {
+                        current.error = None;
                         ctx.memory_mut(|m| m.request_focus(body_id));
                     }
-                    editor::tag_field(
+                    if editor::tag_field(
                         ui,
                         tags_id,
                         &mut current.tags,
                         ui.available_width() - 278.,
                         colors,
                         tags,
-                    );
+                        as_task,
+                    )
+                    .changed()
+                    {
+                        current.error = None;
+                        ctx.request_repaint();
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let valid = !current.draft.body.trim().is_empty()
                             || (!as_task && !current.draft.files.is_empty());
@@ -383,35 +405,42 @@ fn task_field(
     tags: &[(String, usize)],
     height: f32,
 ) -> Response {
-    suggest::field(ui, id, text, true, tags, |ui, buffer| {
-        let now = chrono::Local::now().naive_local();
-        let font = fonts::note(ui.ctx(), 18., false);
-        let mut layouter = |ui: &Ui, text: &str, width: f32| {
-            let mut spans = Vec::new();
-            if text.len() <= 64 * 1024 {
-                let input = task_markdown(text);
-                let prefix = input.len() - text.len();
-                spans = task_input::spans(&input, None, false, now);
-                for span in &mut spans {
-                    span.start -= prefix;
-                    span.end -= prefix;
+    suggest::field(
+        ui,
+        id,
+        text,
+        suggest::Source::TaskTitle,
+        tags,
+        |ui, buffer| {
+            let now = chrono::Local::now().naive_local();
+            let font = fonts::note(ui.ctx(), 18., false);
+            let mut layouter = |ui: &Ui, text: &str, width: f32| {
+                let mut spans = Vec::new();
+                if text.len() <= 64 * 1024 {
+                    let input = task_markdown(text);
+                    let prefix = input.len() - text.len();
+                    spans = task_input::spans(&input, None, false, now);
+                    for span in &mut spans {
+                        span.start -= prefix;
+                        span.end -= prefix;
+                    }
                 }
-            }
-            task_input::highlight(ui, text, width, font.clone(), &spans)
-        };
-        TextEdit::multiline(buffer)
-            .id(id)
-            .frame(false)
-            .font(font.clone())
-            .layouter(&mut layouter)
-            .min_size(vec2(ui.available_width(), height))
-            .desired_width(f32::INFINITY)
-            .hint_text(
-                RichText::new("Завтра в 10:00 созвон с коллегой #работа")
-                    .color(palette(ui.ctx()).muted),
-            )
-            .show(ui)
-    })
+                task_input::highlight(ui, text, width, font.clone(), &spans)
+            };
+            TextEdit::multiline(buffer)
+                .id(id)
+                .frame(false)
+                .font(font.clone())
+                .layouter(&mut layouter)
+                .min_size(vec2(ui.available_width(), height))
+                .desired_width(f32::INFINITY)
+                .hint_text(
+                    RichText::new("Завтра в 10:00 созвон с коллегой #работа")
+                        .color(palette(ui.ctx()).muted),
+                )
+                .show(ui)
+        },
+    )
 }
 
 pub fn quick_window(
@@ -512,12 +541,12 @@ mod tests {
         quick.open();
         let text = "я = 42";
         quick.note.draft.body = text.into();
-        for (syntax, expected) in [
-            (None, fonts::note(&ctx, 18., false)),
-            (Some("text"), fonts::note(&ctx, 16., false)),
-            (Some("python"), fonts::code(&ctx, 14.)),
+        for (tag, expected) in [
+            ("", fonts::note(&ctx, 18., false)),
+            ("snippets/text", fonts::note(&ctx, 16., false)),
+            ("#snippets/python", fonts::code(&ctx, 14.)),
         ] {
-            quick.note.draft.syntax = syntax.map(str::to_owned);
+            quick.note.tags = tag.into();
             let output = quick_frame(&ctx, &mut quick, &mut store, vec![]);
             let job = output
                 .shapes
@@ -625,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_the_quick_syntax_menu_before_hiding_the_draft() {
+    fn escape_closes_the_quick_snippets_menu_before_hiding_the_draft() {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = Store::open(tmp.path()).unwrap();
         let ctx = Context::default();
@@ -642,7 +671,7 @@ mod tests {
                 }
                 _ => None,
             })
-            .expect("compact syntax selector");
+            .expect("snippet tag shortcut");
         let button = |pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -686,17 +715,100 @@ mod tests {
         let text = "завтра в 10:00 проверить #сервер";
         quick.open();
         quick.note.draft.body = text.into();
-        quick.note.draft.syntax = Some("python".into());
-        quick.note.tags = "#код".into();
+        quick.note.tags = "#код snippets/python".into();
         quick.open_task();
-        assert!(quick.current().draft.syntax.is_none());
+        assert!(quick.current().tags.is_empty());
         quick.open();
         assert!(quick.save(&mut store, &ctx));
         let entries = store.search("#код", false, 1).unwrap();
         assert_eq!(entries[0].syntax.as_deref(), Some("python"));
         assert_eq!(entries[0].body, text);
-        assert_eq!(entries[0].tags, ["код"]);
+        assert_eq!(entries[0].tags, ["код", "snippets/python"]);
         assert!(store.tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cannot_save_a_task_that_would_disappear_into_snippets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        let mut quick = Quick::default();
+        quick.open_task();
+        for (title, tags) in [
+            ("Разобрать код", "#snippets/python"),
+            ("Разобрать код #snippets", ""),
+        ] {
+            quick.task.draft.body = title.into();
+            quick.task.tags = tags.into();
+            assert!(!quick.save(&mut store, &ctx));
+            assert!(quick.visible && quick.task.error.is_some());
+            assert_eq!(quick.task.draft.body, title);
+            assert_eq!(quick.task.tags, tags);
+            assert!(store.search("", false, 1).unwrap().is_empty());
+        }
+        quick.task.draft.body = "Разобрать код".into();
+        assert!(quick.save(&mut store, &ctx));
+        assert_eq!(store.tasks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snippet_shortcut_retags_from_a_compact_popup_without_touching_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        let code = "  // привет #друг
+rule sample { condition: true }
+";
+        quick.open();
+        quick.note.draft.body = code.into();
+        quick.note.tags = "#работа".into();
+        let mut click = |quick: &mut Quick, text: &str| {
+            quick_frame(&ctx, quick, &mut store, vec![]);
+            let area = quick_frame(&ctx, quick, &mut store, vec![])
+                .shapes
+                .into_iter()
+                .find_map(|s| match s.shape {
+                    Shape::Text(label) if label.galley.text() == text => {
+                        Some(label.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {text}"));
+            assert!(
+                ctx.screen_rect().contains_rect(area),
+                "{text} clipped at {area:?}"
+            );
+            let pos = area.center();
+            for pressed in [true, false] {
+                quick_frame(
+                    &ctx,
+                    quick,
+                    &mut store,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        for (label, expected) in [
+            ("#snippets/python", "работа snippets/python"),
+            ("#snippets/yara", "работа snippets/yara"),
+            ("Убрать тег", "работа"),
+        ] {
+            click(&mut quick, icon::BRACKETS_CURLY);
+            click(&mut quick, label);
+            assert_eq!(quick.note.tags, expected);
+            assert_eq!(quick.note.draft.body, code);
+            assert!(!ctx.memory(|m| m.any_popup_open()));
+        }
     }
 
     #[test]

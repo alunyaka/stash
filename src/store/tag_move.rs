@@ -190,6 +190,15 @@ impl Catalog {
     fn plan(&self, index: usize, change: Change, mut to: String) -> Result<TagMove> {
         let (from, count) = &self.tags[index];
         ensure!(
+            !crate::snippets::builtin(from),
+            "Встроенный тег нельзя изменять"
+        );
+        ensure!(
+            crate::snippets::is_snippet(from) == crate::snippets::is_snippet(&to)
+                && (change == Change::Delete || !crate::snippets::builtin(&to)),
+            "Для смены языка назначьте записи тег #snippets с нужным языком"
+        );
+        ensure!(
             !from.split('/').any(str::is_empty)
                 && (to.is_empty() || !to.split('/').any(str::is_empty)),
             "В пути тега есть пустой уровень"
@@ -225,6 +234,10 @@ impl Catalog {
                     let child = suffix.split('/').next().unwrap();
                     ensure!(!child.is_empty(), "В пути тега есть пустой уровень");
                     let target = join(&to, child);
+                    ensure!(
+                        !crate::snippets::builtin(&target),
+                        "Тег #{target} зарезервирован"
+                    );
                     ensure!(
                         self.merge_target(from, &target)?.is_none(),
                         "Тег #{target} уже существует"
@@ -328,7 +341,16 @@ fn change_entry(tx: &Transaction<'_>, plan: &TagMove, id: i64) -> Result<()> {
     }
     let manual = &expected[..new_manual];
     if literal {
-        return TagIndex::for_note(&body, manual, true).apply(tx, id, &body);
+        // Even when an inline #snippets path introduced the mode, never
+        // rewrite code to reflect a tree operation.
+        ensure!(
+            !labels
+                .lines()
+                .skip(old_manual)
+                .any(|tag| plan.remap(tag).is_some()),
+            "Тег указан в тексте сниппета. Измените его в самой записи"
+        );
+        return TagIndex::new(&body, manual).apply(tx, id, &body);
     }
     let mut rewritten = if plan.is_merge() {
         tags::merge(&body, |tag| plan.remap(tag))
@@ -394,7 +416,6 @@ mod tests {
             body: "#РАБОТА/Код, #работа! #Работа/Код\n`#Работа` #Работать #Иное/Работа".into(),
             files: vec![Incoming::File(log)],
             tags: vec!["Работа".into(), "Работа/Сеть".into()],
-            syntax: None,
             starred: true,
         })?;
         let old = db.search("timeout #Работа", true, 1)?.remove(0);
@@ -555,7 +576,6 @@ mod tests {
             body: "#тема".into(),
             tags: vec!["тема".into()],
             files: vec![Incoming::File(log)],
-            syntax: None,
             starred: true,
         })?;
         let old = db.search("oranges", true, 1)?.remove(0);
@@ -616,7 +636,6 @@ mod tests {
             body: format!(
                 "#Быт #дом #БЫТ/архив #ДОМ/Архив #дом/ПЛАНЫ #быт/Планы #быт/Сад #Бытовой #Мир #Мир\n{protected}"
             ),
-            syntax: None,
             tags: vec!["Быт".into(), "дом".into(), "Быт/архив".into(), "Дом/Планы".into()],
             files: vec![Incoming::File(log)],
             starred: true,

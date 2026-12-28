@@ -1,6 +1,7 @@
 use super::*;
 use crate::store::{is_image, Entry, Filter};
 use chrono::{DateTime, Local};
+use stash::snippets;
 use theme::mix;
 
 pub fn date(ts: i64) -> String {
@@ -265,7 +266,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     let colors = palette(ui.ctx());
     let gap = 1.;
     ui.spacing_mut().item_spacing.y = gap;
-    ui.spacing_mut().interact_size.y = if narrow && ui.available_height() >= 340. {
+    ui.spacing_mut().interact_size.y = if narrow && ui.available_height() >= 360. {
         34.
     } else {
         27.
@@ -289,6 +290,19 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     // All filters remain accessible on the icon-only rail.
     if narrow {
         note_filters(app, ui, Level::Rail);
+        if nav(
+            ui,
+            icon::CODE_BLOCK,
+            "Snippets",
+            0,
+            !matches!(app.page, Page::Gallery | Page::Tasks) && app.snippet_scope().is_some(),
+            Level::Rail,
+        )
+        .clicked()
+            && !app.edit_tags
+        {
+            app.toggle_tag(format!("#{}", snippets::ROOT));
+        }
     } else {
         let arrow = Rect::from_min_max(notes.rect.min - vec2(18., 0.), notes.rect.left_bottom());
         let response = ui.interact(arrow, Id::new("fold-notes"), Sense::click());
@@ -805,6 +819,8 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 } else {
                                     "Архив пуст"
                                 }
+                            } else if app.snippet_scope().is_some() {
+                                "Здесь пока нет сниппетов"
                             } else if app.catalog.count == 0 {
                                 "Здесь появятся записи"
                             } else if app.filter == Filter::Untagged && app.query.trim().is_empty()
@@ -1135,9 +1151,6 @@ fn row(
         thumbnail(ui, area, cache.texture(ui.ctx(), &file.path), colors);
     }
     let mut meta = date(item.created_at);
-    if let Some(language) = item.syntax.as_deref() {
-        meta += &format!("    {}", note_syntax::label(language));
-    }
     let mut meta_left = left;
     if item.pinned {
         p.text(
@@ -1152,7 +1165,10 @@ fn row(
     if !item.files.is_empty() {
         meta += &format!("    {} {}", icon::PAPERCLIP, item.files.len());
     }
-    for tag in item.tags.iter().take(5) {
+    // Keep the snippet path visible even on cards with many other tags.
+    let snippet = item.tags.iter().rfind(|tag| snippets::is_snippet(tag));
+    let others = item.tags.iter().filter(|tag| Some(*tag) != snippet);
+    for tag in snippet.into_iter().chain(others).take(5) {
         meta += &format!("    #{tag}");
     }
     line(

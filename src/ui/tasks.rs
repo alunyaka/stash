@@ -772,26 +772,39 @@ impl Form {
         ui.add_space(3.);
         let id = Id::new("task-title");
         let ignore = self.ignore_schedule;
-        let input = suggest::field(ui, id, &mut self.draft.title, true, tags, |ui, title| {
-            let mut layouter = |ui: &Ui, text: &str, _: f32| {
-                let spans = if ignore {
-                    Vec::new()
-                } else {
-                    stash::natural::preview(text, now)
-                        .map(|p| p.spans)
-                        .unwrap_or_default()
+        let input = suggest::field(
+            ui,
+            id,
+            &mut self.draft.title,
+            suggest::Source::TaskTitle,
+            tags,
+            |ui, title| {
+                let mut layouter = |ui: &Ui, text: &str, _: f32| {
+                    let spans = if ignore {
+                        Vec::new()
+                    } else {
+                        stash::natural::preview(text, now)
+                            .map(|p| p.spans)
+                            .unwrap_or_default()
+                    };
+                    task_input::highlight(
+                        ui,
+                        text,
+                        f32::INFINITY,
+                        FontId::proportional(16.5),
+                        &spans,
+                    )
                 };
-                task_input::highlight(ui, text, f32::INFINITY, FontId::proportional(16.5), &spans)
-            };
-            TextEdit::singleline(title)
-                .id(id)
-                .hint_text("Завтра в 10:00 созвон с коллегой")
-                .font(FontId::proportional(16.5))
-                .layouter(&mut layouter)
-                .desired_width(width)
-                .margin(Margin::symmetric(8, 9))
-                .show(ui)
-        });
+                TextEdit::singleline(title)
+                    .id(id)
+                    .hint_text("Завтра в 10:00 созвон с коллегой")
+                    .font(FontId::proportional(16.5))
+                    .layouter(&mut layouter)
+                    .desired_width(width)
+                    .margin(Margin::symmetric(8, 9))
+                    .show(ui)
+            },
+        );
         if std::mem::take(&mut self.focus) {
             input.request_focus();
         }
@@ -835,6 +848,7 @@ impl Form {
                 width - 38.,
                 c,
                 tags,
+                true,
             );
         });
         if let Some(original) = &self.original {

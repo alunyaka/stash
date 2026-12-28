@@ -2,7 +2,7 @@
 
 mod gallery;
 mod note_syntax;
-pub use note_syntax::SYNTAXES;
+pub use crate::snippets::SYNTAXES;
 mod pins;
 mod recognition;
 mod relocation;
@@ -43,7 +43,6 @@ pub enum Incoming {
 #[derive(Default, Clone)]
 pub struct Draft {
     pub body: String,
-    pub syntax: Option<String>,
     pub tags: Vec<String>,
     pub starred: bool,
     pub files: Vec<Incoming>,
@@ -75,6 +74,7 @@ pub struct Attachment {
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: i64,
+    /// Derived from the snippet tag. Also cached in entries for task queries.
     pub syntax: Option<String>,
     /// Pinned in this particular result set, independent of stars and other scopes.
     pub pinned: bool,
@@ -183,6 +183,7 @@ impl Store {
         gallery::init(&db)?;
         tag_icons::init(&db)?;
         pins::init(&db)?;
+        db.pragma_update(None, "user_version", 1)?;
         Ok(Self { db, attachments })
     }
 
@@ -211,6 +212,7 @@ impl Store {
         gallery::init(&db)?;
         tag_icons::init(&db)?;
         pins::init(&db)?;
+        note_syntax::migrate(&mut db)?;
         let store = Self { db, attachments };
         store.retry_removals()?;
         Ok(store)
@@ -230,7 +232,6 @@ impl Store {
             !draft.body.trim().is_empty() || !draft.files.is_empty(),
             "Пустая запись"
         );
-        note_syntax::validate(draft.syntax.as_deref())?;
         let (previous, originals) = match id {
             Some(id) => {
                 let folder: Option<String> = self
@@ -258,16 +259,16 @@ impl Store {
             staged = StagedFiles::copy(&self.attachments, &draft.files, &originals)?;
             staged.folder()
         };
-        let tags = TagIndex::for_note(&draft.body, &draft.tags, draft.syntax.is_some());
+        let tags = TagIndex::new(&draft.body, &draft.tags);
         let tx = self.db.transaction()?;
         let id = if let Some(id) = id {
             // Refuse to replace a folder if another writer changed it during staging.
             let n = tx.execute(
                 "UPDATE entries SET starred=?,folder=?,manual_tag_count=?,syntax=? WHERE id=? AND folder IS ?",
-                params![draft.starred, folder, tags.manual_count, draft.syntax, id, previous],
+                params![draft.starred, folder, tags.manual_count, tags.syntax, id, previous],
             )?;
             ensure!(n == 1, "Запись была удалена или изменена");
-            if draft.syntax.is_none() {
+            if tags.syntax.is_none() {
                 reminders::transfer_claim(&tx, id, &draft.body)?;
             }
             let file_text = (!unchanged).then_some(&staged.file_text);
@@ -287,7 +288,7 @@ impl Store {
         } else {
             tx.execute(
                 "INSERT INTO entries(starred,folder,manual_tag_count,syntax) VALUES (?,?,?,?)",
-                params![draft.starred, folder, tags.manual_count, draft.syntax],
+                params![draft.starred, folder, tags.manual_count, tags.syntax],
             )?;
             let id = tx.last_insert_rowid();
             tx.execute(
@@ -477,10 +478,10 @@ impl Store {
     /// Change only explicitly assigned tags, retaining all tags in the text.
     pub fn set_tags(&self, id: i64, tags: &[String]) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
-        let (body,literal): (String,bool) = tx
-            .query_row("SELECT c.body,e.syntax IS NOT NULL FROM content c JOIN entries e ON e.id=c.rowid WHERE e.id=?", [id], |r| Ok((r.get(0)?,r.get(1)?)))
+        let body: String = tx
+            .query_row("SELECT body FROM content WHERE rowid=?", [id], |r| r.get(0))
             .context("Не удалось найти запись")?;
-        TagIndex::for_note(&body, tags, literal).apply(&tx, id, &body)?;
+        TagIndex::new(&body, tags).apply(&tx, id, &body)?;
         tag_icons::reconcile(&tx, None)?;
         tx.commit()?;
         Ok(())
@@ -506,13 +507,17 @@ impl Store {
             tags: tag_index::scan_tags(&tx, true)?.paths,
             ..Default::default()
         };
-        let position = catalog.tag_position(path).ok().context("Тег не найден")?;
-        let target = &catalog.tags[position].0;
+        let target = if crate::snippets::builtin(path) {
+            path.trim_start_matches('#')
+        } else {
+            let position = catalog.tag_position(path).ok().context("Тег не найден")?;
+            &catalog.tags[position].0
+        };
         let key = target.to_lowercase();
         let mut seen = HashSet::with_capacity(ids.len());
         let mut changed = 0;
         let mut note = tx.prepare(
-            "SELECT c.body, c.tags, e.manual_tag_count, e.syntax IS NOT NULL
+            "SELECT c.body, c.tags, e.manual_tag_count
              FROM entries e JOIN content c ON c.rowid=e.id WHERE e.id=?
              AND e.id NOT IN (SELECT entry_id FROM shelves)",
         )?;
@@ -520,10 +525,8 @@ impl Store {
             if !seen.insert(id) {
                 continue;
             }
-            let (body, labels, manual_count, literal): (String, String, Option<usize>, bool) = note
-                .query_row([id], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })
+            let (body, labels, manual_count): (String, String, Option<usize>) = note
+                .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                 .context("Запись не найдена")?;
             if labels.lines().any(|tag| tag.to_lowercase() == key) {
                 continue;
@@ -531,11 +534,18 @@ impl Store {
             let count = manual_count.unwrap_or_else(|| labels.lines().count());
             let mut manual: Vec<_> = labels.lines().take(count).map(str::to_owned).collect();
             ensure!(manual.len() == count, "Повреждены данные тегов");
-            manual.push(target.clone());
-            TagIndex::for_note(&body, &manual, literal).apply(&tx, id, &body)?;
+            if crate::snippets::is_snippet(target) {
+                crate::snippets::assign(&mut manual, target);
+            } else {
+                manual.push(target.to_owned());
+            }
+            TagIndex::new(&body, &manual).apply(&tx, id, &body)?;
             changed += 1;
         }
         drop(note);
+        if changed != 0 && crate::snippets::is_snippet(target) {
+            tag_icons::reconcile(&tx, None)?;
+        }
         tx.commit()?;
         Ok(changed)
     }
@@ -1288,7 +1298,6 @@ mod tests {
         let draft = Draft {
             body: "Новый".into(),
             tags: vec!["#логи".into()],
-            syntax: None,
             starred: true,
             files: vec![Incoming::File(path.clone())],
         };

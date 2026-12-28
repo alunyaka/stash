@@ -65,7 +65,6 @@ impl Edit {
 
     fn dirty(&self) -> bool {
         self.draft.body != self.original.body
-            || self.draft.syntax != self.original.syntax
             || self.draft.starred != self.original.starred
             || self.tags != self.original.manual_tags().join(" ")
             || self.files_changed()
@@ -105,6 +104,7 @@ pub struct App {
     pub more: bool,
     pub draft: Draft,
     pub draft_tags: String,
+    preset_snippet: Option<String>,
     pub(crate) disable_schedule: bool,
     pub(crate) edit: Option<Edit>,
     pub detail_tags: String,
@@ -184,6 +184,7 @@ impl App {
             more: false,
             draft: Draft::default(),
             draft_tags: String::new(),
+            preset_snippet: None,
             disable_schedule: false,
             edit: None,
             detail_tags: String::new(),
@@ -277,6 +278,7 @@ impl App {
                 if catalog.icons != self.catalog.icons {
                     self.icons.invalidate();
                 }
+                let catalog = catalog.with_snippets();
                 self.tag_rows = ui::tag_rows(&catalog);
                 self.catalog = catalog;
             }
@@ -432,14 +434,14 @@ impl App {
     }
 
     pub fn toggle_tag(&mut self, query: String) {
-        if self.page == Page::Tasks {
+        if self.page == Page::Tasks && !stash::snippets::is_snippet(&query) {
             self.tasks.toggle_tag(query.trim_start_matches('#'));
             return;
         }
         if self.editing() {
             return;
         }
-        if self.page != Page::Gallery
+        if !matches!(self.page, Page::Gallery | Page::Tasks)
             && self.filter != Filter::Untagged
             && self.query.trim().to_lowercase() == query.to_lowercase()
         {
@@ -492,9 +494,41 @@ impl App {
         self.refresh();
     }
 
+    pub(crate) fn snippet_scope(&self) -> Option<&str> {
+        let path = self.query.trim().strip_prefix('#')?;
+        (self.filter == Filter::All
+            && !path.contains(char::is_whitespace)
+            && stash::snippets::is_snippet(path))
+        .then_some(path)
+    }
+
     pub fn navigate(&mut self, page: Page) {
+        // Only a fresh draft inherits the selected snippet language. Going
+        // back without typing should not leave a new, invisible draft behind.
+        if page == Page::Compose
+            && matches!(self.page, Page::List | Page::Detail)
+            && !self.editing()
+            && !self.has_draft()
+        {
+            if let Some(path) = self.snippet_scope() {
+                self.draft_tags = path.to_owned();
+                self.preset_snippet = Some(self.draft_tags.clone());
+            }
+        }
+        self.show_page(page);
+    }
+
+    fn show_page(&mut self, page: Page) {
         if self.editing() {
             return;
+        }
+        if page != Page::Compose
+            && self.preset_snippet.take().as_ref() == Some(&self.draft_tags)
+            && self.draft.body.is_empty()
+            && self.draft.files.is_empty()
+            && !self.draft.starred
+        {
+            self.draft_tags.clear();
         }
         self.viewer = None;
         self.note_menu.take();
@@ -534,7 +568,6 @@ impl App {
         };
         let draft = Draft {
             body: original.body.clone(),
-            syntax: original.syntax.clone(),
             starred: original.starred,
             files: original
                 .files
@@ -548,7 +581,7 @@ impl App {
         } else {
             original.manual_tags().join(" ")
         };
-        self.navigate(Page::Compose);
+        self.show_page(Page::Compose);
         self.edit = Some(Edit {
             original,
             draft,
@@ -587,7 +620,7 @@ impl App {
             return;
         }
         edit.draft.tags = parse_tags(&edit.tags);
-        let prepared = if edit.draft.syntax.is_some() {
+        let prepared = if stash::snippets::language(&edit.draft.body, &edit.draft.tags).is_some() {
             edit.draft.body.clone()
         } else {
             ui::task_input::prepare(
@@ -689,23 +722,6 @@ impl App {
                     expand_ancestors(&mut self.expanded_tags, path);
                 }
                 self.reveal_tag = Some(path.to_lowercase());
-            }
-            Err(e) => self.error(e),
-        }
-    }
-
-    pub(crate) fn set_syntax(&mut self, language: Option<&str>) {
-        if self.moving() || self.editing() || self.filter == Filter::Trash {
-            return;
-        }
-        let Some(note) = self.rows.get(self.selected) else {
-            return;
-        };
-        let result = self.db.lock().unwrap().set_syntax(note.id, language);
-        match result {
-            Ok(()) => {
-                self.raw_view = false;
-                self.changed();
             }
             Err(e) => self.error(e),
         }
@@ -972,6 +988,7 @@ impl App {
             .retain(|error| !error.starts_with("Запись не сохранена."));
         self.draft = Draft::default();
         self.draft_tags.clear();
+        self.preset_snippet = None;
         self.disable_schedule = false;
         self.previews.clear();
     }
@@ -982,7 +999,7 @@ impl App {
             return;
         }
         self.draft.tags = parse_tags(&self.draft_tags);
-        let prepared = if self.draft.syntax.is_some() {
+        let prepared = if stash::snippets::language(&self.draft.body, &self.draft.tags).is_some() {
             self.draft.body.clone()
         } else {
             ui::task_input::prepare(
@@ -997,8 +1014,21 @@ impl App {
         self.draft.body = original;
         match result {
             Ok(id) => {
+                let keep_scope = self.snippet_scope().is_some_and(|scope| {
+                    let scope = scope.to_lowercase();
+                    self.draft.tags.iter().any(|tag| {
+                        tag.eq_ignore_ascii_case(&scope)
+                            || self.include_nested
+                                && tag.to_lowercase().starts_with(&format!("{scope}/"))
+                    })
+                });
                 self.reset_draft(ctx);
-                self.query.clear();
+                if keep_scope {
+                    // First use moves an empty language up the sidebar.
+                    self.reveal_tag = self.snippet_scope().map(str::to_lowercase);
+                } else {
+                    self.query.clear();
+                }
                 self.filter = Filter::All;
                 self.limit = PAGE_SIZE;
                 self.navigate(Page::List);

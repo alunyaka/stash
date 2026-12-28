@@ -245,7 +245,6 @@ mod tests {
         db.insert(&Draft {
             body: "# Заметка #Проект/Тест".into(),
             tags: vec!["Код".into()],
-            syntax: None,
             starred: true,
             files: vec![Incoming::File(log), Incoming::Png(vec![42; 95_000])],
         })?;

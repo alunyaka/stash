@@ -1,23 +1,7 @@
-//! The body stays verbatim. Only Markdown participates in inline tag and task parsing.
+//! Upgrade independent pre-0.1.23 syntax choices into manual snippet tags.
+//! entries.syntax remains a derived cache for SQL task filtering.
 use super::*;
-
-pub const SYNTAXES: &[(&str, &str)] = &[
-    ("text", "Обычный текст"),
-    ("auto", "Код · авто"),
-    ("bash", "Bash"),
-    ("c", "C"),
-    ("cpp", "C++"),
-    ("csharp", "C#"),
-    ("go", "Go"),
-    ("java", "Java"),
-    ("js", "JavaScript"),
-    ("json", "JSON"),
-    ("powershell", "PowerShell"),
-    ("python", "Python"),
-    ("rust", "Rust"),
-    ("sql", "SQL"),
-    ("ts", "TypeScript"),
-];
+use crate::snippets;
 
 pub(super) fn upgrade(db: &Connection) -> Result<()> {
     if !db
@@ -29,41 +13,72 @@ pub(super) fn upgrade(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate(language: Option<&str>) -> Result<()> {
-    ensure!(
-        language.is_none_or(|value| SYNTAXES.iter().any(|(key, _)| *key == value)),
-        "Неизвестный синтаксис"
-    );
+pub(super) fn migrate(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? >= 1 {
+        return Ok(());
+    }
+    // FTS rows may move during writes. Read only affected IDs up front.
+    // Hidden entries must be ready when they are eventually restored.
+    let ids = tx
+        .prepare(
+            "SELECT e.id FROM entries e JOIN content c ON c.rowid=e.id
+         WHERE e.syntax IS NOT NULL OR instr(c.tag_keys, char(10)||'snippets'||char(10))>0
+         OR instr(c.tag_keys, char(10)||'snippets/')>0",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    for &id in &ids {
+        let (body, labels, count, language): (String, String, Option<usize>, Option<String>) = tx
+            .query_row(
+            "SELECT c.body,c.tags,e.manual_tag_count,e.syntax FROM content c
+             JOIN entries e ON c.rowid=e.id WHERE e.id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let count = count.unwrap_or_else(|| labels.lines().count());
+        let mut manual: Vec<_> = labels.lines().take(count).map(str::to_owned).collect();
+        ensure!(manual.len() == count, "Повреждены теги записи №{id}");
+        if let Some(language) = language {
+            let key = if SYNTAXES.iter().any(|(key, _)| *key == language) {
+                &language
+            } else {
+                "text"
+            };
+            snippets::assign(&mut manual, &snippets::path(key));
+        }
+        TagIndex::new(&body, &manual).apply(&tx, id, &body)?;
+    }
+    if !ids.is_empty() {
+        tag_icons::reconcile(&tx, None)?;
+    }
+    tx.pragma_update(None, "user_version", 1)?;
+    tx.commit()?;
     Ok(())
 }
 
-impl Store {
-    pub fn set_syntax(&mut self, id: i64, language: Option<&str>) -> Result<()> {
-        validate(language)?;
-        let tx = self
-            .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (body,tags,count):(String,String,Option<usize>)=tx.query_row(
-            "SELECT c.body,c.tags,e.manual_tag_count FROM entries e JOIN content c ON e.id=c.rowid
-             LEFT JOIN shelves s ON s.entry_id=e.id WHERE e.id=? AND s.trashed_at IS NULL",
-            [id], |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))
-        ).context("Запись недоступна")?;
-        let manual: Vec<_> = tags
-            .lines()
-            .take(count.unwrap_or(usize::MAX))
-            .map(str::to_owned)
-            .collect();
-        tx.execute(
-            "UPDATE entries SET syntax=? WHERE id=?",
-            params![language, id],
-        )?;
-        let index = TagIndex::for_note(&body, &manual, language.is_some());
-        if index.labels != tags {
-            index.apply(&tx, id, &body)?;
-            tag_icons::reconcile(&tx, None)?;
+impl Catalog {
+    /// Virtual destinations are available even before the first snippet.
+    /// Keep them out of the persisted tag index and the untagged count.
+    pub fn with_snippets(mut self) -> Self {
+        let root = match self.tag_position(snippets::ROOT) {
+            Ok(i) => self.tags[i].0.clone(),
+            Err(i) => {
+                self.tags.insert(i, (snippets::ROOT.to_owned(), 0));
+                snippets::ROOT.to_owned()
+            }
+        };
+        for &(key, _) in SYNTAXES {
+            if key == "auto" {
+                continue;
+            }
+            let path = format!("{root}/{key}");
+            if let Err(i) = self.tag_position(&path) {
+                self.tags.insert(i, (path, 0));
+            }
         }
-        tx.commit()?;
-        Ok(())
+        self.pinned_tags.retain(|tag| !snippets::builtin(tag));
+        self
     }
 }
 
@@ -78,33 +93,29 @@ mod tests {
         let body = "  #рабочее\n\tprint('привет')  \n- [ ] задача @due(2025-04-06T11:35)\n";
         let id = db.insert(&Draft {
             body: body.into(),
-            syntax: Some("python".into()),
-            tags: vec!["код".into()],
+            tags: vec!["код".into(), "snippets/python".into()],
             ..Default::default()
         })?;
         assert!(db.tasks()?.is_empty());
         assert!(db.search("#рабочее", false, 1)?.is_empty());
-        let other = db.insert(&Draft {
-            body: "другая #рабочее".into(),
-            ..Default::default()
-        })?;
-        assert!(db.add_tag(id, "рабочее")?);
-        let plan = db.catalog()?.tag_rename("рабочее", "проект")?;
+        assert!(db.add_tag(id, "snippets/yara")?);
+        let plan = db.catalog()?.tag_rename("код", "проект")?;
         db.apply_tag_change(&plan)?;
-        db.set_tags(id, &["скрипты".into()])?;
-        db.delete(other)?;
         drop(db);
         let db = Store::open(dir.path())?;
-        let saved = db.search("привет #скрипты", false, 1)?.remove(0);
-        assert_eq!(saved.syntax.as_deref(), Some("python"));
+        let saved = db
+            .search("привет #проект #snippets/yara", false, 1)?
+            .remove(0);
+        assert_eq!(saved.syntax.as_deref(), Some("yara"));
         assert_eq!(saved.body, body);
-        assert_eq!(saved.tags, ["скрипты"]);
-        assert_eq!(saved.manual_tags(), ["скрипты"]);
+        assert_eq!(saved.tags, ["проект", "snippets/yara"]);
+        assert_eq!(saved.manual_tags(), saved.tags);
+        assert!(db.search("#snippets/python", false, 1)?.is_empty());
         Ok(())
     }
 
     #[test]
-    fn switching_syntax_reindexes_markdown_without_replacing_files_or_copying_text() -> Result<()> {
+    fn switching_tags_reindexes_markdown_without_replacing_files_or_copying_text() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = Store::open(dir.path())?;
         let body = "- [ ] купить #молоко\n";
@@ -116,20 +127,19 @@ mod tests {
         })?;
         let original = db.search("#молоко", false, 1)?.remove(0);
         let task = db.tasks()?.remove(0);
-        db.set_syntax(id, Some("text"))?;
+        db.add_tag(id, "snippets/text")?;
         assert!(db.tasks()?.is_empty());
         assert!(db.set_task_done(&task, true).is_err());
         assert!(db.search("#молоко", false, 1)?.is_empty());
         assert_eq!(db.search("#магазин", false, 1)?.len(), 1);
-        db.set_syntax(id, None)?;
+        db.set_tags(id, &["магазин".into()])?;
         assert_eq!(db.tasks()?.len(), 1);
-        assert!(db.set_syntax(id, Some("unknown")).is_err());
         let restored = db.search("#молоко", false, 1)?.remove(0);
         assert_eq!(restored.syntax, None);
         assert_eq!(restored.body, body);
         assert_eq!(restored.files[0].path, original.files[0].path);
         db.change_shelf(&[id], ShelfAction::Trash, 1)?;
-        assert!(db.set_syntax(id, Some("python")).is_err());
+        assert!(db.add_tag(id, "snippets/python").is_err());
         Ok(())
     }
 
@@ -147,8 +157,167 @@ mod tests {
         let mut db = Store::open(dir.path())?;
         assert_eq!(db.search("#рабочее", false, 1)?[0].syntax, None);
         assert_eq!(db.tasks()?.len(), 1);
-        db.set_syntax(id, Some("bash"))?;
+        db.add_tag(id, "snippets/bash")?;
         assert!(db.tasks()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn builtins_are_permanent_empty_drop_targets_outside_tag_maintenance() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let id = db.insert(&Draft {
+            body: "body".into(),
+            ..Default::default()
+        })?;
+        let catalog = db.catalog()?.with_snippets();
+        assert_eq!(catalog.untagged, 1);
+        assert!(catalog.is_parent("SNIPPETS"));
+        for &(key, _) in SYNTAXES {
+            let path = snippets::path(key);
+            assert!(catalog.contains_tag(&path));
+            assert!(catalog.tag_delete(&path).is_err());
+            assert!(catalog.tag_move(&path, "snippets").is_err());
+            assert!(catalog.tag_rename(&path, "test").is_err());
+        }
+        assert_eq!(db.add_tag_to_entries(&[id, id], "snippets/python")?, 1);
+        assert_eq!(db.add_tag_to_entries(&[id], "snippets/python")?, 0);
+        let catalog = db.catalog()?.with_snippets();
+        assert_eq!(catalog.untagged, 0);
+        assert!(catalog.tags.contains(&("snippets".into(), 1)));
+        assert!(db.set_tag_pin("snippets", true).is_err());
+        assert!(db.set_tag_icon("Snippets/python", None).is_err());
+        assert_eq!(db.search_tags("#snippets", false, 10, true)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_switch_is_atomic_and_preserves_the_original_attachments_and_global_pins() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let mut ids = Vec::new();
+        for body in ["#python\n\treturn 12\n", "    #include <time.h>\n"] {
+            ids.push(db.insert(&Draft {
+                body: body.into(),
+                tags: vec!["work".into(), "snippets/python".into()],
+                files: vec![Incoming::Png(vec![88; 14])],
+                ..Default::default()
+            })?);
+        }
+        db.set_note_pin(ids[0], None, true)?;
+        db.set_note_pin(ids[0], Some("snippets/python"), true)?;
+        let before = db.search("", false, 2)?;
+        assert!(db
+            .add_tag_to_entries(&[ids[0], -1], "snippets/yara")
+            .is_err());
+        assert_eq!(db.search("#snippets/python", false, 3)?.len(), 2);
+        assert_eq!(db.add_tag_to_entries(&ids, "snippets/yara")?, 2);
+        let after = db.search("", false, 2)?;
+        for (a, b) in before.iter().zip(&after) {
+            assert_eq!(
+                (a.id, &a.body, a.pinned, a.created_at),
+                (b.id, &b.body, b.pinned, b.created_at)
+            );
+            assert_eq!(a.files[0].path, b.files[0].path);
+            assert_eq!(b.syntax.as_deref(), Some("yara"));
+            assert_eq!(b.tags, ["work", "snippets/yara"]);
+        }
+        assert_eq!(db.search("#snippets/yara", false, 5)?.len(), 2);
+        assert!(db.search("#snippets/python", false, 5)?.is_empty());
+        assert!(!db
+            .db
+            .prepare("SELECT 1 FROM note_pins WHERE scope='snippets/python'")?
+            .exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn old_syntax_on_every_shelf_migrates_once_and_rollback_is_atomic() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let mut ids = Vec::new();
+        let code = "  #include <stdio.h>\r\n\t#warning\n- [ ] завтра в 10:00 текст\n";
+        for lang in ["python", "auto", "text"] {
+            let id = db.insert(&Draft {
+                body: "legacy".into(),
+                tags: vec!["work".into()],
+                starred: true,
+                files: vec![Incoming::Png(vec![47; 15])],
+            })?;
+            db.db
+                .execute("UPDATE entries SET syntax=? WHERE id=?", params![lang, id])?;
+            db.db
+                .execute("UPDATE content SET body=? WHERE rowid=?", params![code, id])?;
+            ids.push(id);
+        }
+        db.change_shelf(&[ids[1]], ShelfAction::Archive, 11)?;
+        db.change_shelf(&[ids[2]], ShelfAction::Trash, 12)?;
+        db.db.execute_batch(
+            "PRAGMA user_version=0;
+            CREATE TRIGGER interrupt_upgrade BEFORE UPDATE ON entries WHEN OLD.id=2
+            BEGIN SELECT RAISE(ABORT, 'simulate interrupted upgrade'); END;",
+        )?;
+        drop(db);
+        assert!(Store::open(dir.path()).is_err());
+        let conn = Connection::open(dir.path().join("stash.sqlite3"))?;
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, usize>(0))?,
+            0
+        );
+        assert!(!conn
+            .prepare("SELECT 1 FROM content WHERE tags <> 'work'")?
+            .exists([])?);
+        conn.execute_batch("DROP TRIGGER interrupt_upgrade")?;
+        drop(conn);
+        for _ in 0..2 {
+            let db = Store::open(dir.path())?;
+            for (filter, key) in [
+                (Filter::All, "python"),
+                (Filter::Archive, "auto"),
+                (Filter::Trash, "text"),
+            ] {
+                let tag = snippets::path(key);
+                let e = db
+                    .search_filtered(&format!("#{tag}"), filter, 10, true)?
+                    .remove(0);
+                assert_eq!(e.syntax.as_deref(), Some(key));
+                assert_eq!(e.manual_tags(), ["work", tag.as_str()]);
+                assert!(e.starred);
+                assert_eq!(e.body, code);
+                assert_eq!(fs::read(&e.files[0].path)?, vec![47; 15]);
+            }
+            assert_eq!(db.catalog()?.count, 1);
+            assert!(db.tasks()?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_snippet_path_indexes_only_the_marker_and_can_be_removed_in_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let src = "#Snippets/YARA\n  #counter > 1\n- [ ] hello";
+        let id = db.insert(&Draft {
+            body: src.to_owned(),
+            tags: vec!["lab".into()],
+            ..Default::default()
+        })?;
+        let row = db.search("#snippets/yara", false, 1)?.remove(0);
+        assert_eq!(row.tags, ["lab", "Snippets/YARA"]);
+        assert_eq!(row.manual_tags(), ["lab"]);
+        assert_eq!(row.syntax.as_deref(), Some("yara"));
+        assert!(db.tasks()?.is_empty());
+        db.update(
+            id,
+            &Draft {
+                body: "- [ ] hello #back".into(),
+                tags: row.manual_tags().to_vec(),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(db.tasks()?.len(), 1);
+        assert_eq!(db.search("#back", false, 1)?[0].syntax, None);
         Ok(())
     }
 }

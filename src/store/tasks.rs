@@ -362,6 +362,10 @@ impl Store {
 
     pub fn create_task(&mut self, draft: &TaskDraft) -> Result<i64> {
         let body = format!("- {}", draft.line(None)?);
+        ensure!(
+            crate::snippets::language(&body, &[]).is_none(),
+            "Для задачи выберите обычный тег вместо #snippets"
+        );
         self.insert(&Draft {
             body,
             ..Draft::default()
@@ -430,6 +434,10 @@ impl Store {
         if line != current.source {
             body.replace_range(current.marker..current.marker + current.source.len(), &line);
             let index = TagIndex::new(&body, &manual);
+            ensure!(
+                index.syntax.is_none(),
+                "Для задачи выберите обычный тег вместо #snippets"
+            );
             index.apply(&tx, current.entry_id, &body)?;
             if labels != index.labels {
                 tag_icons::reconcile(&tx, None)?;
@@ -541,7 +549,6 @@ mod tests {
         let id = store.insert(&Draft {
             body: body.into(),
             tags: vec!["ручной".into()],
-            syntax: None,
             starred: true,
             files: vec![Incoming::File(file.clone())],
         })?;

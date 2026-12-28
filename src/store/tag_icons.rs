@@ -78,6 +78,10 @@ fn tags(tx: &Transaction<'_>) -> Result<Catalog> {
 
 fn assign(tx: &Transaction<'_>, path: &str, icon: Option<&TagIcon>) -> Result<()> {
     // A capture or a deletion may have changed the tree while the picker was open.
+    ensure!(
+        !crate::snippets::builtin(path),
+        "Встроенный тег нельзя изменять"
+    );
     ensure!(tags(tx)?.contains_tag(path), "Тег не найден");
     let key = path.to_lowercase();
     tx.execute("DELETE FROM tag_icons WHERE path=?", [&key])?;

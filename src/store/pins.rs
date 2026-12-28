@@ -69,6 +69,10 @@ impl Store {
     }
 
     pub fn set_tag_pin(&mut self, path: &str, on: bool) -> Result<()> {
+        ensure!(
+            !on || !crate::snippets::builtin(path),
+            "У встроенного тега постоянное место"
+        );
         ensure!(valid_path(path), "Неверный путь тега");
         let key = path.to_lowercase();
         let tx = self
