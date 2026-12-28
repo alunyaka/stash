@@ -1,5 +1,7 @@
 //! Local SQLite store. External files are imported only on explicit saves.
 
+mod versions;
+pub use versions::Version;
 mod file_library;
 mod gallery;
 pub mod links;
@@ -215,6 +217,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS pending_removal (folder TEXT PRIMARY KEY NOT NULL);",
         )?;
         links::init(&db)?;
+        versions::init(&db)?;
         register_sections(&db)?;
         shelves::init(&db)?;
         recognition::init(&db)?;
@@ -246,6 +249,7 @@ impl Store {
         note_syntax::upgrade(&db)?;
         note_syntax::upgrade_titles(&mut db)?;
         links::init(&db)?;
+        versions::init(&db)?;
         tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
         register_sections(&db)?;
         shelves::init(&db)?;
@@ -312,6 +316,14 @@ impl Store {
         );
         let tx = self.db.transaction()?;
         let id = if let Some(id) = id {
+            versions::remember(
+                &tx,
+                id,
+                &draft.body,
+                Some(title),
+                &tags.labels,
+                tags.manual_count,
+            )?;
             links::move_tasks(&tx, id, &draft.body, tags.syntax.is_some())?;
             // Refuse to replace a folder if another writer changed it during staging.
             let n = tx.execute(

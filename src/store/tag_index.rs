@@ -48,6 +48,14 @@ impl TagIndex {
     }
 
     pub fn apply(&self, tx: &rusqlite::Transaction<'_>, id: i64, body: &str) -> Result<()> {
+        super::versions::remember(
+            tx,
+            id,
+            body,
+            self.syntax.is_none().then_some(""),
+            &self.labels,
+            self.manual_count,
+        )?;
         super::links::move_tasks(tx, id, body, self.syntax.is_some())?;
         let n = tx.execute(
             "UPDATE entries SET manual_tag_count=?,syntax=? WHERE id=?",

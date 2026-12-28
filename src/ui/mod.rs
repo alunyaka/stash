@@ -10,6 +10,7 @@ mod gallery;
 pub(crate) use files::Files;
 mod file_rename;
 pub(crate) use file_rename::FileRename;
+pub(crate) mod versions;
 mod viewer;
 pub(crate) use gallery::Gallery;
 pub(crate) use viewer::Viewer;
@@ -233,6 +234,7 @@ pub fn render(app: &mut App, ctx: &Context) {
         _ => editor::detail(app, ctx),
     }
     viewer::show(app, ctx);
+    versions::show(app, ctx);
     links::process(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {
         tasks::dialog(app, ctx);

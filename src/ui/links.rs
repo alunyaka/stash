@@ -446,7 +446,10 @@ pub(super) fn process(app: &mut App, ctx: &Context) {
             match anchor {
                 Anchor::Top => {}
                 Anchor::Line(n) => app.file_browser.jump_to_line(n),
-                Anchor::Heading(h) => ctx.data_mut(|d| d.insert_temp(Id::new("jump-heading"), h)),
+                Anchor::Heading(h) => {
+                    app.raw_view = false;
+                    ctx.data_mut(|d| d.insert_temp(Id::new("jump-heading"), h));
+                }
             }
         }
         Some(Request::Show(source)) => {

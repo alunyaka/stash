@@ -661,6 +661,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
     let mut error = None;
     let mut query = None;
     let mut toggle_task = None;
+    let mut history = false;
     let mut file_action = None;
     CentralPanel::default()
         .frame(
@@ -812,10 +813,21 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                 links::show(ctx, target);
                             }
                         }
+                        if app.filter != Filter::Trash && !app.edit_tags {
+                            history = compact_button(
+                                ui,
+                                format!("{}  История изменений", icon::CLOCK_COUNTER_CLOCKWISE),
+                            )
+                            .clicked();
+                        }
                         ui.add_space(16.);
                     });
                 });
         });
+    if history {
+        app.show_versions();
+        return;
+    }
     if let Some((i, action)) = file_action {
         match action {
             attachment::Action::View => app.viewer = Viewer::note(ctx, entry, i),

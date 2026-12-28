@@ -82,6 +82,7 @@ pub struct App {
     location: Location,
     root: PathBuf,
     move_job: Option<JoinHandle<anyhow::Result<Option<String>>>>,
+    pub(crate) history: Option<ui::versions::History>,
     pub settings: ui::Settings,
     pub hotkeys: Bindings,
     pub active_keys: Bindings,
@@ -175,6 +176,7 @@ impl App {
             viewer: None,
             reader_images: ui::Thumbnails::reader(),
             location,
+            history: None,
             settings: ui::Settings::default(),
             hotkeys: keys.as_ref().copied().unwrap_or_default(),
             active_keys: Bindings::OFF,
@@ -1703,6 +1705,7 @@ impl App {
 
     fn keyboard(&mut self, ctx: &Context) {
         if self.viewer.is_some()
+            || self.history.is_some()
             || self.link_dialog.is_some()
             || self.settings.open
             || self.tag_menu.is_some()
