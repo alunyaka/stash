@@ -345,35 +345,51 @@ fn field(search: &mut LibrarySearch, ui: &mut Ui, focus: &mut bool) -> Keys {
         });
     });
     ui.add_space(8.);
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 42.).max(60.);
-        let input = ui.add(
-            TextEdit::singleline(&mut search.query)
-                .id(id)
-                .char_limit(QUERY_LIMIT)
-                .desired_width(width - 24.)
-                .font(FontId::proportional(17.))
-                .margin(Margin::symmetric(12, 9))
-                .hint_text("Слова, #теги, имена и содержимое файлов"),
-        );
-        if std::mem::take(focus) {
-            input.request_focus();
-        }
-        if input.changed() {
-            search.collections.close();
-            search.invalidate();
-            if let Some(due) = &mut search.due {
-                *due += Duration::from_millis(180);
-            }
-        }
-        if !search.query.is_empty() && tool(ui, icon::X, "Очистить запрос", c.muted).clicked()
-        {
-            search.query.clear();
-            search.collections.close();
-            search.invalidate();
-            input.request_focus();
-        }
-    });
+    let focused = ui.memory(|m| m.has_focus(id)) || *focus;
+    Frame::new()
+        .fill(if focused { c.panel } else { c.pale })
+        .corner_radius(11)
+        .stroke(Stroke::new(1_f32, if focused { c.accent } else { c.line }))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(icon::MAGNIFYING_GLASS)
+                        .size(19.)
+                        .color(if focused { c.accent } else { c.muted }),
+                );
+                let width = (ui.available_width() - 40.).max(60.);
+                let input = ui.add(
+                    TextEdit::singleline(&mut search.query)
+                        .id(id)
+                        .char_limit(QUERY_LIMIT)
+                        .desired_width(width)
+                        .font(FontId::proportional(16.))
+                        .frame(false)
+                        .margin(Margin::symmetric(0, 6))
+                        .hint_text("Слова, #теги, имена и содержимое файлов"),
+                );
+                if std::mem::take(focus) {
+                    input.request_focus();
+                }
+                if input.changed() {
+                    search.collections.close();
+                    search.invalidate();
+                    if let Some(due) = &mut search.due {
+                        *due += Duration::from_millis(180);
+                    }
+                }
+                if !search.query.is_empty()
+                    && tool(ui, icon::X, "Очистить запрос", c.muted).clicked()
+                {
+                    search.query.clear();
+                    search.collections.close();
+                    search.invalidate();
+                    input.request_focus();
+                }
+            });
+        });
     if search.help {
         ScrollArea::vertical().id_salt("search-help").max_height((ui.available_height()*0.4).max(64.)).show(ui, |ui| {
             for line in [
@@ -397,6 +413,7 @@ fn suggestions(ui: &mut Ui, search: &mut LibrarySearch, focus: &mut bool) {
     ui.label(bold("Быстрые фильтры", 16.));
     ui.add_space(4.);
     ui.horizontal_wrapped(|ui| {
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
         for (name, query) in [
             ("Важные", "is:starred"),
             ("Без тегов", "no:tags"),

@@ -483,8 +483,9 @@ pub(super) fn show(app: &mut App, ctx: &Context) {
                 if down {
                     menu.selected = (menu.selected + 1) % n;
                 }
-                let height = (ctx.screen_rect().height() - 190.).clamp(68., 344.);
-                let visible = (height / 36.).floor() as usize;
+                let visible =
+                    (((ctx.screen_rect().height() - 190.) / 36.).floor() as usize).clamp(2, 9);
+                let height = visible.min(menu.options.len()) as f32 * 36.;
                 let start = menu
                     .selected
                     .saturating_sub(visible / 2)
@@ -548,6 +549,8 @@ pub(super) fn show(app: &mut App, ctx: &Context) {
             } else {
                 ui.label(small("Совпадений нет"));
             }
+            ui.spacing_mut().item_spacing.y = 6.;
+            ui.add_space(5.);
             ui.separator();
             ui.label(small(format!(
                 "↑ ↓  Выбор      Enter  Выполнить      Esc  Закрыть      ·  {n}"

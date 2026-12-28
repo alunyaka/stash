@@ -68,6 +68,8 @@ impl App {
         self.tabs.reveal = Some(id);
         if self.current_target() != Some(t) {
             self.open_target(t);
+        } else {
+            self.visit(t);
         }
     }
     fn active_tab(&self) -> Option<usize> {
