@@ -82,7 +82,8 @@ pub(super) fn open_folder(path: &Path) -> std::io::Result<()> {
 
 fn actions(ui: &mut Ui, app: &mut App) {
     ui.horizontal(|ui| {
-        if button(ui, format!("{}  Открыть папку", icon::FOLDER_OPEN)).clicked() {
+        if button(ui, format!("{}  Открыть хранилище", icon::FOLDER_OPEN)).clicked()
+        {
             if let Err(err) = open_folder(app.storage_path()) {
                 app.settings.error = Some(format!("Не удалось открыть папку. {err}"));
             }
@@ -230,8 +231,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
         .frame(Frame::new().fill(colors.panel).stroke(Stroke::new(1_f32, colors.line)).corner_radius(14).inner_margin(20))
         .show(ctx, |ui| {
             let appearance = !moving && !app.applying_keys && !confirming && app.settings.section == Section::Appearance;
-            let width = (ctx.screen_rect().width()-84.).clamp(500.,800.);
-            ui.set_width(if appearance {width} else {width.min(738.)});
+            let width = (ctx.screen_rect().width()-84.).clamp(500.,870.);
+            ui.set_width(if appearance {width} else {width.min(790.)});
             if app.settings.export.running() {
                 export::progress(&mut app.settings, ui);
                 return;
@@ -253,7 +254,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
             if !confirming {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.;
-                    let compact = ui.available_width() < 710.;
+                    let compact = ui.available_width() < 855.;
+                    let short = ui.available_width() < 725.;
                     ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
                     for (section, glyph, name) in [
                         (Section::Appearance, icon::PALETTE, "Оформление"),
@@ -265,8 +267,12 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                         (Section::Updates, icon::CLOUD_ARROW_DOWN, "Обновления"),
                     ] {
                         let active = app.settings.section == section;
-                        let text = if compact { name.to_owned() } else { format!("{glyph}  {name}") };
-                        if tab_button(ui, &text, active).clicked() && !active {
+                        let label=if short {match section {
+                            Section::Appearance=>"Темы", Section::Quick=>"Запись",
+                            _=>name,
+                        }} else {name};
+                        let text = if compact { label.to_owned() } else { format!("{glyph}  {name}") };
+                        if tab_button(ui, &text, active).on_hover_text(name).clicked() && !active {
                             app.settings.section = section;
                             app.settings.preview = None;
                             app.settings.keys = app.hotkeys;
@@ -320,18 +326,16 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                 appearance::show(ui, app, colors);
             } else if !confirming && app.settings.section==Section::Fonts {
                 typefaces::show(ui, &mut app.settings, colors);
+            } else if let Some(path) = &app.settings.destination {
+                folder(ui, "Текущая папка", app.storage_path());
+                folder(ui, "Новая папка", path);
+                ui.label("Stash скопирует записи и вложения, проверит копию и только потом удалит данные из прежней папки.");
             } else {
-                folder(ui, if confirming { "Текущая папка" } else { "Папка хранилища" }, app.storage_path());
-                if let Some(path) = &app.settings.destination {
-                    folder(ui, "Новая папка", path);
-                    ui.label("Stash скопирует записи и вложения, проверит копию и только потом удалит данные из прежней папки.");
-                } else {
-                    ui.label("Здесь хранятся записи и вложения. Для переноса выберите папку без других данных Stash.");
-                }
-            }
-            if !confirming && app.settings.section == Section::Storage {
+                let reserved=if app.settings.error.is_some(){278.}else{226.};
                 ScrollArea::vertical().id_salt("storage-tools").auto_shrink([false,true])
-                    .max_height((ctx.screen_rect().height()-350.).max(105.)).show(ui, |ui| {
+                    .max_height((ctx.screen_rect().height()-reserved).max(108.)).show(ui, |ui| {
+                        folder(ui,"Папка хранилища",app.storage_path());
+                        ui.label(small("Для переноса выберите папку без других данных Stash."));
                         export::show(app, ui);
                         backups::show(app, ui);
                     });

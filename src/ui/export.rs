@@ -81,6 +81,7 @@ pub(super) fn progress(settings: &mut Settings, ui: &mut Ui) {
 
 pub(crate) fn show(app: &mut App, ui: &mut Ui) {
     ui.separator();
+    ui.label(bold("Экспорт", 15.));
     ui.label(small("Stash создаст новую папку с оглавлением index.md, записями и вложениями. Корзина, черновики и история останутся в Stash."));
     #[cfg(not(windows))]
     ui.add(
@@ -132,5 +133,4 @@ pub(crate) fn show(app: &mut App, ui: &mut Ui) {
                 .selectable(true),
         );
     }
-    ui.separator();
 }

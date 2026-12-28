@@ -16,7 +16,7 @@ pub(crate) fn show(app: &mut App, ui: &mut Ui) {
             if compact_button(ui, "Создать копию").clicked() {
                 app.storage_operation(Operation::Create);
             }
-            if compact_button(ui, "Открыть папку").clicked() {
+            if compact_button(ui, "Папка копий").clicked() {
                 let folder = &app.backups.directory;
                 let opener = if cfg!(windows) {
                     "explorer.exe"
