@@ -589,7 +589,7 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
 }
 
 // Sidebar coordinates shared by the drag and context-menu scenarios.
-const FIRST_TAG_Y: f32 = 289.;
+const FIRST_TAG_Y: f32 = 367.;
 const SECOND_TAG_Y: f32 = FIRST_TAG_Y + 37.;
 
 fn insert_note(s: &mut Session, body: &str, tags: Vec<String>) {
@@ -1716,4 +1716,76 @@ fn invalid_hotkey_profile_does_not_block_startup_or_overwrite_the_file() {
     assert_eq!(app.hotkeys, Bindings::default());
     assert!(app.errors.iter().any(|e| e.contains("hotkeys.txt")));
     assert_eq!(std::fs::read_to_string(path).unwrap(), "broken");
+}
+
+#[test]
+fn shelf_commands_act_on_checked_ids_and_restore_to_the_previous_section() {
+    let mut s = Session::new();
+    let mut db = s.app.db.lock().unwrap();
+    let mut ids = Vec::new();
+    for word in ["первый", "второй", "третий"] {
+        ids.push(
+            db.insert(&Draft {
+                body: word.into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+    }
+    drop(db);
+    s.app.changed();
+    s.app.selection = Some([ids[0], ids[1]].into_iter().collect());
+    s.app.shelf_action(ShelfAction::Archive);
+    assert_eq!(s.app.rows.len(), 1);
+    assert_eq!(s.app.rows[0].id, ids[2]);
+    assert_eq!(s.app.catalog.archived, 2);
+    s.app.select_filter(Filter::Archive);
+    s.app.query = "втор".into();
+    s.app.filter_changed();
+    s.frame(RawInput::default());
+    assert_eq!(s.app.rows.len(), 1);
+    s.app.shelf_action(ShelfAction::Trash);
+    let confirm = s.app.confirm.clone().unwrap();
+    assert!(matches!(&confirm, Confirm::Delete(selected, false) if selected == &vec![ids[1]]));
+    assert_eq!(s.app.catalog.trashed, 0);
+    s.app.confirm_action(&s.ctx, confirm);
+    s.app.select_filter(Filter::Trash);
+    s.frame(RawInput::default());
+    assert_eq!(s.app.rows[0].id, ids[1]);
+    s.app.edit_selected();
+    assert!(!s.app.editing());
+    s.app.shelf_action(ShelfAction::Restore);
+    assert!(s.app.rows.is_empty());
+    assert_eq!(s.app.catalog.archived, 2);
+    assert_eq!(s.app.catalog.count, 1);
+    assert!(s.app.errors.is_empty());
+}
+
+#[test]
+fn trash_cleanup_respects_a_draft_referring_to_the_saved_file() {
+    let mut s = Session::new();
+    let mut db = s.app.db.lock().unwrap();
+    let id = db
+        .insert(&Draft {
+            files: vec![Incoming::Png(vec![0])],
+            ..Default::default()
+        })
+        .unwrap();
+    let file = db.search("", false, 1).unwrap()[0].files[0].path.clone();
+    db.change_shelf(&[id], ShelfAction::Trash, 1).unwrap();
+    drop(db);
+    s.app.draft.files.push(Incoming::File(file.clone()));
+    s.app.changed();
+    s.app.select_filter(Filter::Trash);
+    s.app.poll_trash(&s.ctx);
+    assert_eq!(s.app.catalog.trashed, 1);
+    assert!(file.exists());
+    s.app.apply_shelf(&[id], ShelfAction::Purge);
+    assert_eq!(s.app.catalog.trashed, 1);
+    assert!(!s.app.errors.is_empty());
+    s.app.draft.files.clear();
+    s.app.changed();
+    s.app.poll_trash(&s.ctx);
+    assert!(!file.exists());
+    assert_eq!(s.app.catalog.trashed, 0);
 }

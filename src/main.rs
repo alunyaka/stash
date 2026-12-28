@@ -6,6 +6,8 @@ mod capture;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
 mod shell;
 mod ui;
 

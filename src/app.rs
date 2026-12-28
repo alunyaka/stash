@@ -1,5 +1,9 @@
+#[cfg(windows)]
+mod recognition;
+mod shelves;
+
 use crate::{
-    store::{Catalog, Draft, Entry, Filter, Incoming, Store, TagMove},
+    store::{Catalog, Draft, Entry, Filter, Incoming, ShelfAction, Store, TagMove},
     ui,
 };
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
@@ -31,7 +35,7 @@ pub enum Confirm {
     },
     DeleteTag(TagMove),
     Icon(ui::IconPicker),
-    Delete,
+    Delete(Vec<i64>, bool),
     Clear,
     DiscardEdit,
     Quit,
@@ -110,6 +114,8 @@ pub struct App {
     pub quick: ui::Quick,
     pub finder: ui::Finder,
     pub catalog: Catalog,
+    #[cfg(windows)]
+    pub(crate) recognition: recognition::Recognition,
     pub(crate) icons: ui::TagIcons,
     pub thumbnails: ui::Thumbnails,
     pub edit_tags: bool,
@@ -173,6 +179,8 @@ impl App {
             quick: ui::Quick::default(),
             finder: ui::Finder::default(),
             catalog: Catalog::default(),
+            #[cfg(windows)]
+            recognition: recognition::Recognition::default(),
             icons: ui::TagIcons::default(),
             thumbnails: ui::Thumbnails::default(),
             edit_tags: false,
@@ -226,6 +234,8 @@ impl App {
     }
 
     fn changed(&mut self) {
+        #[cfg(windows)]
+        self.recognition.invalidate();
         self.reload_catalog();
         self.refresh();
     }
@@ -237,8 +247,6 @@ impl App {
             Ok(tasks) => {
                 self.tasks.replace(tasks);
                 self.next_reminder = self.tasks.next_time(None);
-                #[cfg(windows)]
-                self.schedule_reminder();
             }
             Err(err) => self.error(err),
         }
@@ -252,6 +260,8 @@ impl App {
             }
             Err(e) => self.error(e),
         }
+        #[cfg(windows)]
+        self.schedule_reminder();
     }
 
     pub(crate) fn change_icon(&mut self, path: &str, change: ui::IconChange) -> anyhow::Result<()> {
@@ -418,6 +428,7 @@ impl App {
 
     pub fn edit_selected(&mut self) {
         if self.page == Page::Compose
+            || self.filter == Filter::Trash
             || self.settings.open
             || self.moving()
             || self.confirm.is_some()
@@ -519,7 +530,7 @@ impl App {
     }
 
     pub fn star(&mut self, index: usize) {
-        if self.editing() {
+        if self.filter == Filter::Trash || self.editing() {
             return;
         }
         let Some(item) = self.rows.get(index) else {
@@ -610,6 +621,20 @@ impl App {
                     .num_milliseconds()
                     .clamp(1, 60_000) as u32
             });
+            let delay = match self.catalog.next_purge {
+                None => delay,
+                Some(t) => {
+                    let until = t
+                        .saturating_sub(chrono::Utc::now().timestamp())
+                        .saturating_mul(1000)
+                        .clamp(1, 60_000) as u32;
+                    if delay == 0 {
+                        until
+                    } else {
+                        delay.min(until)
+                    }
+                }
+            };
             shell.schedule(delay);
         }
     }
@@ -901,20 +926,13 @@ impl App {
             }
             Confirm::Icon(_) => {} // The picker handles its own choices.
             Confirm::DeleteTag(plan) => self.apply_tag_change(plan, "Тег удалён"),
-            Confirm::Delete => {
-                if self.page == Page::Compose || self.rows.is_empty() {
-                    return;
-                }
-                let result = self.db.lock().unwrap().delete(self.rows[self.selected].id);
-                match result {
-                    Ok(()) => {
-                        self.navigate(Page::List);
-                        self.thumbnails.clear();
-                        self.changed();
-                        self.say("Запись удалена");
-                    }
-                    Err(err) => self.error(err),
-                }
+            Confirm::Delete(ids, permanent) => {
+                let action = if permanent {
+                    ShelfAction::Purge
+                } else {
+                    ShelfAction::Trash
+                };
+                self.apply_shelf(&ids, action);
             }
             Confirm::Clear => self.reset_draft(ctx),
             Confirm::DiscardEdit => self.finish_edit(ctx),
@@ -1274,6 +1292,9 @@ impl eframe::App for App {
                 self.confirm = Some(Confirm::Quit);
             }
         }
+        self.poll_trash(ctx);
+        #[cfg(windows)]
+        self.poll_ocr();
         #[cfg(windows)]
         self.shell_events(ctx);
         if self.next_reminder.is_some() {
@@ -1320,6 +1341,8 @@ impl eframe::App for App {
             self.changed();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+        #[cfg(windows)]
+        self.start_ocr(ctx);
         #[cfg(windows)]
         crate::desktop::editor_window(
             if self.page == Page::Compose

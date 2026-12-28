@@ -210,7 +210,21 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         app.tasks.reset_filters();
         app.navigate(Page::Tasks);
     }
-    if narrow {
+    for (filter, glyph, title, count) in [
+        (
+            Filter::Archive,
+            icon::ARCHIVE,
+            "Архив",
+            app.catalog.archived,
+        ),
+        (Filter::Trash, icon::TRASH, "Корзина", app.catalog.trashed),
+    ] {
+        let active = app.page != Page::Tasks && app.filter == filter;
+        if nav(ui, glyph, title, Some(count), active, narrow) {
+            app.select_filter(filter);
+        }
+    }
+    if narrow || ui.available_height() < 152. {
         app.tag_menu.take();
     } else {
         tag_tree::show(app, ui, colors);
@@ -277,7 +291,15 @@ fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
             .frame(false)
             .margin(Margin::ZERO)
             .vertical_align(Align::Center)
-            .hint_text(RichText::new("Поиск").size(14.).color(colors.muted))
+            .hint_text(
+                RichText::new(match app.filter {
+                    Filter::Archive => "Поиск в архиве",
+                    Filter::Trash => "Поиск в корзине",
+                    _ => "Поиск",
+                })
+                .size(14.)
+                .color(colors.muted),
+            )
             .font(FontId::proportional(14.)),
     );
     let clear = !app.query.is_empty()
@@ -583,7 +605,15 @@ pub fn show(app: &mut App, ctx: &Context) {
                     if app.rows.is_empty() {
                         ui.add_space(34.);
                         ui.vertical_centered(|ui| {
-                            ui.label(small(if app.catalog.count == 0 {
+                            ui.label(small(if app.filter.hidden() {
+                                if !app.query.trim().is_empty() {
+                                    "Ничего не найдено"
+                                } else if app.filter == Filter::Trash {
+                                    "Корзина пуста"
+                                } else {
+                                    "Архив пуст"
+                                }
+                            } else if app.catalog.count == 0 {
                                 "Здесь появятся записи"
                             } else if app.filter == Filter::Untagged && app.query.trim().is_empty()
                             {
@@ -752,10 +782,16 @@ fn row(
         .interact(
             star_area,
             Id::new(("star", item.id)),
-            Sense::click_and_drag(),
+            if item.trashed_at.is_some() {
+                Sense::hover()
+            } else {
+                Sense::click_and_drag()
+            },
         )
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if item.starred {
+        .on_hover_text(if item.trashed_at.is_some() {
+            "Восстановите запись, чтобы изменить её"
+        } else if item.starred {
             "Убрать из важных"
         } else {
             "Отметить важной"
@@ -841,7 +877,7 @@ fn row(
         FontId::proportional(12.),
         colors.muted,
     );
-    if item.starred || hovered {
+    if item.trashed_at.is_none() && (item.starred || hovered) {
         if star_hot {
             let strength = if star.is_pointer_button_down_on() {
                 36

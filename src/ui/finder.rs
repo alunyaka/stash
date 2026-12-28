@@ -9,6 +9,25 @@ const ROW: f32 = 58.;
 const VISIBLE_ROWS: usize = 5;
 const LIMIT: usize = 24;
 
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Open,
+    Copy,
+    Paste,
+}
+
+fn enter_action(modifiers: Modifiers) -> Option<Action> {
+    if modifiers == Modifiers::NONE {
+        Some(Action::Open)
+    } else if modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd {
+        Some(Action::Copy)
+    } else if modifiers == Modifiers::SHIFT {
+        Some(Action::Paste)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub struct Finder {
     visible: bool,
@@ -19,6 +38,9 @@ pub struct Finder {
     results: Vec<Entry>,
     selected: usize,
     error: Option<String>,
+    preview: bool,
+    #[cfg(windows)]
+    paste: Option<crate::desktop::PasteRequest>,
     #[cfg(windows)]
     native: Option<crate::desktop::QuickWindow>,
 }
@@ -26,6 +48,7 @@ pub struct Finder {
 impl Finder {
     #[cfg(windows)]
     pub fn open(&mut self) {
+        self.paste = None;
         if self.visible {
             if let Some(window) = &mut self.native {
                 window.prepare();
@@ -61,6 +84,15 @@ impl Finder {
         self.dirty = self.visible;
     }
 
+    // Preserve the target of copy and paste while OCR indexes old screenshots.
+    // A query with no matches can safely show its first result immediately.
+    #[cfg(any(windows, test))]
+    pub(crate) fn image_indexed(&mut self) {
+        if self.visible && self.len() == 0 && !self.query.trim().is_empty() {
+            self.invalidate();
+        }
+    }
+
     fn len(&self) -> usize {
         self.results.len() + self.tags.len()
     }
@@ -70,6 +102,8 @@ impl Finder {
             BAR
         } else if self.len() == 0 || self.error.is_some() {
             BAR + 54.
+        } else if self.preview {
+            BAR + ROW * VISIBLE_ROWS as f32 + 48.
         } else {
             BAR + ROW * self.len().min(VISIBLE_ROWS) as f32 + 48.
         }
@@ -78,6 +112,7 @@ impl Finder {
     fn update_results(&mut self, db: &Store, catalog: &[(String, usize)]) {
         self.dirty = false;
         self.error = None;
+        self.preview = false;
         self.results.clear();
         self.tags.clear();
         self.selected = 0;
@@ -159,7 +194,8 @@ impl Finder {
         thumbs: &mut Thumbnails,
         blocked: bool,
     ) -> Option<(String, i64)> {
-        if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
+        let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if ctx.input(|i| i.viewport().close_requested()) || (escape && !self.preview) {
             self.dismiss(ctx);
             return None;
         }
@@ -173,19 +209,78 @@ impl Finder {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.memory_mut(|m| m.request_focus(id));
         }
+        let old_height = self.height();
+        if escape {
+            self.preview = false;
+        }
+        #[cfg(windows)]
+        if let Some(request) = self.paste.take() {
+            let interrupted = escape
+                || self.dirty
+                || ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        || i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                Event::Key {
+                                    pressed: true,
+                                    repeat: false,
+                                    ..
+                                } | Event::WindowFocused(false)
+                                    | Event::Text(_)
+                                    | Event::Copy
+                                    | Event::Cut
+                                    | Event::Paste(_)
+                            )
+                        })
+                });
+            if !interrupted {
+                match request.poll() {
+                    Some(Ok(())) => {
+                        self.dismiss(ctx);
+                        return None;
+                    }
+                    Some(Err(message)) => self.error = Some(message.into()),
+                    None => {
+                        self.paste = Some(request);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    }
+                }
+            }
+        }
         let colors = palette(ctx);
-        let (up, down, enter, copy, tab) = ctx.input_mut(|i| {
+        let (up, down, action, tab) = ctx.input_mut(|i| {
+            // egui's loose modifier matching lets plain Enter consume Shift+Enter.
+            // Match the exact gesture and ignore held-key repeats for actions.
+            let pressed = |key| {
+                i.events.iter().find_map(|e| match e {
+                    Event::Key {
+                        key: actual,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if *actual == key => Some(*modifiers),
+                    _ => None,
+                })
+            };
+            let enter = pressed(Key::Enter);
+            let tab = pressed(Key::Tab) == Some(Modifiers::NONE);
+            if let Some(modifiers) = enter {
+                i.consume_key(modifiers, Key::Enter);
+            }
+            if tab {
+                i.consume_key(Modifiers::NONE, Key::Tab);
+            }
             (
                 i.consume_key(Modifiers::NONE, Key::ArrowUp),
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                i.consume_key(Modifiers::NONE, Key::Enter),
-                i.consume_key(Modifiers::CTRL, Key::Enter),
-                !self.tags.is_empty() && i.consume_key(Modifiers::NONE, Key::Tab),
+                enter.and_then(enter_action),
+                tab,
             )
         });
         let mut close = false;
-        let mut choose = enter || copy || tab;
-        let old_height = self.height();
+        let mut choose = action.is_some();
         CentralPanel::default()
             .frame(popup_frame(ctx, colors))
             .show(ctx, |ui| {
@@ -214,12 +309,26 @@ impl Finder {
                         });
                     },
                 );
-                let scroll = self.dirty || up || down;
+                let scroll = self.dirty || up || down || tab || escape;
                 if self.dirty {
+                    // A refresh may reorder results. Never paste an unseen match.
+                    if action == Some(Action::Paste) {
+                        choose = false;
+                    }
                     self.update_results(db, tags);
+                }
+                if !self.results.is_empty() && (up || down || tab || escape) {
+                    self.error = None;
                 }
                 if up || down {
                     self.step(if up { -1 } else { 1 });
+                }
+                if tab {
+                    if !self.tags.is_empty() {
+                        choose = true;
+                    } else if !self.results.is_empty() && self.error.is_none() {
+                        self.preview = !self.preview;
+                    }
                 }
                 if self.query.trim().is_empty() {
                     return;
@@ -247,57 +356,77 @@ impl Finder {
                     );
                     return;
                 }
-                ScrollArea::vertical()
-                    .id_salt("finder-results")
-                    .max_height(VISIBLE_ROWS as f32 * ROW)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for i in 0..self.len() {
-                            let (area, response) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), ROW),
-                                Sense::click(),
-                            );
-                            let response = response.on_hover_cursor(CursorIcon::PointingHand);
-                            let selected = self.selected == i;
-                            if scroll && selected {
-                                response.scroll_to_me(None);
-                            }
-                            if response.clicked() {
-                                self.selected = i;
-                                choose = true;
-                            }
-                            if !ui.is_rect_visible(area) {
-                                continue;
-                            }
-                            if selected || response.hovered() {
-                                ui.painter().rect_filled(
-                                    area.shrink2(vec2(0., 1.)),
-                                    10,
-                                    if selected && response.hovered() {
-                                        theme::mix(colors.selected, colors.accent, 12)
-                                    } else if selected {
-                                        colors.selected
-                                    } else {
-                                        theme::mix(colors.panel, colors.ink, 8)
-                                    },
+                if self.preview {
+                    self.preview_note(ui, thumbs, colors);
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("finder-results")
+                        .max_height(VISIBLE_ROWS as f32 * ROW)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for i in 0..self.len() {
+                                let (area, response) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), ROW),
+                                    Sense::click(),
                                 );
+                                let response = response.on_hover_cursor(CursorIcon::PointingHand);
+                                let selected = self.selected == i;
+                                if scroll && selected {
+                                    response.scroll_to_me(None);
+                                }
+                                if response.clicked() {
+                                    self.selected = i;
+                                    choose = true;
+                                }
+                                if !ui.is_rect_visible(area) {
+                                    continue;
+                                }
+                                if selected || response.hovered() {
+                                    ui.painter().rect_filled(
+                                        area.shrink2(vec2(0., 1.)),
+                                        10,
+                                        if selected && response.hovered() {
+                                            theme::mix(colors.selected, colors.accent, 12)
+                                        } else if selected {
+                                            colors.selected
+                                        } else {
+                                            theme::mix(colors.panel, colors.ink, 8)
+                                        },
+                                    );
+                                }
+                                self.row(ui, area, i, thumbs, colors);
                             }
-                            self.row(ui, area, i, thumbs, colors);
-                        }
-                    });
+                        });
+                }
                 ui.separator();
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), 38.),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.label(
-                            small(format!("{} {}   Выбрать", icon::ARROW_UP, icon::ARROW_DOWN))
+                            small(format!("{} {}", icon::ARROW_UP, icon::ARROW_DOWN))
                                 .color(colors.muted),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if self.tags.is_empty() {
-                                ui.label(small("Enter   Открыть").color(colors.muted));
-                                ui.label(small("Ctrl + Enter   Скопировать").color(colors.muted));
+                                ui.label(small("Enter  Открыть").color(colors.muted));
+                                #[cfg(windows)]
+                                ui.label(small("Shift+Enter  Вставить").color(colors.muted));
+                                ui.label(small("Ctrl+Enter  Копировать").color(colors.muted));
+                                let action = if self.preview {
+                                    "Tab  К списку"
+                                } else {
+                                    "Tab  Просмотр"
+                                };
+                                let label = Label::new(small(action).color(colors.accent));
+                                if ui
+                                    .add(label.sense(Sense::click()))
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.preview = !self.preview;
+                                    ctx.request_repaint();
+                                }
                             } else {
                                 ui.label(small("Tab   Подставить тег").color(colors.muted));
                             }
@@ -306,12 +435,31 @@ impl Finder {
                 );
             });
         if close {
-            self.dismiss(ctx);
+            if self.preview {
+                self.preview = false;
+                ctx.request_repaint();
+            } else {
+                self.dismiss(ctx);
+            }
         } else if choose {
             if !self.tags.is_empty() {
                 self.complete(ctx);
             } else if let Some(entry) = self.results.get(self.selected) {
-                if copy {
+                if action == Some(Action::Paste) {
+                    #[cfg(windows)]
+                    match crate::desktop::PasteRequest::start(entry, self.native.as_ref()) {
+                        Ok(request) => {
+                            self.paste = Some(request);
+                            ctx.request_repaint();
+                        }
+                        Err(message) => self.error = Some(message.into()),
+                    }
+                    #[cfg(not(windows))]
+                    match crate::app::copy_entry(ctx, entry) {
+                        Ok(_) => self.dismiss(ctx),
+                        Err(e) => self.error = Some(e.into()),
+                    }
+                } else if action == Some(Action::Copy) {
                     match crate::app::copy_entry(ctx, entry) {
                         Ok(_) => self.dismiss(ctx),
                         Err(e) => self.error = Some(e.into()),
@@ -330,6 +478,49 @@ impl Finder {
             ctx.request_repaint();
         }
         None
+    }
+
+    fn preview_note(&self, ui: &mut Ui, thumbs: &mut Thumbnails, colors: Palette) {
+        let Some(entry) = self.results.get(self.selected) else {
+            return;
+        };
+        ScrollArea::vertical()
+            .id_salt(("finder-preview", entry.id))
+            .max_height(ROW * VISIBLE_ROWS as f32)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.;
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    ui.label(small(list::date(entry.created_at)).color(colors.muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(small(format!("{} из {}", self.selected + 1, self.len())));
+                    });
+                });
+                if !entry.body.is_empty() {
+                    // Empty task handles keep the preview read-only.
+                    let end = entry.body.floor_char_boundary(16 * 1024);
+                    markdown::read_only(ui, &entry.body[..end], &[]);
+                    if end < entry.body.len() {
+                        ui.label(small("Enter  Открыть запись целиком").color(colors.muted));
+                    }
+                }
+                for file in &entry.files {
+                    if editor::is_image(&file.name) && ui.cursor().top() <= ui.clip_rect().bottom()
+                    {
+                        if let Some(texture) = thumbs.texture(ui.ctx(), &file.path) {
+                            ui.add(Image::new(&texture).corner_radius(8));
+                        }
+                    }
+                    let name = small(format!("{}  {}", icon::PAPERCLIP, file.name));
+                    ui.add(Label::new(name).truncate())
+                        .on_hover_text(file.name.as_str());
+                }
+                if !entry.tags.is_empty() {
+                    ui.label(small(format!("#{}", entry.tags.join("   #"))).color(colors.accent));
+                }
+                ui.add_space(8.);
+            });
     }
 
     fn row(&self, ui: &Ui, area: Rect, i: usize, thumbs: &mut Thumbnails, colors: Palette) {
@@ -422,6 +613,42 @@ mod tests {
     use crate::store::Draft;
 
     #[test]
+    fn ocr_completion_does_not_change_the_note_being_previewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path()).unwrap();
+        let mut finder = Finder {
+            visible: true,
+            query: "отчёт".into(),
+            ..Default::default()
+        };
+        finder.update_results(&db, &[]);
+        finder.image_indexed();
+        assert!(finder.dirty);
+        for body in ["отчёт 1", "отчёт 2"] {
+            db.insert(&Draft {
+                body: body.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        finder.update_results(&db, &[]);
+        finder.step(1);
+        finder.preview = true;
+        finder.image_indexed();
+        assert!(!finder.dirty && finder.preview);
+        assert_eq!(finder.results[finder.selected].body, "отчёт 1");
+    }
+
+    #[test]
+    fn only_shift_enter_requests_paste() {
+        assert_eq!(enter_action(Modifiers::NONE), Some(Action::Open));
+        assert_eq!(enter_action(Modifiers::CTRL), Some(Action::Copy));
+        assert_eq!(enter_action(Modifiers::SHIFT), Some(Action::Paste));
+        assert_eq!(enter_action(Modifiers::ALT | Modifiers::SHIFT), None);
+        assert_eq!(enter_action(Modifiers::CTRL | Modifiers::SHIFT), None);
+    }
+
+    #[test]
     fn empty_finder_is_private_and_tag_completion_preserves_the_query() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = Store::open(dir.path()).unwrap();
@@ -498,6 +725,24 @@ mod tests {
         key(&mut finder, Key::ArrowUp, Modifiers::NONE, false);
         assert_eq!(finder.selected, 7);
         assert_eq!(finder.height(), 410.);
+        let (result, _) = key(&mut finder, Key::Tab, Modifiers::NONE, false);
+        assert!(finder.preview && result.is_none() && finder.visible());
+        assert_eq!(finder.query, "зад");
+        key(&mut finder, Key::ArrowDown, Modifiers::NONE, false);
+        assert!(finder.preview && finder.selected == 0);
+        key(&mut finder, Key::Tab, Modifiers::NONE, false);
+        assert!(!finder.preview && finder.visible());
+        key(&mut finder, Key::ArrowUp, Modifiers::NONE, false);
+        key(&mut finder, Key::Tab, Modifiers::NONE, false);
+        key(&mut finder, Key::Escape, Modifiers::NONE, false);
+        assert!(!finder.preview && finder.visible() && finder.selected == 7);
+        let (ignored, _) = key(
+            &mut finder,
+            Key::Enter,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            false,
+        );
+        assert!(ignored.is_none() && finder.visible());
         let (result, _) = key(&mut finder, Key::Enter, Modifiers::NONE, false);
         assert_eq!(result, Some(("зад".to_owned(), 1)));
         assert!(!finder.visible());
@@ -506,6 +751,8 @@ mod tests {
         finder.invalidate();
         let (result, _) = key(&mut finder, Key::Enter, Modifiers::NONE, true);
         assert!(result.is_none() && finder.visible() && finder.error.is_some());
+        key(&mut finder, Key::Tab, Modifiers::NONE, true);
+        assert!(finder.preview);
         let (result, copied) = key(&mut finder, Key::Enter, Modifiers::CTRL, true);
         assert!(!finder.visible() && result.is_none());
         assert!(copied

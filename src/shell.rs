@@ -66,6 +66,22 @@ pub fn show_running_instance() -> bool {
 static TASKBAR_CREATED: LazyLock<u32> =
     LazyLock::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
 
+pub(crate) fn wake_main(ctx: &egui::Context, main_hwnd: isize, quit: bool) {
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    // A hidden window need not receive an invalidation paint. Wake
+    // winit explicitly so capture and exit also work while hidden.
+    let main = main_hwnd as HWND;
+    unsafe {
+        if !main.is_null() && (IsWindowVisible(main) == 0 || IsIconic(main) != 0) {
+            PostMessageW(main, WM_PAINT, 0, 0);
+            // egui delivers ViewportCommand::Close on the next frame.
+            if quit {
+                PostMessageW(main, WM_PAINT, 0, 0);
+            }
+        }
+    }
+}
+
 pub fn start(
     ctx: egui::Context,
     icon: egui::IconData,
@@ -91,19 +107,7 @@ pub fn start(
             let send = |action| {
                 let quit = matches!(action, Action::Quit);
                 if tx.send(action).is_ok() {
-                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                    // A hidden window need not receive an invalidation paint. Wake
-                    // winit explicitly so capture and exit also work while hidden.
-                    let main = main_hwnd as HWND;
-                    unsafe {
-                        if !main.is_null() && (IsWindowVisible(main) == 0 || IsIconic(main) != 0) {
-                            PostMessageW(main, WM_PAINT, 0, 0);
-                            // egui delivers ViewportCommand::Close on the next frame.
-                            if quit {
-                                PostMessageW(main, WM_PAINT, 0, 0);
-                            }
-                        }
-                    }
+                    wake_main(&ctx, main_hwnd, quit);
                 }
             };
             if ready.send(Ok(hwnd as isize)).is_ok() {

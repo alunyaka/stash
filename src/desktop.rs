@@ -26,6 +26,9 @@ use winit::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
 };
 
+mod insert;
+pub(crate) use insert::PasteRequest;
+
 type Paste = Result<Vec<Incoming>, String>;
 
 // winit dispatches the editor's window messages and paints on the same thread.
@@ -35,7 +38,7 @@ thread_local! {
     static EDITOR: Cell<isize> = const { Cell::new(0) };
     static QUICK: Cell<isize> = const { Cell::new(0) };
     static SEARCH: Cell<isize> = const { Cell::new(0) };
-    static PREVIOUS: Cell<Option<(isize, u32)>> = const { Cell::new(None) };
+    static PREVIOUS: Cell<Option<insert::Target>> = const { Cell::new(None) };
     static SHAPE: Cell<Option<(isize, i32, i32, u32)>> = const { Cell::new(None) };
     static PASTE: RefCell<Option<Paste>> = const { RefCell::new(None) };
     static QUICK_PASTE: RefCell<Option<Paste>> = const { RefCell::new(None) };
@@ -68,6 +71,7 @@ pub fn take_quick_paste() -> Option<Paste> {
 pub struct QuickWindow {
     search: bool,
     work_area: Option<RECT>,
+    paste_target: Option<insert::Target>,
 }
 
 impl QuickWindow {
@@ -88,10 +92,15 @@ impl QuickWindow {
             if visible {
                 let thread = GetWindowThreadProcessId(active, null_mut());
                 if thread != GetCurrentThreadId() || active as isize == MAIN.get() {
-                    PREVIOUS.set(Some((active as isize, thread)));
+                    PREVIOUS.set(insert::Target::capture(active));
                 }
             } else {
                 PREVIOUS.set(None);
+            }
+            // A previous popup can return focus, but cannot nominate a
+            // different window for an explicit paste in this finder session.
+            if self.search && (active.is_null() || active as isize != SEARCH.get()) {
+                self.paste_target = PREVIOUS.get().filter(|target| target.is_window(active));
             }
             let monitor = if visible {
                 MonitorFromWindow(active, MONITOR_DEFAULTTONEAREST)
@@ -180,19 +189,8 @@ impl QuickWindow {
             QUICK.replace(0)
         };
         SHAPE.set(None);
-        if let Some((previous, thread)) = PREVIOUS.get() {
-            let previous = previous as HWND;
-            unsafe {
-                // Leave focus alone if the user has already switched away.
-                if quick != 0
-                    && GetForegroundWindow() as isize == quick
-                    && IsWindowVisible(previous) != 0
-                    && IsIconic(previous) == 0
-                    && GetWindowThreadProcessId(previous, null_mut()) == thread
-                {
-                    SetForegroundWindow(previous);
-                }
-            }
+        if let Some(previous) = PREVIOUS.get() {
+            previous.restore(quick);
         }
         wake_hidden_main();
     }

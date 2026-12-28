@@ -87,9 +87,22 @@ fn assign(tx: &Transaction<'_>, path: &str, icon: Option<&TagIcon>) -> Result<()
     Ok(())
 }
 
-/// Reconcile inside the note edit transaction. An implicit parent can also
-/// disappear when its last child is moved, edited out of a note or deleted.
-pub(super) fn reconcile(tx: &Transaction<'_>, plan: Option<&TagMove>) -> Result<()> {
+// A path still present after a move may belong to a hidden note or to an
+// incoming branch. Only the former keeps its original icon at that path.
+fn used_on_shelf(tx: &Transaction<'_>, path: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM shelves s JOIN content c ON c.rowid=s.entry_id
+            WHERE instr(c.tag_keys, ?) > 0 OR instr(c.tag_keys, ?) > 0
+        )",
+        [format!("\n{path}\n"), format!("\n{path}/")],
+        |row| row.get(0),
+    )?)
+}
+
+/// The pre-edit catalog identifies exactly which paths moved. The post-edit
+/// catalog includes the archive and trash, whose notes keep their old paths.
+pub(super) fn reconcile(tx: &Transaction<'_>, change: Option<(&TagMove, &Catalog)>) -> Result<()> {
     let icons = assignments(tx)?;
     if icons.is_empty() {
         return Ok(());
@@ -97,12 +110,12 @@ pub(super) fn reconcile(tx: &Transaction<'_>, plan: Option<&TagMove>) -> Result<
     let live = tags(tx)?;
     let mut moved = Vec::new();
     for (path, icon) in icons {
-        let target = plan.and_then(|p| p.remap(&path));
-        if target.is_none() && live.contains_tag(&path) {
-            continue;
+        let target = change
+            .and_then(|(plan, active)| plan.remap(&path).filter(|_| active.contains_tag(&path)));
+        if !live.contains_tag(&path) || (target.is_some() && !used_on_shelf(tx, &path)?) {
+            tx.execute("DELETE FROM tag_icons WHERE path=?", [&path])?;
         }
-        tx.execute("DELETE FROM tag_icons WHERE path=?", [&path])?;
-        if let Some(to) = target.filter(|to| !to.is_empty()) {
+        if let Some(to) = target.filter(|to| !to.is_empty() && live.contains_tag(to)) {
             moved.push((to.to_lowercase(), icon));
         }
     }
@@ -191,7 +204,10 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{location::Location, store::Draft};
+    use crate::{
+        location::Location,
+        store::{Draft, ShelfAction},
+    };
 
     const SVG: &[u8] = br#"<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>"#;
 
@@ -320,6 +336,59 @@ mod tests {
         assert_eq!(icons.len(), 2);
         assert_eq!(icons["archive/task"], builtin("team/work/task"));
         assert_eq!(icons["workshop"], builtin("workshop"));
+        Ok(())
+    }
+
+    #[test]
+    fn rename_keeps_shared_and_hidden_icons_without_creating_phantom_paths() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut db = Store::open(temp.path())?;
+        db.insert(&draft("#work/task"))?;
+        let archived = db.insert(&draft("#Work/History"))?;
+        let trashed = db.insert(&draft("#work/task #work/log"))?;
+        let svg = db.import_tag_icon("work/history", "History", SVG)?;
+        for path in ["work", "work/task", "work/log"] {
+            db.set_tag_icon(path, Some(builtin(path)))?;
+        }
+        db.change_shelf(&[archived], ShelfAction::Archive, 1)?;
+        db.change_shelf(&[trashed], ShelfAction::Trash, 2)?;
+
+        let rename = db.catalog()?.tag_rename("work", "office")?;
+        db.apply_tag_change(&rename)?;
+        let icons = db.catalog()?.icons;
+        assert_eq!(icons.len(), 6);
+        assert_eq!(icons["office"], builtin("work"));
+        assert_eq!(icons["office/task"], builtin("work/task"));
+        assert_eq!(icons["work"], builtin("work"));
+        assert_eq!(icons["work/task"], builtin("work/task"));
+        assert_eq!(icons["work/log"], builtin("work/log"));
+        assert_eq!(icons["work/history"], TagIcon::Custom(svg));
+
+        db.change_shelf(&[trashed], ShelfAction::Purge, 3)?;
+        db.change_shelf(&[archived], ShelfAction::Unarchive, 4)?;
+        let icons = db.catalog()?.icons;
+        assert_eq!(icons.len(), 4);
+        assert_eq!(icons["work/history"], TagIcon::Custom(svg));
+        assert_eq!(icons["work"], builtin("work"));
+        assert_eq!(icons["office/task"], builtin("work/task"));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_cannot_copy_a_hidden_only_icon_onto_an_existing_destination() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut db = Store::open(temp.path())?;
+        db.insert(&draft("#source #destination/log"))?;
+        let deleted = db.insert(&draft("#source/log"))?;
+        db.set_tag_icon("source/log", Some(builtin("archive")))?;
+        db.change_shelf(&[deleted], ShelfAction::Trash, 1)?;
+        let merge = db.catalog()?.tag_rename("source", "destination")?;
+        assert!(merge.is_merge());
+        db.apply_tag_change(&merge)?;
+        db.change_shelf(&[deleted], ShelfAction::Restore, 2)?;
+        let icons = db.catalog()?.icons;
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons["source/log"], builtin("archive"));
         Ok(())
     }
 
