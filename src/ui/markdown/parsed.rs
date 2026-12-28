@@ -50,6 +50,10 @@ impl<'a> Document<'a> {
         Self { body, cached }
     }
 
+    pub fn is_cached(&self) -> bool {
+        self.cached.is_some()
+    }
+
     pub fn events(&self) -> impl Iterator<Item = Spanned<'_>> {
         let cached = self
             .cached

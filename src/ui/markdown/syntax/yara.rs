@@ -143,7 +143,7 @@ mod tests {
             let c = crate::ui::by_id(theme).colors(None);
             let p = CodeColors::new(&c);
             for alias in ["yar", "YARA", "language-yara", label("", code)] {
-                let job = highlight(alias, code, &c, FontId::monospace(14.));
+                let job = highlight(None, alias, code, &c, FontId::monospace(14.));
                 assert_eq!(job.text, code);
                 for (marked, color) in [
                     ("rule", p.keyword),
@@ -184,7 +184,7 @@ mod tests {
             "$x = /Привет\\".to_owned(),
             "$ # @ ! ".repeat(4096),
         ] {
-            let job = highlight("yara", &code, &c, FontId::monospace(14.));
+            let job = highlight(None, "yara", &code, &c, FontId::monospace(14.));
             assert_eq!(job.text, code);
             assert!(job.sections.len() <= MAX_SECTIONS);
         }

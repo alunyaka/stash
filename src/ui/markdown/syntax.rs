@@ -2,6 +2,8 @@
 //! the original UTF-8 string so selection and clipboard data remain verbatim.
 use super::{Color32, FontId, LayoutJob, Palette, TextFormat};
 use crate::ui::theme::mix;
+use eframe::egui::{cache, Context};
+use std::sync::Arc;
 
 mod log;
 mod yara;
@@ -12,7 +14,7 @@ const MAX_SECTIONS: usize = 4096;
 const FILE_BYTES: usize = 192 * 1024;
 const FILE_SECTIONS: usize = 16 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Language {
     Rust,
     Script,
@@ -358,6 +360,7 @@ fn word_len(text: &str) -> usize {
         .unwrap_or(text.len())
 }
 
+#[derive(Clone, Copy, Hash)]
 struct CodeColors {
     ink: Color32,
     comment: Color32,
@@ -480,12 +483,13 @@ fn token(text: &str, lang: Language, palette: &CodeColors) -> (usize, Color32) {
 }
 
 pub(in crate::ui) fn highlight(
+    ctx: Option<&Context>,
     name: &str,
     code: &str,
     colors: &Palette,
     font: FontId,
 ) -> LayoutJob {
-    layout(name, code, colors, font, MAX_BYTES, MAX_SECTIONS)
+    layout(Source::Note(ctx), name, code, colors, font)
 }
 
 pub(in crate::ui) fn highlight_file(
@@ -494,49 +498,99 @@ pub(in crate::ui) fn highlight_file(
     colors: &Palette,
     font: FontId,
 ) -> LayoutJob {
-    layout(language, code, colors, font, FILE_BYTES, FILE_SECTIONS)
+    layout(Source::File, language, code, colors, font)
 }
 
-fn layout(
-    name: &str,
-    code: &str,
-    colors: &Palette,
-    font: FontId,
-    max_bytes: usize,
-    max_sections: usize,
-) -> LayoutJob {
-    let format = |color| TextFormat {
-        font_id: font.clone(),
-        line_height: Some(font.size * 1.5),
-        color,
-        ..Default::default()
+enum Source<'a> {
+    Note(Option<&'a Context>),
+    File,
+}
+
+// Keep only UTF-8 endpoints and colors, at most 32 KiB per block. The current
+// font and wrap width still apply immediately. File pages cache their own jobs.
+type Runs = Arc<[(u32, Color32)]>;
+#[derive(Default)]
+struct Lexer;
+
+impl cache::ComputerMut<(Language, &str, CodeColors), Runs> for Lexer {
+    fn compute(&mut self, (lang, code, colors): (Language, &str, CodeColors)) -> Runs {
+        let mut runs = Vec::new();
+        scan(lang, code, &colors, MAX_SECTIONS, |end, color| {
+            runs.push((end as u32, color));
+        });
+        runs.into()
+    }
+}
+
+fn layout(source: Source<'_>, name: &str, code: &str, colors: &Palette, font: FontId) -> LayoutJob {
+    let (max_bytes, max_sections) = match source {
+        Source::Note(_) => (MAX_BYTES, MAX_SECTIONS),
+        Source::File => (FILE_BYTES, FILE_SECTIONS),
     };
     let mut job = LayoutJob::default();
-    let mut plain = 0;
+    let mut start = 0;
+    let mut append = |end: usize, color| {
+        job.append(
+            &code[start..end],
+            0.,
+            TextFormat {
+                font_id: font.clone(),
+                line_height: Some(font.size * 1.5),
+                color,
+                ..Default::default()
+            },
+        );
+        start = end;
+    };
     if let Some(lang) = Language::parse(name).filter(|_| code.len() <= max_bytes) {
         let palette = CodeColors::new(colors);
-        let mut i = 0;
-        let mut yara = yara::State::default();
-        while i < code.len() && job.sections.len() + 2 < max_sections {
-            let (len, color) = match lang {
-                Language::Yara => yara.next(&code[i..], &palette),
-                Language::Log => log::token(&code[i..], &palette),
-                _ => token(&code[i..], lang, &palette),
-            };
-            if color != colors.ink {
-                if plain < i {
-                    job.append(&code[plain..i], 0., format(colors.ink));
+        match source {
+            Source::Note(Some(ctx)) if code.len() >= 128 => {
+                type Cache = cache::FrameCache<Runs, Lexer>;
+                let runs = ctx.memory_mut(|m| m.caches.cache::<Cache>().get((lang, code, palette)));
+                for &(end, color) in runs.iter() {
+                    append(end as usize, color);
                 }
-                job.append(&code[i..i + len], 0., format(color));
-                plain = i + len;
             }
-            i += len;
+            _ => scan(lang, code, &palette, max_sections, append),
         }
-    }
-    if plain < code.len() || code.is_empty() {
-        job.append(&code[plain..], 0., format(colors.ink));
+    } else {
+        append(code.len(), colors.ink);
     }
     job
+}
+
+fn scan(
+    lang: Language,
+    code: &str,
+    palette: &CodeColors,
+    max_sections: usize,
+    mut append: impl FnMut(usize, Color32),
+) {
+    let mut sections = 0;
+    let mut plain = 0;
+    let mut i = 0;
+    let mut yara = yara::State::default();
+    while i < code.len() && sections + 2 < max_sections {
+        let (len, color) = match lang {
+            Language::Yara => yara.next(&code[i..], palette),
+            Language::Log => log::token(&code[i..], palette),
+            _ => token(&code[i..], lang, palette),
+        };
+        if color != palette.ink {
+            if plain < i {
+                append(i, palette.ink);
+                sections += 1;
+            }
+            append(i + len, color);
+            sections += 1;
+            plain = i + len;
+        }
+        i += len;
+    }
+    if plain < code.len() || code.is_empty() {
+        append(code.len(), palette.ink);
+    }
 }
 
 #[cfg(test)]
@@ -587,6 +641,26 @@ mod tests {
     }
 
     #[test]
+    fn cached_lexer_tracks_edits_language_and_colors_but_not_font_size() {
+        let ctx = Context::default();
+        let dark = crate::ui::by_id("dark").colors(None);
+        let light = crate::ui::by_id("light").colors(None);
+        let code = "def example(): return 'пример'\n".repeat(12);
+        let changed = code.replace("пример", "правка");
+        for (text, language, palette, size) in [
+            (&code, "py", dark, 13.),
+            (&code, "py", dark, 19.),
+            (&changed, "py", dark, 19.),
+            (&changed, "rs", dark, 19.),
+            (&changed, "rs", light, 19.),
+        ] {
+            let font = FontId::monospace(size);
+            let job = highlight(Some(&ctx), language, text, &palette, font.clone());
+            assert_eq!(job, highlight(None, language, text, &palette, font));
+        }
+    }
+
+    #[test]
     fn recognized_languages_preserve_the_entire_source() {
         let c = crate::ui::by_id("dark").colors(None);
         for (lang, text, marked) in [
@@ -613,7 +687,7 @@ mod tests {
             ("language-java", "public class Main {}", "public"),
             ("golang", "s := `// a\nб`", "`// a\nб`"),
         ] {
-            let job = highlight(lang, text, &c, FontId::monospace(14.));
+            let job = highlight(None, lang, text, &c, FontId::monospace(14.));
             assert_eq!(job.text, text);
             assert!(
                 job.sections.iter().any(|section| {
@@ -663,13 +737,13 @@ mod tests {
         let c = crate::ui::by_id("light").colors(None);
         let long = "let x = 1;\n".repeat(7000);
         for (lang, text) in [("plain", "SELECT 12"), ("rust", long.as_str())] {
-            let job = highlight(lang, text, &c, FontId::monospace(14.));
+            let job = highlight(None, lang, text, &c, FontId::monospace(14.));
             assert_eq!(job.sections.len(), 1);
             assert_eq!(job.text, text);
             assert_eq!(job.sections[0].format.color, c.ink);
         }
         let dense = "1,".repeat(8000);
-        let job = highlight("json", &dense, &c, FontId::monospace(14.));
+        let job = highlight(None, "json", &dense, &c, FontId::monospace(14.));
         assert!(job.sections.len() <= MAX_SECTIONS);
         assert_eq!(job.text, dense);
     }

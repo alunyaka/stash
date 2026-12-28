@@ -167,13 +167,19 @@ pub(super) fn tag_menu(ui: &mut Ui, buffer: &mut String) -> bool {
     changed
 }
 
-fn highlight(text: &str, syntax: &str, c: &Palette, font: FontId) -> text::LayoutJob {
+fn highlight(
+    ctx: &Context,
+    text: &str,
+    syntax: &str,
+    c: &Palette,
+    font: FontId,
+) -> text::LayoutJob {
     let lang = if syntax == "auto" {
         markdown::syntax::label("", text)
     } else {
         syntax
     };
-    markdown::syntax::highlight(lang, text, c, font)
+    markdown::syntax::highlight(Some(ctx), lang, text, c, font)
 }
 
 pub(super) fn editor(
@@ -200,7 +206,7 @@ pub(super) fn editor(
         }
         let font = fonts::code(ui.ctx(), 14.);
         let mut layouter = |ui: &Ui, text: &str, width: f32| {
-            let mut job = highlight(text, snippet.language, &colors, font.clone());
+            let mut job = highlight(ui.ctx(), text, snippet.language, &colors, font.clone());
             job.wrap.max_width = width;
             ui.fonts(|f| f.layout_job(job))
         };
@@ -230,7 +236,7 @@ pub(super) fn read(ui: &mut Ui, text: &str, syntax: &str) {
         );
         return;
     }
-    let job = highlight(text, syntax, &c, fonts::code(ui.ctx(), 14.));
+    let job = highlight(ui.ctx(), text, syntax, &c, fonts::code(ui.ctx(), 14.));
     Frame::new()
         .fill(c.pale)
         .stroke(Stroke::new(1_f32, c.line))

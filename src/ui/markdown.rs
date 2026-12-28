@@ -229,6 +229,7 @@ struct Block<'a> {
     heading: Option<HeadingLevel>,
     section: Option<fold::Heading>,
     language: Option<String>,
+    cache_code: bool,
     raw_indented_code: bool,
     read_only: bool,
     strong: usize,
@@ -355,7 +356,7 @@ impl Block<'_> {
                     ui.set_min_width(ui.available_width());
                 }
                 if let Some(lang) = block.language {
-                    code_block(ui, &lang, &block.text.text, colors);
+                    code_block(ui, &lang, &block.text.text, colors, block.cache_code);
                 } else if !block.text.text.is_empty() {
                     first_line = paragraph(
                         ui,
@@ -507,7 +508,7 @@ fn draw_check(p: &Painter, center: Pos2, done: bool, color: Color32, panel: Colo
     }
 }
 
-fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
+fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette, cache_code: bool) {
     let text = code.strip_suffix('\n').unwrap_or(code);
     let language = syntax::label(lang, text);
     Frame::new()
@@ -535,7 +536,13 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
             ScrollArea::horizontal()
                 .id_salt(ui.next_auto_id())
                 .show(ui, |ui| {
-                    let job = syntax::highlight(language, text, colors, fonts::code(ui.ctx(), 14.));
+                    let job = syntax::highlight(
+                        cache_code.then_some(ui.ctx()),
+                        language,
+                        text,
+                        colors,
+                        fonts::code(ui.ctx(), 14.),
+                    );
                     ui.add(Label::new(job).extend().selectable(true));
                 });
         });
@@ -774,6 +781,9 @@ fn render_blocks(
                         ""
                     }
                 };
+                // Keep the aggregate syntax cache bounded even for a long
+                // document containing many individually small code blocks.
+                block.cache_code = doc.is_cached();
                 block.language = Some(lang.chars().take(32).collect());
             }
             Event::Start(Tag::Strong) => block.strong += 1,

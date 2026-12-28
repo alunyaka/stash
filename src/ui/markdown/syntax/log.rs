@@ -89,7 +89,7 @@ mod tests {
                       03.11.2025 12:34:56,321 Предупреждение\r\n\
                       12:34:56+03:00 Info ErrorCode some_debug 42 ⚠";
         let c = crate::ui::by_id("light").colors(None);
-        let job = highlight("log", source, &c, FontId::monospace(14.));
+        let job = highlight(None, "log", source, &c, FontId::monospace(14.));
         assert_eq!(job.text, source);
         let marked: Vec<_> = job
             .sections
@@ -120,6 +120,7 @@ mod tests {
         for theme in THEMES.iter().chain(COLLECTION) {
             let c = theme.colors(None);
             let job = highlight(
+                None,
                 "Log",
                 "ERROR warn ИНФО Debug TRACE",
                 &c,
