@@ -11,6 +11,7 @@ mod gallery;
 pub mod global_search;
 pub mod links;
 pub use file_library::{file_format, valid_file_name};
+pub use links::LibraryIndex;
 mod note_syntax;
 pub use crate::snippets::SYNTAXES;
 pub mod backup;
@@ -134,6 +135,7 @@ impl Filter {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct Catalog {
     pub count: usize,
     pub notes: usize,
@@ -152,6 +154,22 @@ pub struct Catalog {
     pub pinned_tags: Vec<String>,
     /// Lowercase full paths, including implicit parent tags. SVGs are loaded separately.
     pub icons: HashMap<String, TagIcon>,
+}
+
+impl Catalog {
+    fn finish(mut self, db: &Connection) -> Result<Self> {
+        let (archived, trashed, oldest): (usize, usize, Option<i64>) = db.query_row(
+            "SELECT count(*)-count(trashed_at),count(trashed_at),min(trashed_at) FROM shelves",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        self.archived = archived;
+        self.trashed = trashed;
+        self.next_purge = oldest.map(|t| t.saturating_add(TRASH_LIFETIME));
+        self.icons = tag_icons::assignments(db)?;
+        self.pinned_tags = pins::active_tags(db, &self)?;
+        Ok(self)
+    }
 }
 
 pub struct Store {
@@ -514,12 +532,7 @@ impl Store {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let tagged = tag_index::scan_tags(&self.db, true)?;
-        let (archived, trashed, oldest): (usize, usize, Option<i64>) = self.db.query_row(
-            "SELECT count(*)-count(trashed_at),count(trashed_at),min(trashed_at) FROM shelves",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        let mut catalog = Catalog {
+        Catalog {
             images: gallery::count(&self.db)?,
             files: self.db.query_row(
                 "SELECT count(*) FROM files WHERE entry_id NOT IN (SELECT entry_id FROM shelves)",
@@ -530,16 +543,11 @@ impl Store {
             notes,
             snippets,
             starred,
-            archived,
-            trashed,
-            next_purge: oldest.map(|t| t.saturating_add(TRASH_LIFETIME)),
             untagged: count.saturating_sub(tagged.entries),
             tags: tagged.paths,
-            icons: tag_icons::assignments(&self.db)?,
-            pinned_tags: Vec::new(),
-        };
-        catalog.pinned_tags = pins::active_tags(&self.db, &catalog)?;
-        Ok(catalog)
+            ..Default::default()
+        }
+        .finish(&self.db)
     }
 
     pub fn set_starred(&self, id: i64, value: bool) -> Result<()> {

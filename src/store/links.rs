@@ -2,6 +2,8 @@
 //! and the original Markdown and all attachment bytes intact.
 mod bindings;
 mod bookmarks;
+mod index;
+pub use index::LibraryIndex;
 pub mod source;
 mod visits;
 pub(super) use bindings::{init, move_files, move_tasks};
@@ -12,6 +14,7 @@ use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
+    sync::Arc,
 };
 
 /// File positions and task markers refer to the current snapshot.
@@ -23,7 +26,7 @@ pub enum Target {
     File(i64, usize),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     pub target: Target,
     pub title: String,
@@ -48,10 +51,9 @@ pub struct Links {
     manual: HashSet<(Target, Target)>,
     missing: HashMap<Target, Vec<String>>,
     reserved: HashSet<String>,
-    excerpts: HashMap<(Target, String), String>,
-    previews: HashMap<Target, String>,
-    headings: HashMap<Target, Vec<String>>,
-    sentences: HashMap<(Target, Target), String>,
+    previews: HashMap<Target, Arc<str>>,
+    headings: HashMap<Target, Arc<[String]>>,
+    sentences: HashMap<(Target, Target), Arc<str>>,
     from: HashMap<Target, Vec<Target>>,
     to: HashMap<Target, Vec<Target>>,
 }
@@ -124,34 +126,34 @@ impl Links {
     }
 
     pub fn excerpt(&self, source: Target, dest: Target) -> Option<&str> {
-        self.sentences.get(&(source, dest)).map(String::as_str)
+        self.sentences.get(&(source, dest)).map(AsRef::as_ref)
     }
 
     pub fn headings(&self, t: Target) -> &[String] {
-        self.headings.get(&t).map_or(&[], Vec::as_slice)
+        self.headings.get(&t).map_or(&[], AsRef::as_ref)
     }
     pub fn preview(&self, t: Target) -> Option<&str> {
-        self.previews.get(&t).map(String::as_str)
+        self.previews.get(&t).map(AsRef::as_ref)
     }
 
-    fn remember(&mut self, source: Target, body: &str, offset: usize, label: &str) {
+    fn sentence(body: &str, offset: usize) -> Arc<str> {
         let before = &body[..offset];
-        let start = before
-            .rfind(['\n', '!', '?', '.'])
-            .map_or(0, |i| i + 1)
-            .max(before.char_indices().rev().nth(92).map_or(0, |(i, _)| i));
+        // Bound both scans even for one long line with many [[references]].
+        let mut start = before.char_indices().rev().nth(92).map_or(0, |(i, _)| i);
+        if let Some(i) = before[start..].rfind(['\n', '!', '?', '.']) {
+            start += i + 1;
+        }
         let mut text = body[start..]
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
+            .trim_start()
             .chars()
             .take(225)
+            .take_while(|c| *c != '\n')
             .collect::<String>();
+        text.truncate(text.trim_end().len());
         if let Some(i) = text.find(". ") {
             text.truncate(i + 1);
         }
-        self.excerpts.entry((source, key(label))).or_insert(text);
+        text.into()
     }
 
     pub fn has_links(&self, target: Target) -> bool {
@@ -212,7 +214,7 @@ pub fn spans(text: &str) -> Vec<(Range<usize>, &str)> {
 
 /// A real code snippet is not Markdown. Permit explicit links (including
 /// indented comments), but leave identifiers indexed as array[[index]] alone.
-fn snippet_labels(code: &str) -> impl Iterator<Item = &str> {
+fn snippet_labels(code: &str) -> impl Iterator<Item = (usize, &str)> {
     code.match_indices("[[").filter_map(|(i, _)| {
         if code[..i]
             .chars()
@@ -224,7 +226,7 @@ fn snippet_labels(code: &str) -> impl Iterator<Item = &str> {
         let rest = &code[i + 2..];
         let end = rest.find(['[', ']', '\r', '\n'])?;
         let label = rest[..end].split('|').next()?.trim();
-        (!label.is_empty() && rest[end..].starts_with("]]")).then_some(label)
+        (!label.is_empty() && rest[end..].starts_with("]]")).then_some((i, label))
     })
 }
 
@@ -296,179 +298,67 @@ impl Target {
 }
 
 impl Links {
-    fn add(&mut self, target: Target, title: String, context: String) {
-        let title = if title.is_empty() {
-            target.qualifier()
-        } else {
-            title
-        };
-        self.positions.insert(target, self.items.len());
-        self.items.push(Item {
-            target,
-            title,
-            label: String::new(),
-            context,
-        });
-    }
-
-    fn collect(&mut self, tx: &rusqlite::Transaction<'_>) -> Result<Vec<(Target, String)>> {
-        // Never load attachment data or indexed file contents into the links list.
-        let mut refs = Vec::new();
-        let mut stmt = tx.prepare(
-            "SELECT e.id,e.syntax IS NOT NULL,c.body,coalesce(c.snippet_title,''),c.tags
-             FROM content c JOIN entries e ON e.id=c.rowid
-             WHERE e.id NOT IN (SELECT entry_id FROM shelves) ORDER BY c.rowid DESC",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let id = row.get(0)?;
-            let body = row.get_ref(2)?.as_str()?;
-            let context = row
-                .get_ref(4)?
-                .as_str()?
-                .lines()
-                .next()
-                .map(|s| format!("#{}", short(s)))
-                .unwrap_or_else(|| format!("№{id}"));
-            if row.get::<_, bool>(1)? {
-                let t = Target::Snippet(id);
-                let name = row.get_ref(3)?.as_str()?;
-                let title = if name.is_empty() {
-                    body.trim_start().lines().next().unwrap_or_default()
-                } else {
-                    name
-                };
-                self.add(t, short(title), context);
-                self.previews.insert(t, body.chars().take(360).collect());
-                for label in snippet_labels(body) {
-                    if let Some(offset) = body.find(&format!("[[{label}")) {
-                        self.remember(t, body, offset, label);
-                    }
-                    refs.push((t, label.to_owned()));
-                }
-                continue;
-            }
-            let note = tasks::is_note(body).then_some(Target::Note(id));
-            if let Some(t) = note {
-                self.add(t, heading(body), context);
-                if body.contains(['#', '-', '=']) {
-                    let titles = crate::markup::outline(body)
-                        .into_iter()
-                        .map(|section| section.title)
-                        .filter(|s| {
-                            !s.trim().is_empty() && !s.contains(['[', ']', '|', '\n', '\r'])
-                        })
-                        .collect::<Vec<_>>();
-                    if !titles.is_empty() {
-                        self.headings.insert(t, titles);
-                    }
-                }
-                self.previews
-                    .insert(t, body.trim_start().chars().take(360).collect());
-            }
-            let mut ranges = Vec::new();
-            if body.contains("[ ]") || body.contains("[X]") || body.contains("[x]") {
-                for task in tasks::parse(id, body, &[]) {
-                    let t = Target::Task(id, task.marker);
-                    let mut detail = if let Some(parent) = self.get(Target::Note(id)) {
-                        parent.title.clone()
-                    } else if let Some(tag) = task.tags.first() {
-                        format!("#{}", short(tag))
-                    } else {
-                        String::new()
-                    };
-                    if task.done || task.due.is_some() {
-                        if !detail.is_empty() {
-                            detail.push_str(" · ");
-                        }
-                        if task.done {
-                            detail.push_str("Завершена");
-                        } else if let Some(day) = task.due {
-                            detail.push_str(&day.format("%d.%m.%Y").to_string());
-                        }
-                    }
-                    self.previews
-                        .insert(t, task.title.chars().take(360).collect());
-                    self.add(t, heading(&task.title), detail);
-                    ranges.push((task.marker..task.marker + task.source.len(), t));
-                }
-            }
-            // Mentions on checkbox lines belong to that task, not its parent.
-            for (range, label) in spans(body) {
-                let i = ranges.partition_point(|(r, _)| r.end <= range.start);
-                let source = ranges
-                    .get(i)
-                    .filter(|(r, _)| r.contains(&range.start))
-                    .map(|(_, t)| *t)
-                    .or(note);
-                if let Some(t) = source {
-                    self.remember(t, body, range.start, label);
-                    refs.push((t, label.to_owned()));
-                }
-            }
-        }
-        let mut stmt = tx.prepare(
-            "SELECT entry_id,position,name,size FROM files WHERE entry_id NOT IN
-              (SELECT entry_id FROM shelves) ORDER BY entry_id DESC,position",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let id = row.get(0)?;
-            let context = self
-                .get(Target::Note(id))
-                .or_else(|| self.get(Target::Snippet(id)))
-                .map(|item| item.title.clone())
-                .unwrap_or_else(|| format!("№{id}"));
-            let target = Target::File(id, row.get(1)?);
-            self.previews.insert(
-                target,
-                format!("{} байт  ·  {}", row.get::<_, u64>(3)?, context),
-            );
-            self.add(target, short(row.get_ref(2)?.as_str()?), context);
-        }
-        Ok(refs)
-    }
-
     fn name_items(&mut self, mut bound: HashMap<String, Option<Target>>) {
         // If a spelling was already in use, the original reference wins over
         // a new namesake. Otherwise ambiguous plain names stay unresolved.
-        let mut counts = HashMap::new();
-        for item in &self.items {
-            *counts.entry(key(&item.title)).or_insert(0) += 1;
+        let names = self
+            .items
+            .iter()
+            .map(|item| key(&item.title))
+            .collect::<Vec<_>>();
+        let mut counts = HashMap::with_capacity(names.len());
+        for name in &names {
+            *counts.entry(name.as_str()).or_insert(0) += 1;
         }
-        for item in &mut self.items {
-            let name = key(&item.title);
-            if bound
-                .get(&name)
-                .map_or(counts[&name] == 1, |t| *t == Some(item.target))
+        bound.reserve(names.len());
+        for (item, name) in self.items.iter_mut().zip(&names) {
+            let label = if bound
+                .get(name)
+                .map_or(counts[name.as_str()] == 1, |t| *t == Some(item.target))
             {
                 item.label.clone_from(&item.title);
+                name.clone()
             } else {
                 item.label = format!("{} · {}", item.title, item.target.qualifier());
-                while counts.contains_key(&key(&item.label))
-                    || bound
-                        .get(&key(&item.label))
-                        .is_some_and(|t| *t != Some(item.target))
+                let mut label = key(&item.label);
+                while counts.contains_key(label.as_str())
+                    || bound.get(&label).is_some_and(|t| *t != Some(item.target))
                 {
                     item.label.push('·');
+                    label.push('·');
                 }
-            }
-            bound.insert(key(&item.label), Some(item.target));
+                label
+            };
+            bound.insert(label, Some(item.target));
         }
-        self.reserved = counts.into_keys().chain(bound.keys().cloned()).collect();
-        self.names = bound
-            .into_iter()
-            .filter_map(|(label, t)| Some((label, t?)))
-            .collect();
+        // Only unresolved spellings need reserving separately. A resolved
+        // spelling is already protected by the destination lookup.
+        for (name, count) in counts {
+            if count > 1 && !bound.contains_key(name) {
+                self.reserved.insert(name.to_owned());
+            }
+        }
+        self.names.reserve(bound.len());
+        for (label, target) in bound {
+            if let Some(target) = target.filter(|t| self.positions.contains_key(t)) {
+                self.names.insert(label, target);
+            } else {
+                self.reserved.insert(label);
+            }
+        }
     }
 
-    fn connect(&mut self, tx: &rusqlite::Transaction<'_>, refs: &[(Target, String)]) -> Result<()> {
+    fn connect<'a>(
+        &mut self,
+        tx: &rusqlite::Transaction<'_>,
+        refs: impl Iterator<Item = &'a index::Mention> + Clone,
+    ) -> Result<()> {
         let nodes = bindings::nodes(tx)?;
         let mut bindings = HashMap::new();
         let mut saved = HashSet::new();
         let labels: HashSet<_> = refs
-            .iter()
-            .map(|(t, label)| (t.entry(), key(label)))
+            .clone()
+            .map(|m| (m.source.entry(), key(&m.label)))
             .collect();
         let mut stale = Vec::new();
         let mut stmt = tx.prepare(
@@ -492,7 +382,12 @@ impl Links {
         self.name_items(bindings);
 
         let mut edges = HashSet::new();
-        for (source, label) in refs {
+        for index::Mention {
+            source,
+            label,
+            excerpt,
+        } in refs
+        {
             let name = &key(label);
             let destination = self
                 .destination(label)
@@ -517,13 +412,10 @@ impl Links {
                     .execute((source.entry(), name, dest.node(tx)?))?;
             }
             if edges.insert((*source, dest)) {
-                if let Some(text) = self.excerpts.remove(&(*source, name.clone())) {
-                    self.sentences.insert((*source, dest), text);
-                }
+                self.sentences.insert((*source, dest), excerpt.clone());
                 self.connect_pair(*source, dest);
             }
         }
-        self.excerpts = HashMap::new();
         let mut stmt = tx.prepare("SELECT source,destination FROM wiki_edges ORDER BY rowid")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -558,9 +450,9 @@ impl Store {
     /// bindings and removed references, never process files or rewrite text.
     pub fn links(&self) -> Result<Links> {
         let tx = self.db.unchecked_transaction()?;
-        let mut links = Links::default();
-        let refs = links.collect(&tx)?;
-        links.connect(&tx, &refs)?;
+        let mut cache = LibraryIndex::default();
+        cache.read_all(&tx)?;
+        let links = cache.links(&tx)?;
         tx.commit()?;
         Ok(links)
     }

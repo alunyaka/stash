@@ -76,7 +76,7 @@ impl TagIndex {
 }
 
 #[derive(Default)]
-struct Branch {
+pub(super) struct Branch {
     path: String,
     count: usize,
     last_entry: Option<i64>,
@@ -84,7 +84,7 @@ struct Branch {
 }
 
 impl Branch {
-    fn add(&mut self, entry: i64, tag: &str) {
+    pub(super) fn add(&mut self, entry: i64, tag: &str) {
         let mut node = self;
         for (level, segment) in tag.splitn(MAX_DEPTH, '/').enumerate() {
             let parent = &node.path;
@@ -108,7 +108,7 @@ impl Branch {
         }
     }
 
-    fn flatten(self, tags: &mut Vec<(String, usize)>) {
+    pub(super) fn flatten(self, tags: &mut Vec<(String, usize)>) {
         if !self.path.is_empty() {
             tags.push((self.path, self.count));
         }

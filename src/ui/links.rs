@@ -480,7 +480,7 @@ pub(super) fn process(app: &mut App, ctx: &Context) {
             let result = app.db.lock().unwrap().set_link(d.source, t, active);
             match result {
                 Ok(()) => {
-                    app.reload_links();
+                    app.reload_catalog();
                     d.adding = false;
                     d.query.clear();
                 }

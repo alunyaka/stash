@@ -110,6 +110,7 @@ pub struct App {
     pub page: Page,
     pub tasks: ui::TaskView,
     pub(crate) overview: ui::tag_overview::Overview,
+    index: crate::store::LibraryIndex,
     pub(crate) links: Arc<crate::store::links::Links>,
     pub(crate) trail: Vec<Origin>,
     pub(crate) future: Vec<Origin>,
@@ -221,6 +222,7 @@ impl App {
             page: Page::List,
             tasks: ui::TaskView::default(),
             overview: Default::default(),
+            index: Default::default(),
             links: Arc::default(),
             trail: vec![],
             future: vec![],
@@ -325,41 +327,23 @@ impl App {
         self.refresh();
     }
 
-    pub(crate) fn reload_links(&mut self) {
-        // The palette captures a specific selection and task/file slots.
-        // Never apply it to a new first row after an asynchronous capture.
+    pub(crate) fn reload_catalog(&mut self) {
+        // The palette and link dialog capture a specific selection and
+        // task/file slots. Never apply them to rows from another snapshot.
         self.commands = None;
-        self.library_search.invalidate();
-        let snapshot = self.db.lock().unwrap().links();
-        self.links = match snapshot {
-            Ok(links) => Arc::new(links),
-            Err(err) => {
-                self.error(format!("Не удалось прочитать ссылки. {err:#}"));
-                Arc::default()
-            }
-        };
-        self.sync_tabs();
-        // A task offset or file slot in an old dialog may have changed.
         self.link_dialog = None;
-    }
-
-    fn reload_catalog(&mut self) {
+        self.library_search.invalidate();
         self.overview.reset();
-        self.reload_links();
         self.gallery.dirty = true;
         self.file_browser.dirty = true;
         self.finder.invalidate();
-        let result = self.db.lock().unwrap().tasks();
+        let result = self.db.lock().unwrap().refresh_index(&mut self.index);
         match result {
-            Ok(tasks) => {
+            Ok((links, tasks, catalog)) => {
+                self.links = Arc::new(links);
+                self.sync_tabs();
                 self.tasks.replace(tasks);
                 self.next_reminder = self.tasks.next_time(None);
-            }
-            Err(err) => self.error(err),
-        }
-        let result = self.db.lock().unwrap().catalog();
-        match result {
-            Ok(catalog) => {
                 if catalog.icons != self.catalog.icons {
                     self.icons.invalidate();
                 }
@@ -367,7 +351,10 @@ impl App {
                 self.tag_rows = ui::tag_rows(&catalog);
                 self.catalog = catalog;
             }
-            Err(e) => self.error(e),
+            Err(err) => {
+                self.links = Arc::default();
+                self.error(format!("Не удалось обновить каталог. {err:#}"));
+            }
         }
         #[cfg(windows)]
         self.schedule_reminder();

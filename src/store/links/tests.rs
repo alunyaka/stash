@@ -27,7 +27,9 @@ fn literal_code_escaped_text_and_link_labels() {
         source.find("код").unwrap()
     ));
     assert_eq!(
-        snippet_labels("a[[x]] = 42\n    # [[Пример]]\n").collect::<Vec<_>>(),
+        snippet_labels("a[[x]] = 42\n    # [[Пример]]\n")
+            .map(|(_, label)| label)
+            .collect::<Vec<_>>(),
         ["Пример"]
     );
 }

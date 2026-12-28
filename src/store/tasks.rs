@@ -8,6 +8,7 @@ use pulldown_cmark::{Event, Options, Parser};
 use std::{collections::HashSet, ops::Range};
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Task {
     pub entry_id: i64,
     /// Byte offset of '[' in the original UTF-8 note, not a row number.
@@ -468,7 +469,7 @@ impl Store {
     }
 }
 
-fn manual_tags(labels: &str, count: Option<usize>) -> Result<Vec<String>> {
+pub(super) fn manual_tags(labels: &str, count: Option<usize>) -> Result<Vec<String>> {
     let n = count.unwrap_or_else(|| labels.lines().count());
     let manual: Vec<_> = labels.lines().take(n).map(str::to_owned).collect();
     ensure!(manual.len() == n, "Повреждены данные тегов");
