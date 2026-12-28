@@ -1,4 +1,5 @@
 //! Local SQLite store. External files are imported only on explicit saves.
+mod tabs;
 mod undo;
 pub use undo::Change;
 

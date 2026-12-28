@@ -897,6 +897,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                 });
             let modifiers = selection_modifiers(ctx);
             let mut star_index = None;
+            let mut tab = None;
             let mut pin_index = None;
             let mut drop_pin = None;
             let mut menu_shown = false;
@@ -1006,6 +1007,13 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 };
                                 if let Some(link) = app.links.get(target) {
                                     if ui
+                                        .button(format!("{}   Открыть во вкладке", icon::TABS))
+                                        .clicked()
+                                    {
+                                        tab = Some(item.id);
+                                        ui.close_menu();
+                                    }
+                                    if ui
                                         .button(format!("{}   Скопировать ссылку", icon::LINK))
                                         .clicked()
                                     {
@@ -1015,6 +1023,9 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 }
                             });
                             menu_shown |= app.note_menu.is_some();
+                        }
+                        if response.middle_clicked() && !app.filter.hidden() {
+                            tab = Some(item.id);
                         }
                         if !check
                             .as_ref()
@@ -1048,7 +1059,9 @@ pub fn show(app: &mut App, ctx: &Context) {
             if !menu_shown {
                 app.note_menu.take();
             }
-            if let Some((id, target, after)) = drop_pin {
+            if let Some(id) = tab {
+                app.open_tab(id);
+            } else if let Some((id, target, after)) = drop_pin {
                 app.reorder_note_pin(id, target, after);
                 ctx.request_repaint();
             } else if let Some(i) = pin_index {

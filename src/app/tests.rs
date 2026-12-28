@@ -2866,3 +2866,29 @@ fn command_palette_filters_opens_and_inserts_only_raw_snippet_text() {
     assert!(s.app.commands.is_none());
     assert!(s.app.page == Page::Compose);
 }
+
+#[test]
+fn switch_and_pin_tabs_independent_of_ranking_and_shelves() {
+    let mut s = Session::new();
+    insert_note(&mut s, "Зима", vec![]);
+    insert_note(&mut s, "Лето", vec![]);
+    let a = s.app.rows[0].id;
+    let b = s.app.rows[1].id;
+    s.app.open_tab(a);
+    s.app.open_tab(b);
+    s.key(CTRL, Key::Tab);
+    assert_eq!(s.app.rows[s.app.selected].id, a);
+    s.app.db.lock().unwrap().pin_tab(a, true).unwrap();
+    s.app.tabs = Default::default();
+    s.app.sync_tabs();
+    s.app.open_tab(b);
+    s.key(CTRL, Key::Tab);
+    assert_eq!(s.app.rows[s.app.selected].id, a);
+    s.app.apply_shelf(&[a], ShelfAction::Trash);
+    assert!(s.app.db.lock().unwrap().pinned_tabs().unwrap().is_empty());
+    s.app.apply_shelf(&[a], ShelfAction::Restore);
+    s.app.open_tab(a);
+    s.key(CTRL, Key::W);
+    assert!(s.app.db.lock().unwrap().pinned_tabs().unwrap().is_empty());
+    assert_eq!(s.app.rows[s.app.selected].id, b);
+}

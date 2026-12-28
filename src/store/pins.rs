@@ -6,7 +6,11 @@ use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS note_pins (
+        "CREATE TABLE IF NOT EXISTS pinned_tabs (
+            rank INTEGER PRIMARY KEY,
+            entry_id INTEGER NOT NULL UNIQUE REFERENCES entries(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS note_pins (
             entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
             scope TEXT NOT NULL,
             rank INTEGER PRIMARY KEY,

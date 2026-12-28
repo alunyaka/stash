@@ -85,6 +85,7 @@ pub struct App {
     autosave: autosave::Autosave,
     undo: Option<Undo>,
     pub(crate) commands: Option<ui::commands::Menu>,
+    pub(crate) tabs: ui::tabs::Tabs,
     pub(crate) db: Arc<Mutex<Store>>,
     location: Location,
     root: PathBuf,
@@ -178,6 +179,7 @@ impl App {
             autosave: Default::default(),
             undo: None,
             commands: None,
+            tabs: Default::default(),
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
             folded: location.sidebar_sections(),
@@ -312,6 +314,7 @@ impl App {
                 Arc::default()
             }
         };
+        self.sync_tabs();
         // A task offset or file slot in an old dialog may have changed.
         self.link_dialog = None;
     }
@@ -1817,7 +1820,7 @@ impl App {
         if self.confirm.is_some() || self.editing() {
             return;
         }
-        if self.undo_shortcut(ctx) {
+        if self.tab_keys(ctx) || self.undo_shortcut(ctx) {
             return;
         }
         if !self.trail.is_empty()

@@ -28,6 +28,7 @@ mod quick;
 pub(crate) mod search;
 mod settings;
 mod suggest;
+pub(crate) mod tabs;
 mod tag_actions;
 mod tag_icons;
 pub(crate) mod tag_overview;
@@ -215,6 +216,7 @@ pub fn render(app: &mut App, ctx: &Context) {
         }
     }
     list::show(app, ctx);
+    tabs::bar(app, ctx);
     links::trail(app, ctx);
     match app.page {
         Page::Tag | Page::Search => {

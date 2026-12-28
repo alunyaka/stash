@@ -5,6 +5,7 @@ use stash::store::{links::Target, Filter, ShelfAction};
 
 #[derive(Clone)]
 enum Action {
+    Tab(i64),
     Recent,
     New,
     Task,
@@ -165,6 +166,12 @@ impl App {
                     );
                     let item = &self.rows[self.selected];
                     menu.add(
+                        icon::TABS,
+                        "Открыть во вкладке",
+                        "Ctrl+T",
+                        Action::Tab(item.id),
+                    );
+                    menu.add(
                         icon::STAR,
                         if item.starred {
                             "Убрать из важных"
@@ -319,6 +326,7 @@ impl App {
             Action::Archive => self.shelf_action(ShelfAction::Archive),
             Action::Star => self.star(self.selected),
             Action::Pin => self.toggle_note_pin(self.selected),
+            Action::Tab(id) => self.open_tab(id),
             Action::Recent => self.recent(ctx),
             Action::Undo => self.undo_action(),
             Action::Theme(preset) => {
