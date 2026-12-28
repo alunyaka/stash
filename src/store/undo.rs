@@ -1,6 +1,7 @@
 //! Single-step undo for tag operations, task edits and pins. Store text only
 //! once, in normal revisions. The in-memory token names a closed interval of
-//! revisions, plus the small tag metadata tables that a tag merge can change.
+//! revisions, the small metadata tables, and links affected by the operation.
+mod journal;
 use super::*;
 use rusqlite::TransactionBehavior;
 
@@ -37,6 +38,7 @@ pub struct Change {
     generation: i64,
     before: Metadata,
     after: Metadata,
+    removed: journal::RemovedLinks,
 }
 
 impl Store {
@@ -47,7 +49,10 @@ impl Store {
         let start = marker(&self.db)?;
         let version = generation(&self.db)?;
         let before = metadata(&self.db)?;
-        let value = apply(self)?;
+        journal::begin(&self.db)?;
+        let result = apply(self);
+        let removed = journal::finish(&self.db);
+        let value = result?;
         // The operation has committed. If the optional snapshot fails, still
         // report success so the caller will refresh and won't retry the write.
         let token = (|| -> Result<_> {
@@ -59,6 +64,7 @@ impl Store {
                 generation: version,
                 before,
                 after,
+                removed: removed?,
             }))
         })()
         .ok()
@@ -102,6 +108,7 @@ impl Store {
                 (title, entry),
             )?;
         }
+        change.removed.restore(&tx)?;
         for (i, (table, columns)) in META.iter().enumerate() {
             if change.before[i] == change.after[i] {
                 continue;
@@ -126,6 +133,46 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn undo_snippet_batch_restores_task_links_even_if_ids_were_reused() -> Result<()> {
+        use super::links::Target::*;
+        let root = tempfile::tempdir()?;
+        let mut db = Store::open(root.path())?;
+        let note = |s: &str| Draft {
+            body: s.into(),
+            ..Default::default()
+        };
+        let a = db.insert(&note("# Список\n- [ ] Позвонить"))?;
+        let b = db.insert(&note("# Ещё\n- [ ] Проверить"))?;
+        let src = Note(db.insert(&note("Ссылки\n[[Позвонить]] [[Проверить]]"))?);
+        let other = Note(db.insert(&note("Другое"))?);
+        let first = Task(a, db.tasks()?[1].marker);
+        let last = Task(b, db.tasks()?[0].marker);
+        db.set_link(src, first, true)?;
+        db.set_link(first, last, true)?;
+        db.set_link(last, src, true)?;
+        assert_eq!(db.links()?.resolve("Позвонить").unwrap().target, first);
+        assert!(db
+            .reversible(|db| db.add_tag_to_entries(&[a, i64::MAX], "snippets/python"))
+            .is_err());
+        assert!(db.links()?.manual(first, last));
+        let (_, point) = db.reversible(|db| db.add_tag_to_entries(&[a, b], "snippets/python"))?;
+        assert!(db.links()?.unresolved(src));
+        db.record_visit(other)?;
+        db.undo_change(point.unwrap())?;
+        drop(db);
+        let db = Store::open(root.path())?;
+        let graph = db.links()?;
+        assert_eq!(graph.resolve("Позвонить").unwrap().target, first);
+        assert_eq!(graph.resolve("Проверить").unwrap().target, last);
+        assert!(graph.manual(src, first));
+        assert!(graph.manual(first, last));
+        assert!(graph.manual(last, src));
+        assert!(!graph.unresolved(src));
+        assert_eq!(db.recent_items()?.0, vec![other]);
+        Ok(())
+    }
+
     #[test]
     fn undo_batch_preserves_inline_tags_and_rejects_later_edits() -> Result<()> {
         let root = tempfile::tempdir()?;
