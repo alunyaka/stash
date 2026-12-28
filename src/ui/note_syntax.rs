@@ -24,6 +24,56 @@ pub(super) fn snippet(body: &str, tags: &str) -> Option<Snippet> {
     })
 }
 
+/// Keep the name out of the code editor, including its undo and copy buffers.
+/// Request focus on the source only *after* it has processed this frame so
+/// a paste followed by Enter cannot be applied to both fields.
+pub(super) fn title_field(
+    ui: &mut Ui,
+    id: Id,
+    title: &mut String,
+    width: f32,
+    compact: bool,
+) -> bool {
+    let c = palette(ui.ctx());
+    let font = if compact {
+        bold_font(17.)
+    } else {
+        fonts::note(ui.ctx(), 20., true)
+    };
+    let response = ui.add(
+        TextEdit::singleline(title)
+            .id(id)
+            .frame(false)
+            .font(font.clone())
+            .hint_text(RichText::new("Название сниппета").font(font).color(c.muted))
+            .desired_width(width)
+            .vertical_align(Align::Center),
+    );
+    if response.changed() && title.contains(['\r', '\n']) {
+        *title = title
+            .lines()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace('\r', " ");
+    }
+    response
+        .on_hover_text("Необязательно. При копировании в буфер попадёт только код.")
+        .lost_focus()
+        && ui.input(|i| i.key_pressed(Key::Enter))
+}
+
+pub(super) fn heading(ui: &mut Ui, title: &str) {
+    if !title.is_empty() {
+        let font = fonts::note(ui.ctx(), 22., true);
+        ui.add(
+            Label::new(RichText::new(title).font(font))
+                .selectable(false)
+                .wrap(),
+        );
+        ui.add_space(4.);
+    }
+}
+
 // A shortcut for editing the tag field. It never changes the note body, and
 // its selection is derived from the tags even before the first save.
 pub(super) fn tag_menu(ui: &mut Ui, buffer: &mut String) -> bool {

@@ -4,7 +4,7 @@ use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} МБ", bytes as f64 / 1048576.)
     } else if bytes >= 1024 {
@@ -14,7 +14,18 @@ fn size(bytes: u64) -> String {
     }
 }
 
-fn reveal(path: &Path) -> std::io::Result<()> {
+#[cfg(windows)]
+pub(super) fn save_copy(file: &Attachment) -> std::io::Result<()> {
+    let Some(path) = rfd::FileDialog::new().set_file_name(&file.name).save_file() else {
+        return Ok(());
+    };
+    if path.exists() && path.canonicalize()? == file.path.canonicalize()? {
+        return Err(std::io::Error::other("Выберите другое место для копии"));
+    }
+    std::fs::copy(&file.path, path).map(|_| ())
+}
+
+pub(super) fn reveal(path: &Path) -> std::io::Result<()> {
     // Reveal the containing folder, never execute a saved attachment.
     #[cfg(windows)]
     std::process::Command::new("explorer.exe")
@@ -30,6 +41,7 @@ fn reveal(path: &Path) -> std::io::Result<()> {
 
 pub(super) enum Action {
     View,
+    Rename,
     Width(Option<u8>),
 }
 
@@ -49,25 +61,40 @@ pub(super) fn hint(name: &str) -> String {
     }
 }
 
-pub(super) fn drag(_response: &Response, _path: &Path) {
+pub(super) fn drag(_response: &Response, _file: &Attachment) {
     #[cfg(windows)]
     if _response.drag_started_by(PointerButton::Primary) {
         _response
             .ctx
-            .data_mut(|d| d.insert_temp(Id::new("drag-out"), _path.to_owned()));
+            .data_mut(|d| d.insert_temp(Id::new("drag-out"), Some(_file.clone())));
     }
 }
 
 #[cfg(windows)]
 pub(crate) fn finish_drag(app: &mut App, ctx: &Context) {
     // OLE runs a nested native message loop. Never enter it with an egui lock held.
-    let path = ctx.data_mut(|d| d.remove_temp::<PathBuf>(Id::new("drag-out")));
-    if let Some(path) = path {
+    let file = ctx.data_mut(|d| {
+        d.remove_temp::<Option<Attachment>>(Id::new("drag-out"))
+            .flatten()
+    });
+    if let Some(file) = file {
         ctx.stop_dragging();
+        let export = match crate::file_export::Export::prepare(&[file]) {
+            Ok(export) => export,
+            Err(err) => {
+                app.error(err);
+                return;
+            }
+        };
+        let path = export.paths[0].clone();
         if let Err(err) = crate::desktop::drag_file(&path) {
             app.error(err);
         }
-        ctx.data_mut(|d| d.insert_temp(Id::new("last-drag"), (path, Instant::now())));
+        // The shell or destination may read the drop after DoDragDrop returns.
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new("last-drag"), (path, Instant::now()));
+            d.insert_temp(Id::new("drag-files"), std::sync::Arc::new(export));
+        });
         ctx.request_repaint();
     }
 }
@@ -133,7 +160,7 @@ fn image(
             }
         }
     }
-    drag(&response, &file.path);
+    drag(&response, file);
     if response.clicked() {
         return Some(Action::View);
     }
@@ -234,7 +261,10 @@ pub(super) fn show(
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
-            let buttons = 1 + usize::from(cfg!(windows)) + usize::from(photo && editable);
+            let buttons = 1
+                + usize::from(cfg!(windows))
+                + usize::from(photo && editable)
+                + usize::from(editable);
             let room = ui.available_width() - buttons as f32 * 36.;
             let with_size = room > 205.;
             let width = (room - if with_size { 80. } else { 0. }).max(8.);
@@ -262,7 +292,7 @@ pub(super) fn show(
                     fg,
                 );
             }
-            drag(&response, &file.path);
+            drag(&response, file);
             if photo && response.clicked() {
                 action = Some(Action::View);
             }
@@ -279,14 +309,15 @@ pub(super) fn show(
                 #[cfg(windows)]
                 if tool(ui, icon::ARROW_LINE_DOWN, "Сохранить копию как…", c.muted).clicked()
                 {
-                    if let Some(path) = rfd::FileDialog::new().set_file_name(&file.name).save_file()
-                    {
-                        result = std::fs::copy(&file.path, path).map(|_| ());
-                    }
+                    result = save_copy(file);
                 }
                 if tool(ui, icon::FOLDER_OPEN, "Показать в папке", c.muted).clicked()
                 {
                     result = reveal(&file.path);
+                }
+                if editable && tool(ui, icon::PENCIL, "Переименовать файл", c.muted).clicked()
+                {
+                    action = Some(Action::Rename);
                 }
                 if photo && editable {
                     if let Some(resize) = size_menu(ui, file, c) {

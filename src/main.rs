@@ -5,6 +5,8 @@ mod app;
 mod capture;
 #[cfg(windows)]
 mod desktop;
+#[cfg(any(windows, test))]
+mod file_export;
 #[cfg(windows)]
 mod ocr;
 #[cfg(windows)]

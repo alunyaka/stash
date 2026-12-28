@@ -1,0 +1,583 @@
+//! Attachment browser. A single note can contribute several independently named files.
+use super::*;
+use crate::store::GalleryItem;
+
+const PAGE: usize = 100;
+
+pub(crate) struct Files {
+    pub archive: bool,
+    pub query: String,
+    pub format: Option<String>,
+    pub formats: Vec<(String, usize)>,
+    pub items: Vec<GalleryItem>,
+    pub dirty: bool,
+    pub limit: usize,
+    pub more: bool,
+}
+
+impl Default for Files {
+    fn default() -> Self {
+        Self {
+            archive: false,
+            query: String::new(),
+            format: None,
+            formats: Vec::new(),
+            items: Vec::new(),
+            dirty: true,
+            limit: PAGE,
+            more: false,
+        }
+    }
+}
+
+impl Files {
+    fn refresh_formats(&mut self, db: &crate::store::Store) -> anyhow::Result<()> {
+        self.formats = db.file_formats(self.archive)?;
+        // A change of shelf, or removal of the last file of a kind, must not
+        // leave a stale, invisible filter on the remaining files.
+        if let Some(selected) = &self.format {
+            if !self.formats.iter().any(|(name, _)| name == selected) {
+                self.format = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_items(&mut self, db: &crate::store::Store) -> anyhow::Result<()> {
+        self.items = db.file_library(
+            &self.query,
+            self.archive,
+            self.format.as_deref(),
+            self.limit + 1,
+        )?;
+        self.more = self.items.len() > self.limit;
+        self.items.truncate(self.limit);
+        Ok(())
+    }
+
+    fn header(&mut self, ui: &mut Ui, focus: &mut bool, c: Palette) -> bool {
+        let mut reset = *focus && self.items.is_empty();
+        ui.horizontal(|ui| {
+            ui.label(bold("Файлы", 24.).color(c.ink));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (title, archive) in [("Архив", true), ("Записи", false)] {
+                    let current = self.archive == archive;
+                    if tab_button(ui, title, current).clicked() && !current {
+                        self.archive = archive;
+                        self.format = None;
+                        self.dirty = true;
+                        reset = true;
+                    }
+                }
+            });
+        });
+        ui.add_space(10.);
+        Frame::new()
+            .fill(c.pale)
+            .corner_radius(11)
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(icon::MAGNIFYING_GLASS)
+                            .size(19.)
+                            .color(c.muted),
+                    );
+                    let search = ui.add_sized(
+                        [ui.available_width() - 32., 23.],
+                        TextEdit::singleline(&mut self.query)
+                            .id(Id::new("files-search"))
+                            .frame(false)
+                            .hint_text("Поиск по имени файла, названию записи и #тегам"),
+                    );
+                    reset |= search.changed();
+                    if !self.query.is_empty()
+                        && small_tool(ui, icon::X, "Очистить поиск", c.muted).clicked()
+                    {
+                        self.query.clear();
+                        *focus = true;
+                        reset = true;
+                    }
+                    if std::mem::take(focus) {
+                        search.request_focus();
+                    }
+                });
+            });
+        reset
+    }
+
+    fn filters(&mut self, ui: &mut Ui) -> bool {
+        if self.formats.is_empty() {
+            return false;
+        }
+        let total = self.formats.iter().map(|(_, n)| n).sum::<usize>();
+        let mut changed = false;
+        // Limit the strip to two lines even in a library with many formats.
+        ScrollArea::vertical()
+            .id_salt(("file-formats", self.archive))
+            .max_height(72.)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(3., 3.);
+                ui.horizontal_wrapped(|ui| {
+                    // Put the buttons directly in the wrapping layout; a separate
+                    // Ui scope per button cannot wrap to the next row as a unit.
+                    let c = palette(ui.ctx());
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                    ui.visuals_mut().selection.bg_fill = c.selected;
+                    let chip = |ui: &mut Ui, label: String, active: bool| {
+                        let ink = if active { c.accent } else { c.ink };
+                        ui.add(
+                            Button::new(RichText::new(label).color(ink).size(14.))
+                                .min_size(vec2(0., 32.))
+                                .wrap_mode(TextWrapMode::Extend)
+                                .selected(active)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(9),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                    };
+                    if chip(ui, format!("Все  {total}"), self.format.is_none()).clicked() {
+                        changed = self.format.take().is_some();
+                    }
+                    for (name, count) in &self.formats {
+                        let label = if name.is_empty() {
+                            "Без расширения"
+                        } else {
+                            name.as_str()
+                        };
+                        let active = self.format.as_ref() == Some(name);
+                        let mut short: String = label.chars().take(18).collect();
+                        if short.len() < label.len() {
+                            short.push('…');
+                        }
+                        if chip(ui, format!("{short}  {count}"), active)
+                            .on_hover_text(label)
+                            .clicked()
+                            && !active
+                        {
+                            self.format = Some(name.clone());
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        changed
+    }
+
+    fn empty(&self, ui: &mut Ui, c: Palette) {
+        let (title, hint) = if !self.query.trim().is_empty() {
+            ("Файлы не найдены", "Попробуйте другой запрос или формат")
+        } else if self.archive {
+            (
+                "В архиве нет файлов",
+                "Здесь появятся вложения из архивных записей",
+            )
+        } else {
+            (
+                "Пока нет файлов",
+                "Добавьте файл или снимок экрана в запись",
+            )
+        };
+        ui.add_space(ui.available_height() * 0.25);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(icon::FILES).size(46.).color(c.muted));
+            ui.label(bold(title, 18.).color(c.ink));
+            ui.label(small(hint).color(c.muted));
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Rename,
+    Parent,
+    Reveal,
+    Image,
+    #[cfg(windows)]
+    Save,
+}
+
+impl Action {
+    fn apply(self, app: &mut App, ctx: &Context, index: usize) {
+        let item = &app.file_browser.items[index];
+        match self {
+            Self::Rename => {
+                let file = item.file.clone();
+                app.begin_rename_file(item.entry_id, item.position, &file);
+            }
+            Self::Parent => app.open_parent_note(item.entry_id, app.file_browser.archive),
+            Self::Image => app.viewer = Some(Viewer::new(ctx, vec![item.clone()].into(), 0, false)),
+            Self::Reveal => {
+                if let Err(err) = attachment::reveal(&item.file.path) {
+                    app.error(err);
+                }
+            }
+            #[cfg(windows)]
+            Self::Save => {
+                if let Err(err) = attachment::save_copy(&item.file) {
+                    app.error(err);
+                }
+            }
+        }
+    }
+}
+
+const ACTIONS: &[(Action, &str, &str)] = &[
+    (Action::Rename, icon::PENCIL, "Переименовать"),
+    (Action::Parent, icon::ARROW_UP_RIGHT, "Открыть запись"),
+    (Action::Reveal, icon::FOLDER_OPEN, "Показать в папке"),
+    #[cfg(windows)]
+    (Action::Save, icon::ARROW_LINE_DOWN, "Сохранить копию как…"),
+];
+
+fn glyph(format: &str) -> &'static str {
+    match format {
+        "PDF" => icon::FILE_PDF,
+        "ZIP" | "RAR" | "7Z" | "GZ" | "TAR" => icon::FILE_ARCHIVE,
+        "CSV" => icon::FILE_CSV,
+        "XLS" | "XLSX" => icon::FILE_XLS,
+        "DOC" | "DOCX" => icon::FILE_DOC,
+        "PPT" | "PPTX" => icon::FILE_PPT,
+        "MD" => icon::FILE_MD,
+        "TXT" => icon::FILE_TXT,
+        "PY" => icon::FILE_PY,
+        "SQL" => icon::FILE_SQL,
+        "RS" => icon::FILE_RS,
+        "JS" => icon::FILE_JS,
+        "TS" => icon::FILE_TS,
+        "HTML" => icon::FILE_HTML,
+        "MP3" | "FLAC" | "WAV" | "OGG" => icon::FILE_AUDIO,
+        "MP4" | "AVI" | "MOV" | "MKV" | "WEBM" => icon::FILE_VIDEO,
+        "YAR" | "YARA" | "JSON" | "XML" | "SH" | "PS1" | "GO" => icon::FILE_CODE,
+        _ => icon::FILE_TEXT,
+    }
+}
+
+const HEIGHT: f32 = 68.;
+
+fn row(
+    ui: &mut Ui,
+    item: &GalleryItem,
+    thumbs: &mut Thumbnails,
+    c: Palette,
+) -> (Response, Option<Action>) {
+    let mut action = None;
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+    let file = &item.file;
+    let image = crate::store::is_image(&file.name);
+    let buttons = Rect::from_min_max(
+        pos2(area.right() - 36. * ACTIONS.len() as f32 - 8., area.top()),
+        area.right_bottom() - vec2(8., 0.),
+    );
+    let id = Id::new(("file-row", item.entry_id, item.position));
+    let body = Rect::from_min_max(area.min, buttons.left_bottom());
+    let response = ui.interact(body, id, attachment::file_sense());
+    attachment::drag(&response, file);
+    if response.clicked() {
+        action = Some(if image { Action::Image } else { Action::Parent });
+    }
+    let hover = hover_amount(
+        ui,
+        id,
+        ui.rect_contains_pointer(area) || response.has_focus(),
+    );
+    let p = ui.painter();
+    p.rect_filled(
+        area.shrink2(vec2(0., 2.)),
+        10,
+        theme::mix(c.panel, c.hover, (100. * hover) as u32),
+    );
+    let badge = Rect::from_center_size(area.left_center() + vec2(30., 0.), Vec2::splat(40.));
+    let format = crate::store::file_format(&file.name);
+    if image {
+        list::thumbnail(ui, badge, thumbs.texture(ui.ctx(), &file.path), c);
+    } else {
+        p.rect_filled(badge, 9, c.tint);
+        p.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            glyph(&format),
+            FontId::proportional(25.),
+            c.accent,
+        );
+    }
+    let left = badge.right() + 12.;
+    let right = body.right() - 10.;
+    let line = Rect::from_min_max(pos2(left, area.top() + 10.), pos2(right, area.top() + 34.));
+    list::line(p, line, &file.name, bold_font(15.5), c.ink);
+    let kind = if format.is_empty() {
+        "Без расширения"
+    } else {
+        &format
+    };
+    let mut meta = format!(
+        "{}   ·   {}   ·   {}",
+        kind,
+        attachment::size(file.size),
+        list::date(item.created_at)
+    );
+    if !item.title.is_empty() {
+        meta.push_str(&format!("     {}  {}", icon::NOTE, item.title));
+    }
+    list::line(
+        p,
+        line.translate(vec2(0., 22.)),
+        &meta,
+        FontId::proportional(13.),
+        c.muted,
+    );
+    p.hline(
+        left..=area.right() - 10.,
+        area.bottom(),
+        Stroke::new(1_f32, c.line),
+    );
+    let response = response
+        .on_hover_cursor(if image {
+            CursorIcon::ZoomIn
+        } else {
+            CursorIcon::PointingHand
+        })
+        .on_hover_text(attachment::hint(&file.name));
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(buttons)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            for &(choice, glyph, label) in ACTIONS {
+                if tool(ui, glyph, label, c.muted).clicked() {
+                    action = Some(choice);
+                }
+            }
+        },
+    );
+    (response, action)
+}
+
+fn menu_items(manager: &mut menu::MenuRootManager, response: &Response) -> Option<Action> {
+    let mut action = None;
+    menu::MenuRoot::context_click_interaction(response, manager);
+    manager.show(response, |ui| {
+        ui.set_min_width(184.);
+        for &(choice, glyph, label) in ACTIONS {
+            if ui
+                .add(Button::new(format!("{glyph}   {label}")).min_size(vec2(184., 32.)))
+                .clicked()
+            {
+                action = Some(choice);
+                ui.close_menu();
+            }
+        }
+    });
+    action
+}
+
+pub(super) fn board(app: &mut App, ctx: &Context) {
+    let c = palette(ctx);
+    let mut menu_shown = false;
+    let mut action = None;
+    CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(c.panel)
+                .inner_margin(Margin::symmetric(24, 18)),
+        )
+        .show(ctx, |ui| {
+            if app.moving() {
+                return;
+            }
+            let files = &mut app.file_browser;
+            let mut reset = files.header(ui, &mut app.focus, c);
+            let dirty = std::mem::take(&mut files.dirty);
+            if dirty {
+                let result = files.refresh_formats(&app.db.lock().unwrap());
+                if let Err(err) = result {
+                    files.formats.clear();
+                    files.items.clear();
+                    files.more = false;
+                    app.error(err);
+                    return;
+                }
+            }
+            reset |= files.filters(ui);
+            if reset {
+                files.limit = PAGE;
+            }
+            if dirty || reset || (files.more && files.items.len() < files.limit) {
+                let result = files.refresh_items(&app.db.lock().unwrap());
+                if let Err(err) = result {
+                    files.items.clear();
+                    files.more = false;
+                    app.error(err);
+                    return;
+                }
+            }
+            if files.items.is_empty() {
+                files.empty(ui, c);
+                return;
+            }
+            let mut area = ScrollArea::vertical()
+                .id_salt("file-library")
+                .auto_shrink([false, false]);
+            if reset {
+                area = area.vertical_scroll_offset(0.);
+            }
+            ui.spacing_mut().item_spacing.y = 0.;
+            area.show_rows(ui, HEIGHT, files.items.len(), |ui, range| {
+                if range.end == files.items.len() && files.more {
+                    files.limit += PAGE;
+                    ctx.request_repaint();
+                }
+                for i in range {
+                    let (response, mut selected) = row(ui, &files.items[i], &mut app.thumbnails, c);
+                    if response.secondary_clicked()
+                        || app.note_menu.as_ref().is_some_and(|m| m.id == response.id)
+                    {
+                        selected = menu_items(&mut app.note_menu, &response).or(selected);
+                        menu_shown |= app.note_menu.is_some();
+                    }
+                    if let Some(choice) = selected {
+                        action = Some((choice, i));
+                    }
+                }
+            });
+        });
+    if !menu_shown {
+        app.note_menu.take();
+    }
+    if let Some((choice, index)) = action {
+        choice.apply(app, ctx, index);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_strip_scrolls_without_moving_the_file_list() {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut files = Files {
+            formats: (0..40).map(|i| (format!("TYPE{i}"), 1)).collect(),
+            ..Default::default()
+        };
+        let mut frame = |events| {
+            let mut list_top = 0.;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560., 400.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        files.filters(ui);
+                        list_top = ui.cursor().top();
+                    });
+                },
+            );
+            let last = output.shapes.iter().find_map(|item| match &item.shape {
+                Shape::Text(t) if t.galley.text() == "TYPE39  1" => {
+                    let pos = t.pos + t.galley.size() * 0.5;
+                    item.clip_rect.contains(pos).then_some(pos)
+                }
+                _ => None,
+            });
+            (list_top, last)
+        };
+        let (top, last) = frame(vec![]);
+        assert!(top <= 90. && last.is_none());
+        let (_, last) = frame(vec![
+            Event::PointerMoved(pos2(100., 30.)),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -1000.),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let mut last = last;
+        for _ in 0..16 {
+            let (new_top, visible) = frame(vec![]);
+            assert_eq!(new_top, top);
+            last = last.or(visible);
+        }
+        let pos = last.expect("last format visible after scrolling");
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        assert_eq!(files.format.as_deref(), Some("TYPE39"));
+    }
+
+    #[test]
+    fn rename_tool_targets_only_its_row_at_minimum_width() {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let file = crate::store::Attachment {
+            name: "очень длинное имя файла ".repeat(20) + ".log",
+            path: Default::default(),
+            size: 512,
+            width_pct: None,
+        };
+        let mut thumbs = Thumbnails::default();
+        let mut frame = |events| {
+            let mut target = Pos2::ZERO;
+            let mut action = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(560., 400.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        let mut prev: Option<Rect> = None;
+                        for position in 0..3 {
+                            let item = GalleryItem {
+                                entry_id: 1,
+                                position,
+                                file: file.clone(),
+                                created_at: 0,
+                                title: "Запись".to_owned(),
+                            };
+                            let (r, choice) = row(ui, &item, &mut thumbs, palette(ctx));
+                            if let Some(rect) = prev {
+                                assert_eq!(r.rect.top() - rect.top(), HEIGHT);
+                            }
+                            prev = Some(r.rect);
+                            if position == 1 {
+                                target = r.rect.right_center() + vec2(16., 0.);
+                            }
+                            if let Some(choice) = choice {
+                                action = Some((position, choice));
+                            }
+                        }
+                    });
+                },
+            );
+            (target, action)
+        };
+        let (pos, _) = frame(vec![]);
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), click(true)]);
+        let (_, action) = frame(vec![click(false)]);
+        assert!(matches!(action, Some((1, Action::Rename))));
+    }
+}

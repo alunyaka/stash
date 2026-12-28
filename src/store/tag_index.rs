@@ -57,8 +57,9 @@ impl TagIndex {
             super::reminders::transfer_claim(tx, id, body)?;
         }
         let n = tx.execute(
-            "UPDATE content SET body=?,tags=?,tag_keys=? WHERE rowid=?",
-            params![body, self.labels, self.keys, id],
+            "UPDATE content SET body=?,tags=?,tag_keys=?,
+                snippet_title=CASE WHEN ? IS NULL THEN '' ELSE snippet_title END WHERE rowid=?",
+            params![body, self.labels, self.keys, self.syntax, id],
         )?;
         ensure!(n == 1, "Запись не найдена");
         Ok(())

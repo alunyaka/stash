@@ -52,7 +52,7 @@ impl Store {
     pub fn gallery(&self, query: &str, archive: bool, limit: usize) -> Result<Vec<GalleryItem>> {
         let mut sql = format!(
             "SELECT f.entry_id,f.position,e.folder,f.name,f.size,e.created_at,
-                    substr(c.body,1,160),l.width_pct
+                    substr(coalesce(nullif(c.snippet_title,''),c.body),1,160),l.width_pct
              FROM files f JOIN entries e ON e.id=f.entry_id JOIN content c ON c.rowid=e.id
              LEFT JOIN shelves s ON s.entry_id=e.id
              LEFT JOIN image_layout l ON l.entry_id=f.entry_id AND l.position=f.position

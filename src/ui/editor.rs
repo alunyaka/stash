@@ -183,7 +183,22 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 } else {
                     task_input::suggest(&draft.body, now)
                 };
-                let reserve = if suggestion.is_some() { 36. } else { 0. };
+                let reserve = if snippet.is_some() {
+                    let top = ui.cursor().top();
+                    app.focus |= note_syntax::title_field(
+                        ui,
+                        Id::new(if editing { "edit-title" } else { "draft_title" }),
+                        &mut draft.snippet_title,
+                        ui.available_width(),
+                        false,
+                    );
+                    ui.separator();
+                    ui.cursor().top() - top
+                } else if suggestion.is_some() {
+                    36.
+                } else {
+                    0.
+                };
                 let text_height = (height - files_height - reserve - 96.).max(60.);
                 ScrollArea::vertical()
                     .id_salt(("text", editing))
@@ -687,6 +702,9 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                 ui.add_space(6.);
                             }
                         }
+                        if !app.raw_view {
+                            note_syntax::heading(ui, &entry.snippet_title);
+                        }
                         if !entry.body.is_empty() {
                             if app.raw_view {
                                 ui.add(
@@ -787,6 +805,10 @@ pub fn detail(app: &mut App, ctx: &Context) {
         match action {
             attachment::Action::View => app.viewer = Viewer::note(ctx, entry, i),
             attachment::Action::Width(width) => app.resize_image(i, width),
+            attachment::Action::Rename => {
+                let file = entry.files[i].clone();
+                app.begin_rename_file(entry.id, i, &file);
+            }
         }
     }
     if let Some(err) = error {

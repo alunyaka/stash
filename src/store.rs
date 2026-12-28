@@ -1,6 +1,8 @@
 //! Local SQLite store. External files are imported only on explicit saves.
 
+mod file_library;
 mod gallery;
+pub use file_library::{file_format, valid_file_name};
 mod note_syntax;
 pub use crate::snippets::SYNTAXES;
 mod pins;
@@ -42,6 +44,7 @@ pub enum Incoming {
 
 #[derive(Default, Clone)]
 pub struct Draft {
+    pub snippet_title: String,
     pub body: String,
     pub tags: Vec<String>,
     pub starred: bool,
@@ -73,6 +76,8 @@ pub struct Attachment {
 
 #[derive(Clone, Debug)]
 pub struct Entry {
+    /// Optional, searchable display text. Never part of the clipboard source.
+    pub snippet_title: String,
     pub id: i64,
     /// Derived from the snippet tag. Also cached in entries for task queries.
     pub syntax: Option<String>,
@@ -114,6 +119,7 @@ impl Filter {
 pub struct Catalog {
     pub count: usize,
     pub images: usize,
+    pub files: usize,
     pub starred: usize,
     pub untagged: usize,
     pub archived: usize,
@@ -174,7 +180,7 @@ impl Store {
                 PRIMARY KEY(entry_id, position)
              );
              CREATE VIRTUAL TABLE IF NOT EXISTS content USING fts5(
-                body, tags, file_text, tag_keys UNINDEXED, tokenize='unicode61'
+                body, tags, file_text, tag_keys UNINDEXED, snippet_title, tokenize='unicode61'
              );
              CREATE TABLE IF NOT EXISTS pending_removal (folder TEXT PRIMARY KEY NOT NULL);",
         )?;
@@ -206,6 +212,7 @@ impl Store {
         )
         .context("Файл не содержит базу данных Stash")?;
         note_syntax::upgrade(&db)?;
+        note_syntax::upgrade_titles(&mut db)?;
         tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
         shelves::init(&db)?;
         recognition::init(&db)?;
@@ -260,6 +267,15 @@ impl Store {
             staged.folder()
         };
         let tags = TagIndex::new(&draft.body, &draft.tags);
+        let title = if tags.syntax.is_some() {
+            draft.snippet_title.trim()
+        } else {
+            ""
+        };
+        ensure!(
+            !title.contains(['\r', '\n', '\0']),
+            "Название должно занимать одну строку"
+        );
         let tx = self.db.transaction()?;
         let id = if let Some(id) = id {
             // Refuse to replace a folder if another writer changed it during staging.
@@ -273,8 +289,8 @@ impl Store {
             }
             let file_text = (!unchanged).then_some(&staged.file_text);
             let n = tx.execute(
-                "UPDATE content SET body=?,tags=?,tag_keys=?,file_text=coalesce(?,file_text) WHERE rowid=?",
-                params![draft.body, tags.labels, tags.keys, file_text, id],
+                "UPDATE content SET body=?,tags=?,tag_keys=?,file_text=coalesce(?,file_text),snippet_title=? WHERE rowid=?",
+                params![draft.body, tags.labels, tags.keys, file_text, title, id],
             )?;
             ensure!(n == 1, "Не удалось обновить содержимое записи");
             tag_icons::reconcile(&tx, None)?;
@@ -292,8 +308,8 @@ impl Store {
             )?;
             let id = tx.last_insert_rowid();
             tx.execute(
-                "INSERT INTO content(rowid,body,tags,file_text,tag_keys) VALUES (?,?,?,?,?)",
-                params![id, draft.body, tags.labels, staged.file_text, tags.keys],
+                "INSERT INTO content(rowid,body,tags,file_text,tag_keys,snippet_title) VALUES (?,?,?,?,?,?)",
+                params![id, draft.body, tags.labels, staged.file_text, tags.keys, title],
             )?;
             id
         };
@@ -378,7 +394,7 @@ impl Store {
         let mut sql = String::from(
             "WITH matches AS NOT MATERIALIZED (
              SELECT e.id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count,
-                    s.trashed_at,e.syntax
+                    s.trashed_at,e.syntax,coalesce(c.snippet_title,'') AS snippet_title
              FROM entries e JOIN content c ON c.rowid=e.id
              LEFT JOIN shelves s ON s.entry_id=e.id WHERE 1",
         );
@@ -426,7 +442,8 @@ impl Store {
                 created_at: row.get(1)?,
                 trashed_at: row.get(7)?,
                 syntax: row.get(8)?,
-                pinned: row.get::<_, Option<i64>>(9)?.is_some(),
+                snippet_title: row.get(9)?,
+                pinned: row.get::<_, Option<i64>>(10)?.is_some(),
                 starred: row.get(2)?,
                 body: row.get(4)?,
                 manual_tag_count: row.get::<_, Option<usize>>(6)?.unwrap_or(tags.len()),
@@ -452,6 +469,11 @@ impl Store {
         )?;
         let mut catalog = Catalog {
             images: gallery::count(&self.db)?,
+            files: self.db.query_row(
+                "SELECT count(*) FROM files WHERE entry_id NOT IN (SELECT entry_id FROM shelves)",
+                [],
+                |r| r.get(0),
+            )?,
             count,
             starred,
             archived,
@@ -1296,6 +1318,7 @@ mod tests {
             .execute("UPDATE entries SET created_at=123 WHERE id=?", [id])?;
         let path = store.search("", false, 1)?[0].files[0].path.clone();
         let draft = Draft {
+            snippet_title: String::new(),
             body: "Новый".into(),
             tags: vec!["#логи".into()],
             starred: true,

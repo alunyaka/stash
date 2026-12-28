@@ -2,10 +2,14 @@
 pub(crate) mod cleartype;
 mod controls;
 mod editor;
+mod files;
 mod finder;
 mod font_catalog;
 pub(crate) mod fonts;
 mod gallery;
+pub(crate) use files::Files;
+mod file_rename;
+pub(crate) use file_rename::FileRename;
 mod viewer;
 pub(crate) use gallery::Gallery;
 pub(crate) use viewer::Viewer;
@@ -207,6 +211,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     match app.page {
         Page::Tasks => tasks::board(app, ctx),
         Page::Gallery => gallery::board(app, ctx),
+        Page::Files => files::board(app, ctx),
         Page::Compose => editor::compose(app, ctx),
         _ => editor::detail(app, ctx),
     }
@@ -218,6 +223,7 @@ pub fn render(app: &mut App, ctx: &Context) {
         let (title, body, action) = match confirm {
             Confirm::MoveOrMergeTag(plan) => return tag_tree::confirm(app, ctx, plan),
             Confirm::Icon(picker) => return icon_picker::show(app, ctx, picker),
+            Confirm::RenameFile(rename) => return rename.show(app, ctx),
             Confirm::RenameTag { source, name, focus } => return tag_actions::rename(app, ctx, source, name, focus),
             Confirm::DeleteTag(plan) => return tag_actions::delete(app, ctx, plan),
             Confirm::Delete(_, false) => ("Переместить в корзину?", "Записи и вложения можно восстановить в течение 30 дней.", "В корзину"),

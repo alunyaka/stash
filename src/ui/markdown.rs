@@ -99,7 +99,10 @@ fn preview_source(text: &str) -> Cow<'_, str> {
 pub(super) fn entry_summary(entry: &crate::store::Entry) -> (String, String) {
     let body = entry.body.trim_end();
     if entry.syntax.is_some() {
-        return summary_lines(&body[..body.floor_char_boundary(4096)]);
+        return summary_lines(
+            &body[..body.floor_char_boundary(4096)],
+            Some(&entry.snippet_title),
+        );
     }
     let preview = preview_source(&body[..body.floor_char_boundary(4096)]);
     let text = preview.as_ref();
@@ -137,12 +140,19 @@ fn summary(body: &str) -> (String, String) {
             _ => {}
         }
     }
-    summary_lines(&plain)
+    summary_lines(&plain, None)
 }
 
-fn summary_lines(plain: &str) -> (String, String) {
+fn summary_lines(plain: &str, name: Option<&str>) -> (String, String) {
     let mut lines = plain.lines().map(str::trim).filter(|s| !s.is_empty());
-    let title = lines.next().unwrap_or_default().chars().take(128).collect();
+    // With an explicit name the first line of code belongs in the preview.
+    let title = name
+        .filter(|s| !s.is_empty())
+        .or_else(|| lines.next())
+        .unwrap_or_default()
+        .chars()
+        .take(128)
+        .collect();
     let preview = lines
         .flat_map(|s| s.chars().chain([' ']))
         .take(180)

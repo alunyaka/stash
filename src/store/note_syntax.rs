@@ -13,6 +13,30 @@ pub(super) fn upgrade(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// FTS5 doesn't support ADD COLUMN. Replace its table in a single transaction,
+/// retaining rowids, tags, file contents and OCR without re-reading attachments.
+pub(super) fn upgrade_titles(db: &mut Connection) -> Result<()> {
+    if db
+        .prepare("SELECT 1 FROM pragma_table_info('content') WHERE name='snippet_title'")?
+        .exists([])?
+    {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE VIRTUAL TABLE content_with_titles USING fts5(
+             body, tags, file_text, tag_keys UNINDEXED, snippet_title, tokenize='unicode61'
+         );
+         INSERT INTO content_with_titles(rowid,body,tags,file_text,tag_keys,snippet_title)
+             SELECT rowid,body,tags,file_text,tag_keys,'' FROM content;
+         DROP TABLE content;
+         ALTER TABLE content_with_titles RENAME TO content;",
+    )
+    .context("Не удалось обновить поиск по названиям сниппетов")?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn migrate(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? >= 1 {
@@ -240,6 +264,7 @@ mod tests {
         let code = "  #include <stdio.h>\r\n\t#warning\n- [ ] завтра в 10:00 текст\n";
         for lang in ["python", "auto", "text"] {
             let id = db.insert(&Draft {
+                snippet_title: String::new(),
                 body: "legacy".into(),
                 tags: vec!["work".into()],
                 starred: true,
@@ -321,3 +346,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod title_tests;

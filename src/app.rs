@@ -24,11 +24,13 @@ pub enum Page {
     Detail,
     Tasks,
     Gallery,
+    Files,
 }
 
 #[derive(PartialEq, Eq, Clone)]
 pub enum Confirm {
     MoveOrMergeTag(TagMove),
+    RenameFile(ui::FileRename),
     RenameTag {
         source: String,
         name: String,
@@ -65,6 +67,7 @@ impl Edit {
 
     fn dirty(&self) -> bool {
         self.draft.body != self.original.body
+            || self.draft.snippet_title != self.original.snippet_title
             || self.draft.starred != self.original.starred
             || self.tags != self.original.manual_tags().join(" ")
             || self.files_changed()
@@ -72,7 +75,7 @@ impl Edit {
 }
 
 pub struct App {
-    db: Arc<Mutex<Store>>,
+    pub(crate) db: Arc<Mutex<Store>>,
     location: Location,
     root: PathBuf,
     move_job: Option<JoinHandle<anyhow::Result<Option<String>>>>,
@@ -123,6 +126,7 @@ pub struct App {
     pub(crate) icons: ui::TagIcons,
     pub thumbnails: ui::Thumbnails,
     pub(crate) gallery: ui::Gallery,
+    pub(crate) file_browser: ui::Files,
     pub(crate) viewer: Option<ui::Viewer>,
     pub(crate) reader_images: ui::Thumbnails,
     pub edit_tags: bool,
@@ -154,6 +158,7 @@ impl App {
             folded: location.sidebar_sections(),
             panel_widths: location.panel_widths(),
             gallery: ui::Gallery::default(),
+            file_browser: ui::Files::default(),
             viewer: None,
             reader_images: ui::Thumbnails::reader(),
             location,
@@ -263,6 +268,7 @@ impl App {
 
     fn reload_catalog(&mut self) {
         self.gallery.dirty = true;
+        self.file_browser.dirty = true;
         self.finder.invalidate();
         let result = self.db.lock().unwrap().tasks();
         match result {
@@ -378,6 +384,43 @@ impl App {
         }
     }
 
+    pub(crate) fn open_files(&mut self) {
+        if !self.editing() && !self.edit_tags && !self.moving() {
+            self.end_selection();
+            self.file_browser = ui::Files::default();
+            self.navigate(Page::Files);
+        }
+    }
+
+    pub(crate) fn begin_rename_file(
+        &mut self,
+        id: i64,
+        position: usize,
+        file: &crate::store::Attachment,
+    ) {
+        if !self.editing() && !self.moving() && self.confirm.is_none() {
+            self.confirm = Some(Confirm::RenameFile(ui::FileRename::new(id, position, file)));
+        }
+    }
+
+    pub(crate) fn rename_file(
+        &mut self,
+        rename: &ui::FileRename,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.moving() && !self.editing(),
+            "Завершите текущую операцию"
+        );
+        self.db
+            .lock()
+            .unwrap()
+            .rename_file(rename.id, rename.position, &rename.path, name)?;
+        self.changed();
+        self.say("Файл переименован");
+        Ok(())
+    }
+
     pub(crate) fn open_gallery(&mut self) {
         if !self.editing() && !self.edit_tags && !self.moving() {
             self.end_selection();
@@ -441,7 +484,7 @@ impl App {
         if self.editing() {
             return;
         }
-        if !matches!(self.page, Page::Gallery | Page::Tasks)
+        if !matches!(self.page, Page::Gallery | Page::Files | Page::Tasks)
             && self.filter != Filter::Untagged
             && self.query.trim().to_lowercase() == query.to_lowercase()
         {
@@ -525,6 +568,7 @@ impl App {
         if page != Page::Compose
             && self.preset_snippet.take().as_ref() == Some(&self.draft_tags)
             && self.draft.body.is_empty()
+            && self.draft.snippet_title.is_empty()
             && self.draft.files.is_empty()
             && !self.draft.starred
         {
@@ -532,6 +576,9 @@ impl App {
         }
         self.viewer = None;
         self.note_menu.take();
+        if self.page == Page::Files && page != Page::Files {
+            self.file_browser = ui::Files::default();
+        }
         if self.page == Page::Gallery && page != Page::Gallery {
             self.gallery = ui::Gallery::default();
         }
@@ -568,6 +615,7 @@ impl App {
         };
         let draft = Draft {
             body: original.body.clone(),
+            snippet_title: original.snippet_title.clone(),
             starred: original.starred,
             files: original
                 .files
@@ -598,7 +646,7 @@ impl App {
 
     fn finish_edit(&mut self, ctx: &Context) {
         self.edit = None;
-        for field in ["edit-body", "edit-tags"] {
+        for field in ["edit-body", "edit-tags", "edit-title"] {
             egui::text_edit::TextEditState::default().store(ctx, egui::Id::new(field));
         }
         self.errors
@@ -656,6 +704,7 @@ impl App {
 
     pub fn has_draft(&self) -> bool {
         !self.draft.body.is_empty()
+            || !self.draft.snippet_title.is_empty()
             || !self.draft.files.is_empty()
             || !self.draft_tags.is_empty()
             || self.draft.starred
@@ -980,7 +1029,7 @@ impl App {
     }
 
     fn reset_draft(&mut self, ctx: &Context) {
-        for field in ["draft", "draft_tags"] {
+        for field in ["draft", "draft_tags", "draft_title"] {
             // A new draft must never undo into the previous one.
             egui::text_edit::TextEditState::default().store(ctx, egui::Id::new(field));
         }
@@ -1162,7 +1211,7 @@ impl App {
                     Err(err) => self.error(err),
                 }
             }
-            Confirm::Icon(_) => {} // The picker handles its own choices.
+            Confirm::Icon(_) | Confirm::RenameFile(_) => {} // Handled by the dialog.
             Confirm::DeleteTag(plan) => self.apply_tag_change(plan, "Тег удалён"),
             Confirm::Delete(ids, permanent) => {
                 let action = if permanent {
@@ -1488,7 +1537,7 @@ impl App {
             } else if ctrl(Key::F) {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("task-search")));
             }
-        } else if self.page == Page::Gallery {
+        } else if matches!(self.page, Page::Gallery | Page::Files) {
             if ctrl(Key::N) {
                 self.navigate(Page::Compose);
             } else if ctrl(Key::F) {
@@ -1535,6 +1584,7 @@ impl App {
 impl eframe::App for App {
     #[cfg(windows)]
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        crate::file_export::clear();
         if let (Some(renderer), Some(gl)) = (self.cleartype.take(), gl) {
             renderer.destroy(gl);
         }
@@ -1630,6 +1680,8 @@ impl eframe::App for App {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         #[cfg(windows)]
+        crate::file_export::retire_copies(|file| self.draft_paths().any(|path| path == file));
+        #[cfg(windows)]
         self.start_ocr(ctx);
         #[cfg(windows)]
         crate::desktop::editor_window(
@@ -1710,9 +1762,7 @@ pub(crate) fn copy_entry(ctx: &Context, entry: &Entry) -> Result<&'static str, &
     }
     #[cfg(windows)]
     {
-        let files: Vec<_> = entry.files.iter().map(|f| &f.path).collect();
-        arboard::Clipboard::new()
-            .and_then(|mut c| c.set().file_list(&files))
+        crate::file_export::copy_files(&entry.files)
             .map(|()| "Файлы скопированы")
             .map_err(|_| "Не удалось скопировать файлы")
     }

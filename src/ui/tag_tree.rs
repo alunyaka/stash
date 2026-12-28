@@ -327,7 +327,7 @@ fn rows(
             .is_some_and(|next| next.depth > depth);
         let expanded = app.expanded_tags.contains(&path);
         hidden_under = (parent && !expanded).then_some(depth);
-        let selected = app.page != Page::Gallery
+        let selected = !matches!(app.page, Page::Gallery | Page::Files)
             && (app.page == Page::Tasks
                 || (!app.filter.hidden() && app.filter != crate::store::Filter::Untagged))
             && current.strip_prefix('#') == Some(&path);

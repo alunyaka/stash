@@ -228,7 +228,7 @@ fn nav(
 }
 
 fn note_filters(app: &mut App, ui: &mut Ui, level: Level) {
-    let notes = !matches!(app.page, Page::Tasks | Page::Gallery);
+    let notes = !matches!(app.page, Page::Tasks | Page::Gallery | Page::Files);
     for (filter, glyph, title, count) in [
         (Filter::Starred, icon::STAR, "Важные", app.catalog.starred),
         (
@@ -266,14 +266,14 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     let colors = palette(ui.ctx());
     let gap = 1.;
     ui.spacing_mut().item_spacing.y = gap;
-    ui.spacing_mut().interact_size.y = if narrow && ui.available_height() >= 360. {
+    ui.spacing_mut().interact_size.y = if narrow && ui.available_height() >= 395. {
         34.
     } else {
         27.
     };
     sidebar_header(app, ui, narrow, can_expand);
     ui.add_space(4.);
-    let active = !matches!(app.page, Page::Tasks | Page::Gallery)
+    let active = !matches!(app.page, Page::Tasks | Page::Gallery | Page::Files)
         && app.filter == Filter::All
         && !app.query.starts_with('#');
     let notes = nav(
@@ -295,7 +295,8 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
             icon::CODE_BLOCK,
             "Snippets",
             0,
-            !matches!(app.page, Page::Gallery | Page::Tasks) && app.snippet_scope().is_some(),
+            !matches!(app.page, Page::Gallery | Page::Files | Page::Tasks)
+                && app.snippet_scope().is_some(),
             Level::Rail,
         )
         .clicked()
@@ -330,6 +331,18 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     {
         app.open_gallery();
     }
+    if nav(
+        ui,
+        icon::FILES,
+        "Файлы",
+        app.catalog.files,
+        app.page == Page::Files,
+        level,
+    )
+    .clicked()
+    {
+        app.open_files();
+    }
     for (filter, glyph, title, count) in [
         (
             Filter::Archive,
@@ -339,7 +352,8 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         ),
         (Filter::Trash, icon::TRASH, "Корзина", app.catalog.trashed),
     ] {
-        let active = !matches!(app.page, Page::Tasks | Page::Gallery) && app.filter == filter;
+        let active =
+            !matches!(app.page, Page::Tasks | Page::Gallery | Page::Files) && app.filter == filter;
         if nav(ui, glyph, title, count, active, level).clicked() {
             app.select_filter(filter);
         }
@@ -722,7 +736,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                 divider(ui, 0, colors);
             }
         });
-    if matches!(app.page, Page::Tasks | Page::Gallery) {
+    if matches!(app.page, Page::Tasks | Page::Gallery | Page::Files) {
         return;
     }
     if narrow && tag_tree::peek_sidebar(app, ctx, rail) {
@@ -961,7 +975,7 @@ pub(super) fn line(p: &Painter, area: Rect, text: &str, font: FontId, color: Col
     );
 }
 
-fn thumbnail(ui: &Ui, area: Rect, image: Option<TextureHandle>, colors: Palette) {
+pub(super) fn thumbnail(ui: &Ui, area: Rect, image: Option<TextureHandle>, colors: Palette) {
     let p = ui.painter();
     if let Some(image) = image {
         let size = image.size_vec2();
@@ -1052,7 +1066,10 @@ fn row(
     let body = item.body.trim();
     let width = ui.available_width();
     // Size rows without parsing offscreen Markdown or waiting for thumbnail decoding.
-    let compact = body.chars().nth(((width - 66.) / 8.) as usize).is_none() && !body.contains('\n');
+    let compact = body.is_empty()
+        || (item.snippet_title.is_empty()
+            && body.chars().nth(((width - 66.) / 8.) as usize).is_none()
+            && !body.contains('\n'));
     let text_height = if compact { 22. } else { 62. };
     let image_height = if photo.is_none() {
         0.

@@ -30,6 +30,7 @@ struct QuickDraft {
 impl QuickDraft {
     fn has_draft(&self) -> bool {
         !self.draft.body.is_empty()
+            || !self.draft.snippet_title.is_empty()
             || !self.draft.files.is_empty()
             || self.draft.starred
             || !self.tags.is_empty()
@@ -60,6 +61,7 @@ impl QuickDraft {
         };
         let saved = Draft {
             body,
+            snippet_title: self.draft.snippet_title.clone(),
             tags,
             starred: self.draft.starred,
             files: std::mem::take(&mut self.draft.files),
@@ -106,6 +108,12 @@ impl Quick {
         }
     }
 
+    fn reset_fields(ctx: &Context, [body, tags]: [Id; 2]) {
+        for id in [body, tags, body.with("title")] {
+            eframe::egui::text_edit::TextEditState::default().store(ctx, id);
+        }
+    }
+
     #[cfg(any(windows, test))]
     pub fn open(&mut self) {
         self.show(false);
@@ -144,9 +152,7 @@ impl Quick {
             return false;
         }
         self.dismiss(ctx);
-        for id in self.fields() {
-            eframe::egui::text_edit::TextEditState::default().store(ctx, id);
-        }
+        Self::reset_fields(ctx, self.fields());
         true
     }
 
@@ -197,6 +203,7 @@ impl Quick {
         CentralPanel::default()
             .frame(popup_frame(ctx, colors))
             .show(ctx, |ui| {
+                let mut focus_code = false;
                 ui.spacing_mut().item_spacing.y = 6.;
                 ui.horizontal(|ui| {
                     let (badge, _) = ui.allocate_exact_size(vec2(33., 33.), Sense::hover());
@@ -214,16 +221,28 @@ impl Quick {
                         FontId::proportional(21.),
                         colors.accent,
                     );
-                    ui.label(bold(
-                        if as_task {
-                            "Новая задача"
-                        } else if snippet.is_some() {
-                            "Сниппет"
-                        } else {
-                            "Быстрая запись"
-                        },
-                        17.,
-                    ));
+                    if snippet.is_some() && !as_task && !current.confirm_clear {
+                        // Reuse the header so even with attachments the small
+                        // popup keeps the same amount of room for the source.
+                        focus_code = note_syntax::title_field(
+                            ui,
+                            body_id.with("title"),
+                            &mut current.draft.snippet_title,
+                            ui.available_width() - 140.,
+                            true,
+                        );
+                    } else {
+                        ui.label(bold(
+                            if as_task {
+                                "Новая задача"
+                            } else if snippet.is_some() {
+                                "Сниппет"
+                            } else {
+                                "Быстрая запись"
+                            },
+                            17.,
+                        ));
+                    }
                     if !current.confirm_clear && !as_task && snippet.is_none() {
                         let now = chrono::Local::now().naive_local();
                         if let Some(suggestion) = task_input::suggest(&current.draft.body, now) {
@@ -255,10 +274,7 @@ impl Quick {
                             }
                             if compact_danger(ui, "Очистить").clicked() {
                                 *current = QuickDraft::default();
-                                for id in [body_id, tags_id] {
-                                    eframe::egui::text_edit::TextEditState::default()
-                                        .store(ctx, id);
-                                }
+                                Self::reset_fields(ctx, [body_id, tags_id]);
                                 ctx.memory_mut(|m| m.request_focus(body_id));
                             }
                         } else {
@@ -315,6 +331,9 @@ impl Quick {
                                 },
                             )
                         };
+                        if focus_code {
+                            response.request_focus();
+                        }
                         if response.changed() {
                             current.error = None;
                             if current.draft.body.is_empty() {
@@ -562,6 +581,63 @@ mod tests {
                 .all(|part| part.format.font_id == expected));
             assert_eq!(quick.note.draft.body, text);
         }
+    }
+
+    #[test]
+    fn named_snippet_separates_title_paste_focus_and_code_in_quick_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        quick.note.tags = "snippets/python".into();
+        let [body, _] = quick.fields();
+        let title = body.with("title");
+        let enter = |modifiers| Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        quick_frame(&ctx, &mut quick, &mut store, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(body)));
+        ctx.memory_mut(|m| m.request_focus(title));
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut store,
+            vec![
+                Event::Paste("Формат\r\nдаты".into()),
+                enter(Modifiers::NONE),
+            ],
+        );
+        assert_eq!(quick.note.draft.snippet_title, "Формат даты");
+        assert!(quick.note.draft.body.is_empty());
+        assert!(ctx.memory(|m| m.has_focus(body)));
+        let code = "  print(today)\n";
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut store,
+            vec![Event::Paste(code.into())],
+        );
+        quick.dismiss(&ctx);
+        quick.open();
+        quick_frame(&ctx, &mut quick, &mut store, vec![]);
+        ctx.memory_mut(|m| m.request_focus(title));
+        quick_frame(&ctx, &mut quick, &mut store, vec![enter(Modifiers::CTRL)]);
+        assert!(!quick.visible && !quick.has_draft());
+        let entry = store.search("формат", false, 1).unwrap().remove(0);
+        assert_eq!(entry.snippet_title, "Формат даты");
+        assert_eq!(entry.body, code);
+        assert_eq!(entry.tags, ["snippets/python"]);
+        assert!(TextEdit::load_state(&ctx, title)
+            .unwrap()
+            .cursor
+            .char_range()
+            .is_none());
     }
 
     #[test]

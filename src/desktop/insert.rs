@@ -111,14 +111,13 @@ impl PasteRequest {
         // egui's copy_text is deferred until the end of the frame. Write
         // synchronously here so Ctrl+V cannot use the old clipboard.
         let before = sequence();
-        let mut clipboard = arboard::Clipboard::new().map_err(|_| FAILED)?;
         if entry.body.is_empty() {
-            let paths: Vec<_> = entry.files.iter().map(|file| &file.path).collect();
-            clipboard.set().file_list(&paths).map_err(|_| FAILED)?;
+            crate::file_export::copy_files(&entry.files).map_err(|_| FAILED)?;
         } else {
-            clipboard.set_text(entry.body.clone()).map_err(|_| FAILED)?;
+            arboard::Clipboard::new()
+                .and_then(|mut c| c.set_text(entry.body.clone()))
+                .map_err(|_| FAILED)?;
         }
-        drop(clipboard);
         let sequence = sequence();
         let target = popup.and_then(|window| window.paste_target).ok_or(MANUAL)?;
         if before == 0

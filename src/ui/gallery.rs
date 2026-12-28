@@ -139,7 +139,7 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                             let image = Rect::from_min_size(rect.min, vec2(tile_w, tile_h));
                             let id = Id::new(("tile", &item.file.path));
                             let response = ui.interact(image, id, attachment::file_sense());
-                            attachment::drag(&response, &item.file.path);
+                            attachment::drag(&response, &item.file);
                             if response.clicked() {
                                 app.viewer =
                                     Some(Viewer::new(ctx, app.gallery.items.clone(), n, true));

@@ -497,6 +497,7 @@ impl Finder {
                         ui.label(small(format!("{} из {}", self.selected + 1, self.len())));
                     });
                 });
+                note_syntax::heading(ui, &entry.snippet_title);
                 if !entry.body.is_empty() {
                     // Empty task handles keep the preview read-only.
                     let end = entry.body.floor_char_boundary(16 * 1024);
@@ -560,7 +561,9 @@ impl Finder {
                 meta += &format!("    #{tag}");
             }
             (
-                if entry.files.is_empty() {
+                if entry.syntax.is_some() {
+                    icon::CODE
+                } else if entry.files.is_empty() {
                     icon::NOTE
                 } else {
                     icon::FILE_TEXT
@@ -682,6 +685,74 @@ mod tests {
         assert_eq!(finder.results[0].id, id);
         finder.dismiss(&ctx);
         assert!(!finder.visible() && finder.query.is_empty() && finder.len() == 0);
+    }
+
+    #[test]
+    fn named_snippets_show_their_name_but_copy_only_the_original_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path()).unwrap();
+        let title = "Пример приветствия";
+        let code = "  rule Hello {\n    condition: true\n}\n";
+        db.insert(&Draft {
+            snippet_title: title.into(),
+            tags: vec!["snippets/yara".into()],
+            body: code.into(),
+            ..Draft::default()
+        })
+        .unwrap();
+        let mut finder = Finder {
+            visible: true,
+            query: "привет".into(),
+            ..Default::default()
+        };
+        finder.update_results(&db, &[]);
+        let result = &mut finder.results[0];
+        assert_eq!(
+            markdown::entry_summary(result),
+            (title.into(), "rule Hello { condition: true }".into())
+        );
+        let saved = std::mem::take(&mut result.snippet_title);
+        assert_eq!(
+            markdown::entry_summary(result),
+            ("rule Hello {".into(), "condition: true }".into())
+        );
+        result.snippet_title = saved;
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut thumbs = Thumbnails::default();
+        let mut draw = |finder: &mut Finder, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 410.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                finder.draw(ctx, &db, &[], &mut thumbs, false);
+            })
+        };
+        for preview in [false, true] {
+            finder.preview = preview;
+            let output = draw(&mut finder, vec![]);
+            assert!(output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(label) if label.galley.text() == title)));
+        }
+        let copied = draw(
+            &mut finder,
+            vec![Event::Key {
+                key: Key::Enter,
+                modifiers: Modifiers::CTRL,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+            }],
+        );
+        assert!(copied
+            .platform_output
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, OutputCommand::CopyText(text) if text == code)));
     }
 
     #[test]

@@ -115,12 +115,12 @@ fn validate_folders(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn real_dir(path: &Path) -> Result<bool> {
+pub(super) fn real_dir(path: &Path) -> Result<bool> {
     let meta = fs::symlink_metadata(path)?;
     Ok(meta.is_dir() && !is_link(&meta))
 }
 
-fn regular_file(path: &Path) -> Result<bool> {
+pub(super) fn regular_file(path: &Path) -> Result<bool> {
     let meta = fs::symlink_metadata(path)?;
     Ok(meta.is_file() && !is_link(&meta))
 }
@@ -243,6 +243,7 @@ mod tests {
         let log = dir.join("Сервер.log");
         fs::write(&log, "connection timeout")?;
         db.insert(&Draft {
+            snippet_title: String::new(),
             body: "# Заметка #Проект/Тест".into(),
             tags: vec!["Код".into()],
             starred: true,

@@ -592,7 +592,7 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
 }
 
 // Sidebar coordinates shared by the drag and context-menu scenarios.
-const FIRST_TAG_Y: f32 = 312.;
+const FIRST_TAG_Y: f32 = 340.;
 const SECOND_TAG_Y: f32 = FIRST_TAG_Y + 28.;
 
 fn insert_note(s: &mut Session, body: &str, tags: Vec<String>) {
@@ -2415,4 +2415,104 @@ fn snippet_language_drop_replaces_language_and_keeps_the_open_draft() {
     s.key(CTRL, Key::N);
     assert_eq!(s.app.draft.body, "текст черновика");
     assert_eq!(s.app.draft_tags, "другое");
+}
+
+#[test]
+fn title_input_edits_searches_and_copies_only_the_original_snippet() {
+    let mut s = Session::new();
+    s.app.toggle_tag("#snippets/python".into());
+    s.key(CTRL, Key::N);
+    let body = "  #hello\nprint('Привет')\n\n";
+    s.event(Event::Paste(body.into()));
+    let title = widget_pos(&s, "draft_title");
+    click(&mut s, title, egui::PointerButton::Primary);
+    s.event(Event::Paste("Пример приветствия".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.ctx.memory(|m| m.has_focus(egui::Id::new("draft"))));
+    s.key(CTRL, Key::Enter);
+    assert_eq!(s.app.rows[0].snippet_title, "Пример приветствия");
+    assert_eq!(s.app.rows[0].body, body);
+    assert!(!s.app.has_draft());
+    s.key(CTRL, Key::E);
+    let title = widget_pos(&s, "edit-title");
+    click(&mut s, title, egui::PointerButton::Primary);
+    s.key(CTRL, Key::A);
+    s.event(Event::Text("Приветствие клиента".into()));
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.confirm == Some(Confirm::DiscardEdit));
+    s.key(Modifiers::NONE, Key::Escape);
+    s.key(CTRL, Key::Enter);
+    assert_eq!(s.app.rows[0].snippet_title, "Приветствие клиента");
+    let out = s
+        .ctx
+        .run(RawInput::default(), |ctx| s.app.copy_selected(ctx));
+    assert!(out
+        .platform_output
+        .commands
+        .contains(&egui::OutputCommand::CopyText(body.into())));
+    s.app.query = "клиент #snippets".into();
+    s.app.filter_changed();
+    assert_eq!(s.app.rows[0].body, body);
+    s.key(CTRL, Key::E);
+    s.app.active_draft().snippet_title.clear();
+    s.key(CTRL, Key::Enter);
+    assert!(s.app.rows.is_empty());
+    s.app.select_filter(Filter::All);
+    assert_eq!(s.app.rows[0].body, body);
+    assert!(s.app.rows[0].snippet_title.is_empty());
+}
+
+#[test]
+fn file_page_rename_uses_name_without_extension_and_refreshes_library() {
+    let mut s = Session::new();
+    let log = s.dir.path().join("тестовый.LOG");
+    std::fs::write(&log, "server started").unwrap();
+    let id = s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: "Отчёт по сайту".into(),
+            files: vec![Incoming::Png(vec![0]), Incoming::File(log.clone())],
+            ..Default::default()
+        })
+        .unwrap();
+    s.app.changed();
+    finish_sidebar_animation(&mut s);
+    click_label(&mut s, "Файлы");
+    assert!(s.app.page == Page::Files);
+    assert_eq!(s.app.catalog.files, 2);
+    click_label(&mut s, "LOG  1");
+    assert_eq!(s.app.file_browser.items.len(), 1);
+    let row = widget_pos(&s, ("file-row", id, 1usize));
+    click(&mut s, row, egui::PointerButton::Secondary);
+    click_label(&mut s, "Переименовать");
+    for _ in 0..3 {
+        s.frame(RawInput::default());
+    }
+    assert!(matches!(s.app.confirm, Some(Confirm::RenameFile(_))));
+    assert!(s.ctx.memory(|m| m.has_focus(egui::Id::new("file-name"))));
+    s.event(Event::Text("../ошибка".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.confirm.is_some());
+    s.key(CTRL, Key::A);
+    s.event(Event::Text("сводка".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    s.frame(RawInput::default());
+    assert!(s.app.confirm.is_none());
+    assert_eq!(s.app.file_browser.items[0].file.name, "сводка.LOG");
+    assert_eq!(s.app.rows[0].files[1].name, "сводка.LOG");
+    assert_eq!(std::fs::read_to_string(log).unwrap(), "server started");
+    assert_eq!(s.app.catalog.images, 1);
+    s.key(CTRL, Key::F);
+    s.event(Event::Text("тестовый".into()));
+    assert!(s.app.file_browser.items.is_empty());
+    s.key(CTRL, Key::A);
+    s.event(Event::Text("сводка".into()));
+    assert_eq!(s.app.file_browser.items.len(), 1);
+    let row = widget_pos(&s, ("file-row", id, 1usize));
+    click(&mut s, row, egui::PointerButton::Primary);
+    assert!(s.app.page == Page::Detail);
+    assert_eq!(s.app.rows[s.app.selected].id, id);
 }

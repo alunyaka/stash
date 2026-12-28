@@ -1,7 +1,7 @@
 use super::*;
 
 impl App {
-    fn draft_paths(&self) -> impl Iterator<Item = &Path> {
+    pub(super) fn draft_paths(&self) -> impl Iterator<Item = &Path> {
         self.draft
             .files
             .iter()
