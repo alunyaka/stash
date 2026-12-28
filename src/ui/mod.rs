@@ -12,6 +12,7 @@ mod icon_catalog;
 mod icon_picker;
 mod list;
 mod markdown;
+mod note_syntax;
 mod quick;
 mod settings;
 mod suggest;
@@ -19,6 +20,7 @@ mod tag_actions;
 mod tag_icons;
 mod tag_svg;
 mod tag_tree;
+pub(crate) use tag_tree::{tag_rows, TagRow};
 mod task_date;
 pub(crate) mod task_input;
 mod task_repeat;
@@ -235,49 +237,6 @@ pub fn render(app: &mut App, ctx: &Context) {
     viewer::show(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {
         tasks::dialog(app, ctx);
-    }
-    if app.help {
-        // Keep the shortcut list and Close button visible at the 420 pt minimum.
-        let compact = ctx.screen_rect().height() < 520.;
-        let frame = border(colors)
-            .corner_radius(14)
-            .inner_margin(if compact { 12 } else { 20 });
-        let response = Modal::new(Id::new("help")).frame(frame).show(ctx, |ui| {
-            ui.set_width(480.);
-            if compact {
-                ui.spacing_mut().item_spacing.y = 4.;
-            }
-            ui.heading("Горячие клавиши");
-            ui.add_space(6.);
-            Grid::new("shortcuts").spacing([28., if compact { 4. } else { 12. }]).show(ui, |ui| {
-                for cmd in COMMANDS {
-                    let keys = match (app.hotkeys.get(cmd), app.active_keys.get(cmd)) {
-                        (_, Some(key)) => key.to_string(),
-                        (Some(_), None) => "Недоступно".into(),
-                        _ => "Выключено".into(),
-                    };
-                    ui.monospace(keys);
-                    ui.label(cmd.label());
-                    ui.end_row();
-                }
-                for (keys, action) in [
-                    ("Ctrl + N", "Новая запись или задача"),
-                    ("Ctrl + E", "Редактировать запись"),
-                    ("Ctrl + 0", "Настройки"),
-                    ("Ctrl + Enter", "Сохранить"),
-                    ("Ctrl + щелчок", "Поставить или снять отметку"),
-                    ("Shift + щелчок", "Выделить диапазон"),
-                    ("Ctrl + Shift + щелчок", "Добавить диапазон к выбору"),
-                    ("Esc", "Отменить выбор или вернуться назад"),
-                ] { ui.monospace(keys); ui.label(action); ui.end_row(); }
-            });
-            ui.add_space(6.);
-            ui.label(small("Быстрый захват работает в браузерах, Проводнике и Блокноте. В других программах скопируйте данные сами и вставьте в быструю запись."));
-            if primary(ui, "Закрыть").clicked() { app.help = false; }
-        });
-        if response.should_close() {
-            app.help = false;
-        }
     }
     if let Some(confirm) = app.confirm.clone() {
         let (title, body, action) = match confirm {

@@ -121,7 +121,7 @@ impl Language {
 
 // Explicit labels, even "text" or a language we do not know, always take
 // precedence. Inspect only a small prefix of unlabeled code, never note prose.
-pub(super) fn label<'a>(name: &'a str, code: &str) -> &'a str {
+pub(in crate::ui) fn label<'a>(name: &'a str, code: &str) -> &'a str {
     if !name.is_empty() {
         return name;
     }
@@ -417,7 +417,7 @@ fn token(text: &str, lang: Language, palette: &CodeColors) -> (usize, Color32) {
     (c.len_utf8(), palette.ink)
 }
 
-pub(super) fn highlight(name: &str, code: &str, colors: &Palette) -> LayoutJob {
+pub(in crate::ui) fn highlight(name: &str, code: &str, colors: &Palette) -> LayoutJob {
     let format = |color| TextFormat {
         font_id: FontId::monospace(14.),
         line_height: Some(21.),

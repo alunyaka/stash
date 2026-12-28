@@ -1,11 +1,15 @@
 //! Local SQLite store. External files are imported only on explicit saves.
 
 mod gallery;
+mod note_syntax;
+pub use note_syntax::SYNTAXES;
+mod pins;
 mod recognition;
 mod relocation;
 mod shelves;
 
 pub use gallery::{is_image, GalleryItem};
+pub use pins::{can_pin, pin_scope};
 pub use recognition::OcrJob;
 pub use shelves::{ShelfAction, TRASH_LIFETIME};
 mod reminders;
@@ -39,6 +43,7 @@ pub enum Incoming {
 #[derive(Default, Clone)]
 pub struct Draft {
     pub body: String,
+    pub syntax: Option<String>,
     pub tags: Vec<String>,
     pub starred: bool,
     pub files: Vec<Incoming>,
@@ -70,6 +75,9 @@ pub struct Attachment {
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub id: i64,
+    pub syntax: Option<String>,
+    /// Pinned in this particular result set, independent of stars and other scopes.
+    pub pinned: bool,
     pub body: String,
     pub created_at: i64,
     pub trashed_at: Option<i64>,
@@ -114,6 +122,8 @@ pub struct Catalog {
     /// Complete paths in preorder, including implicit ancestors. Counts are
     /// distinct entries in the whole subtree, independent of the current query.
     pub tags: Vec<(String, usize)>,
+    /// Active paths, most recently pinned first. Keep tags in preorder for tree lookups.
+    pub pinned_tags: Vec<String>,
     /// Lowercase full paths, including implicit parent tags. SVGs are loaded separately.
     pub icons: HashMap<String, TagIcon>,
 }
@@ -153,7 +163,8 @@ impl Store {
                 created_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 starred INTEGER NOT NULL,
                 folder TEXT UNIQUE,
-                manual_tag_count INTEGER
+                manual_tag_count INTEGER,
+                syntax TEXT
              );
              CREATE TABLE IF NOT EXISTS files (
                 entry_id INTEGER REFERENCES entries ON DELETE CASCADE,
@@ -171,6 +182,7 @@ impl Store {
         recognition::init(&db)?;
         gallery::init(&db)?;
         tag_icons::init(&db)?;
+        pins::init(&db)?;
         Ok(Self { db, attachments })
     }
 
@@ -192,11 +204,13 @@ impl Store {
              JOIN content c ON e.id=c.rowid JOIN files f ON f.entry_id=e.id LIMIT 0",
         )
         .context("Файл не содержит базу данных Stash")?;
+        note_syntax::upgrade(&db)?;
         tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
         shelves::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
         tag_icons::init(&db)?;
+        pins::init(&db)?;
         let store = Self { db, attachments };
         store.retry_removals()?;
         Ok(store)
@@ -216,6 +230,7 @@ impl Store {
             !draft.body.trim().is_empty() || !draft.files.is_empty(),
             "Пустая запись"
         );
+        note_syntax::validate(draft.syntax.as_deref())?;
         let (previous, originals) = match id {
             Some(id) => {
                 let folder: Option<String> = self
@@ -243,16 +258,18 @@ impl Store {
             staged = StagedFiles::copy(&self.attachments, &draft.files, &originals)?;
             staged.folder()
         };
-        let tags = TagIndex::new(&draft.body, &draft.tags);
+        let tags = TagIndex::for_note(&draft.body, &draft.tags, draft.syntax.is_some());
         let tx = self.db.transaction()?;
         let id = if let Some(id) = id {
             // Refuse to replace a folder if another writer changed it during staging.
             let n = tx.execute(
-                "UPDATE entries SET starred=?,folder=?,manual_tag_count=? WHERE id=? AND folder IS ?",
-                params![draft.starred, folder, tags.manual_count, id, previous],
+                "UPDATE entries SET starred=?,folder=?,manual_tag_count=?,syntax=? WHERE id=? AND folder IS ?",
+                params![draft.starred, folder, tags.manual_count, draft.syntax, id, previous],
             )?;
             ensure!(n == 1, "Запись была удалена или изменена");
-            reminders::transfer_claim(&tx, id, &draft.body)?;
+            if draft.syntax.is_none() {
+                reminders::transfer_claim(&tx, id, &draft.body)?;
+            }
             let file_text = (!unchanged).then_some(&staged.file_text);
             let n = tx.execute(
                 "UPDATE content SET body=?,tags=?,tag_keys=?,file_text=coalesce(?,file_text) WHERE rowid=?",
@@ -269,8 +286,8 @@ impl Store {
             id
         } else {
             tx.execute(
-                "INSERT INTO entries(starred,folder,manual_tag_count) VALUES (?,?,?)",
-                params![draft.starred, folder, tags.manual_count],
+                "INSERT INTO entries(starred,folder,manual_tag_count,syntax) VALUES (?,?,?,?)",
+                params![draft.starred, folder, tags.manual_count, draft.syntax],
             )?;
             let id = tx.last_insert_rowid();
             tx.execute(
@@ -358,18 +375,40 @@ impl Store {
         include_nested: bool,
     ) -> Result<Vec<Entry>> {
         let mut sql = String::from(
-            "SELECT e.id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count,s.trashed_at
+            "WITH matches AS NOT MATERIALIZED (
+             SELECT e.id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count,
+                    s.trashed_at,e.syntax
              FROM entries e JOIN content c ON c.rowid=e.id
              LEFT JOIN shelves s ON s.entry_id=e.id WHERE 1",
         );
-        let mut args = Vec::<Value>::new();
+        let mut args = Vec::new();
         append_search(&mut sql, &mut args, q, filter, include_nested);
-        sql.push_str(if filter == Filter::Trash {
-            " ORDER BY s.trashed_at DESC, e.id DESC LIMIT ?"
+        sql.push(')');
+        let limit = i64::try_from(limit)?;
+        if can_pin(q, filter) {
+            // Read pins via their scope index and unpinned notes in rowid order.
+            // Bound the latter before merging so a small page never requires
+            // sorting the entire library, including potentially large bodies.
+            sql.push_str(
+                ", pins AS (SELECT entry_id, rank FROM note_pins WHERE scope=?)
+                 SELECT m.*, p.rank AS pin_rank FROM pins p JOIN matches m ON m.id=p.entry_id
+                 UNION ALL
+                 SELECT recent.*, NULL FROM (
+                     SELECT * FROM matches WHERE id NOT IN (SELECT entry_id FROM pins)
+                     ORDER BY id DESC LIMIT ?
+                 ) AS recent
+                 ORDER BY pin_rank DESC, id DESC LIMIT ?",
+            );
+            args.push(pin_scope(q).unwrap_or_default().to_lowercase().into());
+            args.push(limit.into());
         } else {
-            " ORDER BY e.id DESC LIMIT ?"
-        });
-        args.push(i64::try_from(limit)?.into());
+            sql.push_str(" SELECT *, NULL FROM matches ORDER BY ");
+            if filter == Filter::Trash {
+                sql.push_str("trashed_at DESC, ");
+            }
+            sql.push_str("id DESC LIMIT ?");
+        }
+        args.push(limit.into());
         let mut stmt = self.db.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(args))?;
         let mut result = Vec::new();
@@ -385,6 +424,8 @@ impl Store {
                 id,
                 created_at: row.get(1)?,
                 trashed_at: row.get(7)?,
+                syntax: row.get(8)?,
+                pinned: row.get::<_, Option<i64>>(9)?.is_some(),
                 starred: row.get(2)?,
                 body: row.get(4)?,
                 manual_tag_count: row.get::<_, Option<usize>>(6)?.unwrap_or(tags.len()),
@@ -408,7 +449,7 @@ impl Store {
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        Ok(Catalog {
+        let mut catalog = Catalog {
             images: gallery::count(&self.db)?,
             count,
             starred,
@@ -418,7 +459,10 @@ impl Store {
             untagged: count.saturating_sub(tagged.entries),
             tags: tagged.paths,
             icons: tag_icons::assignments(&self.db)?,
-        })
+            pinned_tags: Vec::new(),
+        };
+        catalog.pinned_tags = pins::active_tags(&self.db, &catalog)?;
+        Ok(catalog)
     }
 
     pub fn set_starred(&self, id: i64, value: bool) -> Result<()> {
@@ -433,10 +477,10 @@ impl Store {
     /// Change only explicitly assigned tags, retaining all tags in the text.
     pub fn set_tags(&self, id: i64, tags: &[String]) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
-        let body: String = tx
-            .query_row("SELECT body FROM content WHERE rowid=?", [id], |r| r.get(0))
+        let (body,literal): (String,bool) = tx
+            .query_row("SELECT c.body,e.syntax IS NOT NULL FROM content c JOIN entries e ON e.id=c.rowid WHERE e.id=?", [id], |r| Ok((r.get(0)?,r.get(1)?)))
             .context("Не удалось найти запись")?;
-        TagIndex::new(&body, tags).apply(&tx, id, &body)?;
+        TagIndex::for_note(&body, tags, literal).apply(&tx, id, &body)?;
         tag_icons::reconcile(&tx, None)?;
         tx.commit()?;
         Ok(())
@@ -468,7 +512,7 @@ impl Store {
         let mut seen = HashSet::with_capacity(ids.len());
         let mut changed = 0;
         let mut note = tx.prepare(
-            "SELECT c.body, c.tags, e.manual_tag_count
+            "SELECT c.body, c.tags, e.manual_tag_count, e.syntax IS NOT NULL
              FROM entries e JOIN content c ON c.rowid=e.id WHERE e.id=?
              AND e.id NOT IN (SELECT entry_id FROM shelves)",
         )?;
@@ -476,8 +520,10 @@ impl Store {
             if !seen.insert(id) {
                 continue;
             }
-            let (body, labels, manual_count): (String, String, Option<usize>) = note
-                .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            let (body, labels, manual_count, literal): (String, String, Option<usize>, bool) = note
+                .query_row([id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
                 .context("Запись не найдена")?;
             if labels.lines().any(|tag| tag.to_lowercase() == key) {
                 continue;
@@ -486,7 +532,7 @@ impl Store {
             let mut manual: Vec<_> = labels.lines().take(count).map(str::to_owned).collect();
             ensure!(manual.len() == count, "Повреждены данные тегов");
             manual.push(target.clone());
-            TagIndex::new(&body, &manual).apply(&tx, id, &body)?;
+            TagIndex::for_note(&body, &manual, literal).apply(&tx, id, &body)?;
             changed += 1;
         }
         drop(note);
@@ -1242,6 +1288,7 @@ mod tests {
         let draft = Draft {
             body: "Новый".into(),
             tags: vec!["#логи".into()],
+            syntax: None,
             starred: true,
             files: vec![Incoming::File(path.clone())],
         };

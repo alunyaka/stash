@@ -12,7 +12,7 @@ fn profile_defaults_round_trip_reset_and_validation() -> Result<()> {
     assert!(!path.exists());
     assert_eq!(
         defaults.encode()?,
-        "compose=Ctrl+Alt+Space\nsearch=Ctrl+Alt+F\ncapture=Ctrl+Alt+C"
+        "compose=Ctrl+Alt+Space\nsearch=Ctrl+Alt+F\ncapture=Ctrl+Alt+C\ntask=Ctrl+Alt+T"
     );
     let custom =
         Bindings::decode("compose=off\r\nsearch=Ctrl+Shift+F11\r\ncapture=Alt+Shift+9\r\n")?;
@@ -37,6 +37,42 @@ fn profile_defaults_round_trip_reset_and_validation() -> Result<()> {
     }
     fs::write(path, [b'x'; 257])?;
     assert!(profile.hotkeys().is_err());
+    Ok(())
+}
+
+#[test]
+fn old_profiles_keep_their_shortcuts_and_the_task_binding_can_be_customized() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let profile = Location::new(dir.path())?;
+    let file = dir.path().join("hotkeys.txt");
+    let old = "compose=off\r\nsearch=Ctrl+Shift+Q\r\ncapture=Ctrl+Alt+C\r\n";
+    assert_eq!(
+        Bindings::decode("compose=off\nsearch=off\ncapture=off")?,
+        Bindings::OFF
+    );
+    fs::write(&file, old)?;
+    let keys = profile.hotkeys()?;
+    assert_eq!(keys.get(Command::Task), Some(Command::Task.default_chord()));
+    assert_eq!(keys.get(Command::Compose), None);
+    assert_eq!(fs::read_to_string(&file)?, old);
+    fs::write(&file, old.replace("Ctrl+Shift+Q", "Ctrl+Alt+T"))?;
+    let used = profile.hotkeys()?;
+    assert_eq!(used.get(Command::Search), keys.get(Command::Task));
+    assert_eq!(used.get(Command::Task), None);
+    for task in ["off", "Alt+Shift+F4"] {
+        let custom = Bindings::decode(&format!("{old}task={task}"))?;
+        profile.save_hotkeys(custom)?;
+        assert_eq!(profile.hotkeys()?, custom);
+        assert!(custom.encode()?.ends_with(&format!("task={task}")));
+    }
+    for invalid in [
+        "task=Ctrl+Alt+C",
+        "task=",
+        "other=off",
+        "task=off\ntask=off",
+    ] {
+        assert!(Bindings::decode(&format!("{old}{invalid}")).is_err());
+    }
     Ok(())
 }
 
@@ -82,7 +118,7 @@ impl Backend for &mut Fake {
 }
 
 fn custom() -> Bindings {
-    Bindings::decode("compose=Ctrl+Shift+J\nsearch=Ctrl+Shift+K\ncapture=off").unwrap()
+    Bindings::decode("compose=Ctrl+Shift+J\nsearch=Ctrl+Shift+K\ncapture=off\ntask=off").unwrap()
 }
 
 fn check(reg: &Registry<&mut Fake>, expected: Bindings) {
@@ -100,7 +136,7 @@ fn swap_needs_no_os_changes_and_shutdown_releases_everything() -> Result<()> {
     reg.apply(swapped, |_| Ok(())).0?;
     check(&reg, swapped);
     drop(reg);
-    assert_eq!(os.calls, 6);
+    assert_eq!(os.calls, 2 * COMMANDS.len());
     assert!(os.held.is_empty());
     Ok(())
 }
@@ -134,7 +170,7 @@ fn conflict_after_one_reservation_and_save_error_both_restore_old_set() -> Resul
     check(&reg, old);
     assert_eq!(fs::read_to_string(file)?, "old");
     drop(reg);
-    assert_eq!(os.calls, 11); // 3 initial, 2 attempts + rollback, 1 + rollback, 3 final
+    assert_eq!(os.calls, 2 * COMMANDS.len() + 5); // initial/final, 2 attempts + rollback, 1 + rollback
     assert!(os.held.is_empty());
     Ok(())
 }
@@ -148,7 +184,9 @@ fn startup_conflict_preserves_other_commands_and_allows_replacement() -> Result<
     };
     let mut reg = Registry::new(&mut os);
     let partial = reg.start(defaults)?;
-    assert_eq!(partial.0, [defaults.0[0], None, defaults.0[2]]);
+    let mut expected = defaults;
+    expected.0[1] = None;
+    assert_eq!(partial, expected);
     check(&reg, partial);
     let mut duplicate = defaults;
     duplicate.0[1] = duplicate.0[0];

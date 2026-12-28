@@ -1,6 +1,6 @@
 //! Icons belong to tag paths, not individual notes. The reusable SVG library
 //! lives in the same SQLite snapshot as the notes and survives a folder move.
-use super::{tag_index, Catalog, Store, TagMove};
+use super::{pins, tag_index, Catalog, Store, TagMove};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashMap;
@@ -103,26 +103,60 @@ fn used_on_shelf(tx: &Transaction<'_>, path: &str) -> Result<bool> {
 /// The pre-edit catalog identifies exactly which paths moved. The post-edit
 /// catalog includes the archive and trash, whose notes keep their old paths.
 pub(super) fn reconcile(tx: &Transaction<'_>, change: Option<(&TagMove, &Catalog)>) -> Result<()> {
+    pins::reconcile_notes(tx, change.map(|(plan, _)| plan))?;
     let icons = assignments(tx)?;
-    if icons.is_empty() {
+    let pinned = tx
+        .prepare("SELECT path,rank FROM tag_pins")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if icons.is_empty() && pinned.is_empty() {
         return Ok(());
     }
     let live = tags(tx)?;
-    let mut moved = Vec::new();
-    for (path, icon) in icons {
+    // Pins and icons follow the same path changes, even when a hidden note
+    // keeps the old path and therefore needs a copy of its original metadata.
+    let destination = |path: &str| -> Result<(bool, Option<String>)> {
         let target = change
-            .and_then(|(plan, active)| plan.remap(&path).filter(|_| active.contains_tag(&path)));
-        if !live.contains_tag(&path) || (target.is_some() && !used_on_shelf(tx, &path)?) {
+            .and_then(|(plan, active)| plan.remap(path).filter(|_| active.contains_tag(path)));
+        let remove = !live.contains_tag(path) || (target.is_some() && !used_on_shelf(tx, path)?);
+        let moved = target
+            .filter(|to| !to.is_empty() && live.contains_tag(to))
+            .map(|to| to.to_lowercase());
+        Ok((remove, moved))
+    };
+    let mut moved_icons = Vec::new();
+    for (path, icon) in icons {
+        let (remove, target) = destination(&path)?;
+        if remove {
             tx.execute("DELETE FROM tag_icons WHERE path=?", [&path])?;
         }
-        if let Some(to) = target.filter(|to| !to.is_empty() && live.contains_tag(to)) {
-            moved.push((to.to_lowercase(), icon));
+        if let Some(to) = target {
+            moved_icons.push((to, icon));
         }
     }
     // Vacate every moving key first: e.g. #a/a/a → #a/a while #a/a → #a.
     // ON CONFLICT keeps the existing icon on each destination of a merge.
-    for (path, icon) in moved {
+    for (path, icon) in moved_icons {
         insert(tx, &path, &icon)?;
+    }
+    let mut moved_pins = Vec::new();
+    for (path, rank) in pinned {
+        let (remove, target) = destination(&path)?;
+        if remove {
+            tx.execute("DELETE FROM tag_pins WHERE path=?", [&path])?;
+        }
+        if let Some(to) = target {
+            moved_pins.push((to, rank));
+        }
+    }
+    for (path, rank) in moved_pins {
+        tx.execute(
+            "INSERT INTO tag_pins(path,rank) VALUES(?,?)
+                    ON CONFLICT(path) DO UPDATE SET rank=max(rank,excluded.rank)",
+            params![path, rank],
+        )?;
     }
     Ok(())
 }

@@ -13,6 +13,10 @@ pub(super) struct TagIndex {
 }
 
 impl TagIndex {
+    pub fn for_note(body: &str, manual: &[String], literal: bool) -> Self {
+        Self::new(if literal { "" } else { body }, manual)
+    }
+
     pub fn new(body: &str, manual: &[String]) -> Self {
         let mut seen = HashSet::new();
         let mut names: Vec<_> = manual

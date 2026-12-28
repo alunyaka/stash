@@ -2,66 +2,60 @@
 use super::*;
 use crate::{
     app::parse_tags,
-    store::{Draft, Incoming, Store},
+    store::{tasks, Draft, Incoming, Store},
 };
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub struct Quick {
     visible: bool,
     activate: bool,
+    as_task: bool,
+    note: QuickDraft,
+    task: QuickDraft,
+    #[cfg(windows)]
+    native: crate::desktop::QuickWindow,
+}
+
+#[derive(Default)]
+struct QuickDraft {
     confirm_clear: bool,
     task_disabled: bool,
     draft: Draft,
     tags: String,
     previews: Previews,
     error: Option<String>,
-    #[cfg(windows)]
-    native: crate::desktop::QuickWindow,
 }
 
-impl Quick {
-    pub fn rebase_files(&mut self, old: &std::path::Path, new: &std::path::Path) {
-        self.draft.rebase_files(old, new);
-    }
-
-    pub(crate) fn files(&self) -> &[Incoming] {
-        &self.draft.files
-    }
-
-    pub fn has_draft(&self) -> bool {
+impl QuickDraft {
+    fn has_draft(&self) -> bool {
         !self.draft.body.is_empty()
             || !self.draft.files.is_empty()
             || self.draft.starred
             || !self.tags.is_empty()
     }
 
-    #[cfg(windows)]
-    pub fn open(&mut self) {
-        self.native.prepare();
-        self.visible = true;
-        self.activate = true;
-    }
-
-    pub fn dismiss(&mut self, ctx: &Context) {
-        if !self.visible {
-            return;
-        }
-        self.confirm_clear = false;
-        self.visible = false;
-        self.activate = false;
-        #[cfg(windows)]
-        self.native.close();
-        ctx.request_repaint_of(ViewportId::ROOT);
-    }
-
-    fn save(&mut self, db: &mut Store, ctx: &Context) -> bool {
+    fn save(&mut self, db: &mut Store, as_task: bool) -> bool {
+        let now = chrono::Local::now().naive_local();
+        let body = if as_task {
+            let source = task_markdown(self.draft.body.trim_start());
+            let body = task_input::prepare(&source, None, false, now);
+            if tasks::parse(0, &body, &[])
+                .first()
+                .is_none_or(|t| t.title.is_empty())
+            {
+                self.error = Some("Введите название задачи".into());
+                return false;
+            }
+            body
+        } else if self.draft.syntax.is_some() {
+            self.draft.body.clone()
+        } else {
+            task_input::prepare(&self.draft.body, None, !self.task_disabled, now)
+        };
         let saved = Draft {
-            body: task_input::prepare(
-                &self.draft.body,
-                None,
-                !self.task_disabled,
-                chrono::Local::now().naive_local(),
-            ),
+            body,
+            syntax: self.draft.syntax.clone(),
             tags: parse_tags(&self.tags),
             starred: self.draft.starred,
             files: std::mem::take(&mut self.draft.files),
@@ -71,38 +65,121 @@ impl Quick {
             self.error = Some(format!("{err:#}"));
             return false;
         }
-        self.dismiss(ctx);
-        for id in ["quick-body", "quick-tags"] {
-            eframe::egui::text_edit::TextEditState::default().store(ctx, Id::new(id));
-        }
         *self = Self::default();
+        true
+    }
+}
+
+impl Quick {
+    pub fn rebase_files(&mut self, old: &std::path::Path, new: &std::path::Path) {
+        self.note.draft.rebase_files(old, new);
+        self.task.draft.rebase_files(old, new);
+    }
+
+    pub(crate) fn files(&self) -> impl Iterator<Item = &Incoming> {
+        self.note.draft.files.iter().chain(&self.task.draft.files)
+    }
+
+    pub fn has_draft(&self) -> bool {
+        self.note.has_draft() || self.task.has_draft()
+    }
+
+    fn current(&mut self) -> &mut QuickDraft {
+        if self.as_task {
+            &mut self.task
+        } else {
+            &mut self.note
+        }
+    }
+
+    // Each draft owns its text selection and undo history, including while the
+    // same native popup switches modes without closing.
+    fn fields(&self) -> [Id; 2] {
+        if self.as_task {
+            [Id::new("quick-task-body"), Id::new("quick-task-tags")]
+        } else {
+            [Id::new("quick-body"), Id::new("quick-tags")]
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn open(&mut self) {
+        self.show(false);
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn open_task(&mut self) {
+        self.show(true);
+    }
+
+    #[cfg(any(windows, test))]
+    fn show(&mut self, as_task: bool) {
+        #[cfg(windows)]
+        self.native.prepare();
+        self.current().confirm_clear = false;
+        self.as_task = as_task;
+        self.visible = true;
+        self.activate = true;
+    }
+
+    pub fn dismiss(&mut self, ctx: &Context) {
+        if !self.visible {
+            return;
+        }
+        self.current().confirm_clear = false;
+        self.visible = false;
+        self.activate = false;
+        #[cfg(windows)]
+        self.native.close();
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+
+    fn save(&mut self, db: &mut Store, ctx: &Context) -> bool {
+        let as_task = self.as_task;
+        if !self.current().save(db, as_task) {
+            return false;
+        }
+        self.dismiss(ctx);
+        for id in self.fields() {
+            eframe::egui::text_edit::TextEditState::default().store(ctx, id);
+        }
         true
     }
 
     fn draw(&mut self, ctx: &Context, db: &mut Store, tags: &[(String, usize)]) -> bool {
+        let [body_id, tags_id] = self.fields();
+        let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let close_picker = escape && ctx.memory(|m| m.any_popup_open());
         if ctx.input(|i| i.viewport().close_requested())
-            || (ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-                && !suggest::dismiss_suggestions(ctx))
+            || (escape && !close_picker && !suggest::dismiss_suggestions(ctx))
         {
             self.dismiss(ctx);
             return false;
         }
-        if std::mem::take(&mut self.activate) {
+        let activate = std::mem::take(&mut self.activate);
+        if activate {
             #[cfg(windows)]
             self.native.activate();
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
-            ctx.memory_mut(|m| m.request_focus(Id::new("quick-body")));
         }
+        if activate || close_picker {
+            ctx.memory_mut(|m| {
+                m.close_popup();
+                m.request_focus(body_id);
+            });
+        }
+        let as_task = self.as_task;
+        let current = self.current();
         #[cfg(windows)]
         if let Some(paste) = crate::desktop::take_quick_paste() {
             match paste {
-                Ok(files) => self.draft.files.extend(files),
-                Err(e) => self.error = Some(e),
+                Ok(files) => current.draft.files.extend(files),
+                Err(e) => current.error = Some(e),
             }
         }
         ctx.input(|i| {
-            self.draft.files.extend(
+            current.draft.files.extend(
                 i.raw
                     .dropped_files
                     .iter()
@@ -122,15 +199,31 @@ impl Quick {
                     ui.painter().text(
                         badge.center(),
                         Align2::CENTER_CENTER,
-                        icon::NOTE_PENCIL,
+                        if as_task {
+                            icon::CHECK_SQUARE
+                        } else {
+                            icon::NOTE_PENCIL
+                        },
                         FontId::proportional(21.),
                         colors.accent,
                     );
-                    ui.label(bold("Быстрая запись", 17.));
-                    if !self.confirm_clear {
+                    ui.label(bold(
+                        if as_task {
+                            "Новая задача"
+                        } else {
+                            "Быстрая запись"
+                        },
+                        17.,
+                    ));
+                    if !current.confirm_clear && !as_task && current.draft.syntax.is_none() {
                         let now = chrono::Local::now().naive_local();
-                        if let Some(suggestion) = task_input::suggest(&self.draft.body, now) {
-                            task_input::badge(ui, &suggestion, &mut self.task_disabled, now.date());
+                        if let Some(suggestion) = task_input::suggest(&current.draft.body, now) {
+                            task_input::badge(
+                                ui,
+                                &suggestion,
+                                &mut current.task_disabled,
+                                now.date(),
+                            );
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -144,71 +237,72 @@ impl Quick {
                         {
                             cancel = true;
                         }
-                        if star(ui, self.draft.starred).clicked() {
-                            self.draft.starred = !self.draft.starred;
+                        if star(ui, current.draft.starred).clicked() {
+                            current.draft.starred = !current.draft.starred;
                         }
-                        if self.confirm_clear {
+                        if current.confirm_clear {
                             if compact_button(ui, "Отмена").clicked() {
-                                self.confirm_clear = false;
+                                current.confirm_clear = false;
                             }
                             if compact_danger(ui, "Очистить").clicked() {
-                                self.draft = Draft::default();
-                                self.task_disabled = false;
-                                self.tags.clear();
-                                self.error = None;
-                                self.previews.clear();
-                                self.confirm_clear = false;
-                                for id in ["quick-body", "quick-tags"] {
+                                *current = QuickDraft::default();
+                                for id in [body_id, tags_id] {
                                     eframe::egui::text_edit::TextEditState::default()
-                                        .store(ctx, Id::new(id));
+                                        .store(ctx, id);
                                 }
-                                ctx.memory_mut(|m| m.request_focus(Id::new("quick-body")));
+                                ctx.memory_mut(|m| m.request_focus(body_id));
                             }
                         } else {
-                            if self.has_draft()
+                            if current.has_draft()
                                 && tool(ui, icon::TRASH, "Очистить черновик", colors.muted)
                                     .clicked()
                             {
-                                self.confirm_clear = true;
+                                current.confirm_clear = true;
                             }
-                            if tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted)
-                                .clicked()
+                            if !as_task
+                                && current.draft.syntax.is_none()
+                                && tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted)
+                                    .clicked()
                             {
-                                editor::insert_task(
-                                    ctx,
-                                    Id::new("quick-body"),
-                                    &mut self.draft.body,
-                                );
+                                editor::insert_task(ctx, body_id, &mut current.draft.body);
                             }
                         }
                     });
                 });
-                if let Some(msg) = self.error.as_ref() {
+                if let Some(msg) = current.error.as_ref() {
                     ui.add(Label::new(RichText::new(msg).size(13.).color(colors.red)).truncate());
                 }
-                let files = !self.draft.files.is_empty();
+                let files = !current.draft.files.is_empty();
                 ui.add_space(6.);
                 let h = (ui.available_height() - if files { 113. } else { 61. }).max(44.);
                 ScrollArea::vertical()
+                    .id_salt(body_id)
                     .max_height(h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let response = suggest::body(
-                            ui,
-                            Id::new("quick-body"),
-                            &mut self.draft.body,
-                            tags,
-                            suggest::Body {
-                                height: h,
-                                font: FontId::proportional(18.),
-                                hint: "Текст, #тег или скриншот…",
-                                previous: None,
-                                auto: !self.task_disabled,
-                            },
-                        );
+                        let response = if as_task {
+                            task_field(ui, body_id, &mut current.draft.body, tags, h)
+                        } else if let Some(syntax) = current.draft.syntax.as_deref() {
+                            note_syntax::editor(ui, body_id, &mut current.draft.body, syntax, h)
+                        } else {
+                            suggest::body(
+                                ui,
+                                body_id,
+                                &mut current.draft.body,
+                                tags,
+                                suggest::Body {
+                                    height: h,
+                                    font: FontId::proportional(18.),
+                                    hint: "Текст, #тег или скриншот…",
+                                    previous: None,
+                                    auto: !current.task_disabled,
+                                },
+                            )
+                        };
                         if response.changed() {
-                            if self.draft.body.is_empty() {
-                                self.task_disabled = false;
+                            current.error = None;
+                            if current.draft.body.is_empty() {
+                                current.task_disabled = false;
                             }
                             ctx.request_repaint();
                         }
@@ -216,9 +310,9 @@ impl Quick {
                 if files {
                     editor::incoming(
                         ui,
-                        &mut self.draft.files,
+                        &mut current.draft.files,
                         &[],
-                        &mut self.previews,
+                        &mut current.previews,
                         44.,
                         colors,
                     );
@@ -229,22 +323,27 @@ impl Quick {
                     if tool(ui, icon::PAPERCLIP, "Прикрепить файлы", colors.muted).clicked()
                     {
                         if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            self.draft
+                            current
+                                .draft
                                 .files
                                 .extend(files.into_iter().map(Incoming::File));
                         }
                     }
+                    if !as_task && note_syntax::picker(ui, &mut current.draft.syntax, true) {
+                        current.task_disabled = false;
+                        ctx.memory_mut(|m| m.request_focus(body_id));
+                    }
                     editor::tag_field(
                         ui,
-                        Id::new("quick-tags"),
-                        &mut self.tags,
+                        tags_id,
+                        &mut current.tags,
                         ui.available_width() - 278.,
                         colors,
                         tags,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let valid =
-                            !self.draft.body.trim().is_empty() || !self.draft.files.is_empty();
+                        let valid = !current.draft.body.trim().is_empty()
+                            || (!as_task && !current.draft.files.is_empty());
                         submit |= ui
                             .add_enabled_ui(valid, |ui| primary(ui, "Сохранить"))
                             .inner
@@ -262,6 +361,56 @@ impl Quick {
         }
         submit && self.save(db, ctx)
     }
+}
+
+// The checkbox is implicit in the task popup. Reuse explicit checklist parsing
+// for dates without a clock, priorities and recurrences, and accept pasted lists.
+fn task_markdown(text: &str) -> Cow<'_, str> {
+    if tasks::lines(text.lines().next().unwrap_or_default())
+        .next()
+        .is_some()
+    {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(format!("- [ ] {text}"))
+    }
+}
+
+fn task_field(
+    ui: &mut Ui,
+    id: Id,
+    text: &mut String,
+    tags: &[(String, usize)],
+    height: f32,
+) -> Response {
+    suggest::field(ui, id, text, true, tags, |ui, buffer| {
+        let now = chrono::Local::now().naive_local();
+        let mut layouter = |ui: &Ui, text: &str, width: f32| {
+            let mut spans = Vec::new();
+            if text.len() <= 64 * 1024 {
+                let input = task_markdown(text);
+                let prefix = input.len() - text.len();
+                spans = task_input::spans(&input, None, false, now);
+                for span in &mut spans {
+                    span.start -= prefix;
+                    span.end -= prefix;
+                }
+            }
+            task_input::highlight(ui, text, width, FontId::proportional(18.), &spans)
+        };
+        TextEdit::multiline(buffer)
+            .id(id)
+            .frame(false)
+            .font(FontId::proportional(18.))
+            .layouter(&mut layouter)
+            .min_size(vec2(ui.available_width(), height))
+            .desired_width(f32::INFINITY)
+            .hint_text(
+                RichText::new("Завтра в 10:00 созвон с коллегой #работа")
+                    .color(palette(ui.ctx()).muted),
+            )
+            .show(ui)
+    })
 }
 
 pub fn quick_window(
@@ -300,20 +449,23 @@ mod tests {
         let text = "завтра в 10:00 проверить логи #сервер";
         let mut quick = Quick {
             visible: true,
-            tags: "#тест".into(),
-            draft: Draft {
-                body: text.into(),
-                starred: true,
-                files: vec![Incoming::File(path.clone())],
+            note: QuickDraft {
+                tags: "#тест".into(),
+                draft: Draft {
+                    body: text.into(),
+                    starred: true,
+                    files: vec![Incoming::File(path.clone())],
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ..Default::default()
         };
         assert!(!quick.save(&mut store, &ctx));
-        assert!(quick.visible && quick.draft.starred && quick.error.is_some());
-        assert_eq!(quick.draft.body, text);
-        assert_eq!(quick.tags, "#тест");
-        assert!(matches!(quick.files(), [Incoming::File(file)] if file == &path));
+        assert!(quick.visible && quick.note.draft.starred && quick.note.error.is_some());
+        assert_eq!(quick.note.draft.body, text);
+        assert_eq!(quick.note.tags, "#тест");
+        assert!(matches!(quick.files().next(), Some(Incoming::File(file)) if file == &path));
         assert!(store.search("", false, 1).unwrap().is_empty());
 
         std::fs::write(&path, "ok").unwrap();
@@ -342,6 +494,170 @@ mod tests {
                 quick.draw(ctx, store, &[]);
             },
         )
+    }
+
+    #[test]
+    fn new_task_hotkey_saves_an_undated_task_without_touching_a_quick_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        quick.note.draft.body = "черновик заметки".into();
+        quick.note.draft.files.push(Incoming::Png(vec![1, 2]));
+        quick.note.tags = "#заметка".into();
+        let note_ids = quick.fields();
+        quick.open_task();
+        assert_ne!(note_ids, quick.fields());
+        quick_frame(&ctx, &mut quick, &mut store, vec![]);
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut store,
+            vec![Event::Text("Купить молоко #дом @p1".into())],
+        );
+        quick.task.tags = "#покупки".into();
+        quick.dismiss(&ctx);
+        quick.open();
+        assert_eq!(quick.current().draft.body, "черновик заметки");
+        quick.open_task();
+        assert_eq!(quick.current().draft.body, "Купить молоко #дом @p1");
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut store,
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            }],
+        );
+        assert!(!quick.visible && quick.has_draft());
+        assert!(quick.task.draft.body.is_empty());
+        assert_eq!(quick.files().count(), 1);
+        let tasks = store.tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, "Купить молоко");
+        assert_eq!(tasks[0].priority, 1);
+        assert_eq!(tasks[0].due, None);
+        assert_eq!(tasks[0].tags, ["дом"]);
+        assert_eq!(tasks[0].inherited_tags, ["покупки"]);
+        quick.open();
+        assert_eq!(quick.current().tags, "#заметка");
+        assert_eq!(quick.current().draft.body, "черновик заметки");
+        assert!(quick.save(&mut store, &ctx));
+        assert_eq!(
+            store.search("#заметка", false, 1).unwrap()[0].files.len(),
+            1
+        );
+        assert!(!quick.has_draft());
+    }
+
+    #[test]
+    fn task_popup_highlights_dates_and_respects_pasted_checkbox_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open_task();
+        assert!(!quick.save(&mut store, &ctx));
+        assert!(quick.visible);
+        quick_frame(&ctx, &mut quick, &mut store, vec![]);
+        let text = "Купить билеты завтра";
+        let out = quick_frame(&ctx, &mut quick, &mut store, vec![Event::Text(text.into())]);
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(label) if label.galley.text() == text
+                && label.galley.job.sections.iter().any(|span|
+                    span.format.underline.width > 0. && &text[span.byte_range.clone()] == "завтра"))));
+        assert!(quick.save(&mut store, &ctx));
+        let task = store.tasks().unwrap().pop().unwrap();
+        assert_eq!(task.title, "Купить билеты");
+        assert!(task.due.is_some() && task.time.is_none());
+        quick.open_task();
+        quick.task.draft.body = "- [ ] каждый понедельник в 16:30 Статус @p2".into();
+        assert!(quick.save(&mut store, &ctx));
+        let entries = store.search("Статус", false, 1).unwrap();
+        assert!(entries[0].body.starts_with("- [ ] Статус @due("));
+        assert!(entries[0].body.ends_with("T16:30) @repeat(mo) @p2"));
+    }
+
+    #[test]
+    fn escape_closes_the_quick_syntax_menu_before_hiding_the_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        quick.note.draft.body = "let x = 10;".into();
+        let pos = quick_frame(&ctx, &mut quick, &mut store, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(label) if label.galley.text() == icon::BRACKETS_CURLY => {
+                    Some(label.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("compact syntax selector");
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut store,
+            vec![Event::PointerMoved(pos), button(true)],
+        );
+        quick_frame(&ctx, &mut quick, &mut store, vec![button(false)]);
+        assert!(ctx.memory(|m| m.any_popup_open()));
+        let escape = |pressed| Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut store,
+            vec![escape(true), escape(false)],
+        );
+        assert!(quick.visible && !ctx.memory(|m| m.any_popup_open()));
+        assert!(ctx.memory(|m| m.has_focus(quick.fields()[0])));
+        quick_frame(&ctx, &mut quick, &mut store, vec![escape(true)]);
+        assert!(!quick.visible && quick.has_draft());
+        assert_eq!(quick.note.draft.body, "let x = 10;");
+    }
+
+    #[test]
+    fn code_syntax_preserves_quick_text_and_only_manual_tags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        let mut quick = Quick::default();
+        let text = "завтра в 10:00 проверить #сервер";
+        quick.open();
+        quick.note.draft.body = text.into();
+        quick.note.draft.syntax = Some("python".into());
+        quick.note.tags = "#код".into();
+        quick.open_task();
+        assert!(quick.current().draft.syntax.is_none());
+        quick.open();
+        assert!(quick.save(&mut store, &ctx));
+        let entries = store.search("#код", false, 1).unwrap();
+        assert_eq!(entries[0].syntax.as_deref(), Some("python"));
+        assert_eq!(entries[0].body, text);
+        assert_eq!(entries[0].tags, ["код"]);
+        assert!(store.tasks().unwrap().is_empty());
     }
 
     #[test]
@@ -380,7 +696,7 @@ mod tests {
         assert!(output.shapes.iter().any(|s| matches!(&s.shape,
             Shape::Text(label) if label.galley.text().contains("Пн, Ср, Пт 16:30")
                 && label.visual_bounding_rect().right() < 450.)));
-        assert_eq!(quick.draft.body, input);
+        assert_eq!(quick.note.draft.body, input);
         assert!(quick.save(&mut store, &ctx));
         let body = &store.search("", false, 1).unwrap()[0].body;
         assert!(body.starts_with("- [ ] Статус по проекту @due("));
@@ -398,7 +714,7 @@ mod tests {
             visible: true,
             ..Default::default()
         };
-        quick.draft.body = text.into();
+        quick.note.draft.body = text.into();
         let mut frame = |events| quick_frame(&ctx, &mut quick, &mut store, events);
         let output = frame(vec![]);
         let pos = output
@@ -429,7 +745,7 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::CTRL,
         }]);
-        assert!(!quick.visible && !quick.task_disabled);
+        assert!(!quick.visible && !quick.note.task_disabled);
         assert_eq!(store.search("", false, 1).unwrap()[0].body, text);
     }
 
@@ -442,8 +758,8 @@ mod tests {
             visible: true,
             ..Default::default()
         };
-        quick.draft.body = "Срочное".into();
-        quick.tags = "#test".into();
+        quick.note.draft.body = "Срочное".into();
+        quick.note.tags = "#test".into();
         quick.dismiss(&ctx);
         assert!(!quick.visible && quick.has_draft());
         assert!(store.search("", false, 10).unwrap().is_empty());

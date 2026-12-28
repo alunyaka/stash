@@ -1,5 +1,5 @@
 //! Markdown preview. Only task checkboxes can request a change to the source.
-mod syntax;
+pub(super) mod syntax;
 use super::{palette, Palette};
 use eframe::egui::{text::LayoutJob, *};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -39,6 +39,9 @@ fn preview_source(text: &str) -> Cow<'_, str> {
 /// trailing group of hashtags there without touching the editor or raw text.
 pub(super) fn entry_summary(entry: &crate::store::Entry) -> (String, String) {
     let body = entry.body.trim_end();
+    if entry.syntax.is_some() {
+        return summary_lines(&body[..body.floor_char_boundary(4096)]);
+    }
     let preview = preview_source(&body[..body.floor_char_boundary(4096)]);
     let text = preview.as_ref();
     if entry.tags.is_empty() || body.len() > 4096 {
@@ -75,6 +78,10 @@ fn summary(body: &str) -> (String, String) {
             _ => {}
         }
     }
+    summary_lines(&plain)
+}
+
+fn summary_lines(plain: &str) -> (String, String) {
     let mut lines = plain.lines().map(str::trim).filter(|s| !s.is_empty());
     let title = lines.next().unwrap_or_default().chars().take(128).collect();
     let preview = lines

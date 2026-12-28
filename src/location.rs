@@ -131,6 +131,34 @@ impl Location {
         self.write_setting(&self.default_dir.join("sidebar.txt"), &folded.to_string())
     }
 
+    // Widths are logical pixels. Zero lets that panel adapt to the window.
+    pub fn panel_widths(&self) -> [f32; 2] {
+        let load = || {
+            let mut value = String::new();
+            fs::File::open(self.default_dir.join("panels.txt"))
+                .ok()?
+                .take(65)
+                .read_to_string(&mut value)
+                .ok()?;
+            let (sidebar, results) = value.trim().split_once(' ')?;
+            let widths: [f32; 2] = [sidebar.parse().ok()?, results.parse().ok()?];
+            (value.len() <= 64 && widths.iter().all(|n| n.is_finite() && *n >= 0.))
+                .then_some(widths)
+        };
+        load().unwrap_or_default()
+    }
+
+    pub fn save_panel_widths(&self, widths: [f32; 2]) -> Result<()> {
+        ensure!(
+            widths.iter().all(|n| n.is_finite() && *n >= 0.),
+            "Неверная ширина панели"
+        );
+        self.write_setting(
+            &self.default_dir.join("panels.txt"),
+            &format!("{} {}", widths[0], widths[1]),
+        )
+    }
+
     pub fn hotkeys(&self) -> Result<Bindings> {
         let file = match fs::File::open(self.default_dir.join("hotkeys.txt")) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Bindings::default()),
@@ -180,6 +208,21 @@ mod tests {
     fn populate(dir: &Path) -> Result<()> {
         fs::create_dir_all(dir.join("attachments"))?;
         fs::write(dir.join("stash.sqlite3"), b"test data")?;
+        Ok(())
+    }
+
+    #[test]
+    fn panel_preferences_round_trip_and_invalid_settings_use_automatic_widths() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let profile = Location::new(root.path())?;
+        assert_eq!(profile.panel_widths(), [0., 0.]);
+        profile.save_panel_widths([195.5, 300.])?;
+        assert_eq!(Location::new(root.path())?.panel_widths(), [195.5, 300.]);
+        assert!(profile.save_panel_widths([f32::NAN, 220.]).is_err());
+        for bad in ["NaN 220", "300 inf", "-2 300", "200", "180 220 75"] {
+            fs::write(root.path().join("panels.txt"), bad)?;
+            assert_eq!(profile.panel_widths(), [0., 0.]);
+        }
         Ok(())
     }
 

@@ -301,12 +301,12 @@ impl Store {
 }
 
 fn change_entry(tx: &Transaction<'_>, plan: &TagMove, id: i64) -> Result<()> {
-    let (body, labels, manual_count, has_files): (String, String, Option<usize>, bool) = tx
+    let (body, labels, manual_count, has_files, literal): (String, String, Option<usize>, bool,bool) = tx
         .query_row(
-            "SELECT c.body, c.tags, e.manual_tag_count, e.folder IS NOT NULL FROM content c
+            "SELECT c.body, c.tags, e.manual_tag_count, e.folder IS NOT NULL, e.syntax IS NOT NULL FROM content c
              JOIN entries e ON e.id=c.rowid WHERE e.id=?",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
         )?;
     // Manual tags come first, so keeping the first matching path also retains
     // manual status when an inline tag merges with a manual one.
@@ -327,6 +327,9 @@ fn change_entry(tx: &Transaction<'_>, plan: &TagMove, id: i64) -> Result<()> {
         expected.push(mapped);
     }
     let manual = &expected[..new_manual];
+    if literal {
+        return TagIndex::for_note(&body, manual, true).apply(tx, id, &body);
+    }
     let mut rewritten = if plan.is_merge() {
         tags::merge(&body, |tag| plan.remap(tag))
     } else {
@@ -391,6 +394,7 @@ mod tests {
             body: "#РАБОТА/Код, #работа! #Работа/Код\n`#Работа` #Работать #Иное/Работа".into(),
             files: vec![Incoming::File(log)],
             tags: vec!["Работа".into(), "Работа/Сеть".into()],
+            syntax: None,
             starred: true,
         })?;
         let old = db.search("timeout #Работа", true, 1)?.remove(0);
@@ -551,6 +555,7 @@ mod tests {
             body: "#тема".into(),
             tags: vec!["тема".into()],
             files: vec![Incoming::File(log)],
+            syntax: None,
             starred: true,
         })?;
         let old = db.search("oranges", true, 1)?.remove(0);
@@ -611,6 +616,7 @@ mod tests {
             body: format!(
                 "#Быт #дом #БЫТ/архив #ДОМ/Архив #дом/ПЛАНЫ #быт/Планы #быт/Сад #Бытовой #Мир #Мир\n{protected}"
             ),
+            syntax: None,
             tags: vec!["Быт".into(), "дом".into(), "Быт/архив".into(), "Дом/Планы".into()],
             files: vec![Incoming::File(log)],
             starred: true,

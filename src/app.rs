@@ -65,6 +65,7 @@ impl Edit {
 
     fn dirty(&self) -> bool {
         self.draft.body != self.original.body
+            || self.draft.syntax != self.original.syntax
             || self.draft.starred != self.original.starred
             || self.tags != self.original.manual_tags().join(" ")
             || self.files_changed()
@@ -98,6 +99,7 @@ pub struct App {
     pub expanded_tags: HashSet<String>,
     pub reveal_tag: Option<String>,
     pub tag_menu: egui::menu::MenuRootManager,
+    pub note_menu: egui::menu::MenuRootManager,
     pub limit: usize,
     pub more: bool,
     pub draft: Draft,
@@ -110,11 +112,11 @@ pub struct App {
     pub previews: ui::Previews,
     pub confirm: Option<Confirm>,
     pub notice: Option<(String, Instant)>,
-    pub help: bool,
     pub errors: Vec<String>,
     pub quick: ui::Quick,
     pub finder: ui::Finder,
     pub catalog: Catalog,
+    pub(crate) tag_rows: Vec<ui::TagRow>,
     #[cfg(windows)]
     pub(crate) recognition: recognition::Recognition,
     pub(crate) icons: ui::TagIcons,
@@ -126,6 +128,7 @@ pub struct App {
     pub raw_view: bool,
     pub collapsed: bool,
     pub(crate) folded: u8,
+    pub(crate) panel_widths: [f32; 2],
     tray: bool,
     #[cfg(windows)]
     hwnd: isize,
@@ -146,6 +149,7 @@ impl App {
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
             folded: location.sidebar_sections(),
+            panel_widths: location.panel_widths(),
             gallery: ui::Gallery::default(),
             viewer: None,
             reader_images: ui::Thumbnails::reader(),
@@ -171,6 +175,7 @@ impl App {
             expanded_tags: HashSet::new(),
             reveal_tag: None,
             tag_menu: Default::default(),
+            note_menu: Default::default(),
             limit: PAGE_SIZE,
             more: false,
             draft: Draft::default(),
@@ -183,11 +188,11 @@ impl App {
             previews: ui::Previews::default(),
             confirm: None,
             notice: None,
-            help: false,
             errors: vec![],
             quick: ui::Quick::default(),
             finder: ui::Finder::default(),
             catalog: Catalog::default(),
+            tag_rows: vec![],
             #[cfg(windows)]
             recognition: recognition::Recognition::default(),
             icons: ui::TagIcons::default(),
@@ -266,6 +271,7 @@ impl App {
                 if catalog.icons != self.catalog.icons {
                     self.icons.invalidate();
                 }
+                self.tag_rows = ui::tag_rows(&catalog);
                 self.catalog = catalog;
             }
             Err(e) => self.error(e),
@@ -319,9 +325,14 @@ impl App {
                 // Results are newest first. After dropping several untagged notes,
                 // stay on the next one even when earlier rows also disappeared.
                 let next = if self.filter == Filter::Untagged {
-                    selected_id
-                        .map_or(0, |id| rows.partition_point(|e| e.id > id))
-                        .min(rows.len().saturating_sub(1))
+                    // Pins break chronological order. Pick the next surviving neighbour.
+                    let positions: std::collections::HashMap<_, _> =
+                        rows.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
+                    self.rows
+                        .iter()
+                        .skip(self.selected + 1)
+                        .find_map(|e| positions.get(&e.id).copied())
+                        .unwrap_or_else(|| self.selected.min(rows.len().saturating_sub(1)))
                 } else {
                     0
                 };
@@ -340,6 +351,15 @@ impl App {
                 self.rows = rows;
             }
             Err(e) => self.error(e),
+        }
+    }
+
+    pub(crate) fn save_panel_widths(&mut self, widths: [f32; 2]) {
+        if self.panel_widths != widths {
+            self.panel_widths = widths;
+            if let Err(err) = self.location.save_panel_widths(widths) {
+                self.error(err);
+            }
         }
     }
 
@@ -471,11 +491,11 @@ impl App {
             return;
         }
         self.viewer = None;
+        self.note_menu.take();
         if self.page == Page::Gallery && page != Page::Gallery {
             self.gallery = ui::Gallery::default();
         }
         self.confirm = None;
-        self.help = false;
         self.previews.clear();
         self.edit_tags = false;
         self.raw_view = false;
@@ -508,6 +528,7 @@ impl App {
         };
         let draft = Draft {
             body: original.body.clone(),
+            syntax: original.syntax.clone(),
             starred: original.starred,
             files: original
                 .files
@@ -560,12 +581,16 @@ impl App {
             return;
         }
         edit.draft.tags = parse_tags(&edit.tags);
-        let prepared = ui::task_input::prepare(
-            &edit.draft.body,
-            Some(&edit.original.body),
-            false,
-            chrono::Local::now().naive_local(),
-        );
+        let prepared = if edit.draft.syntax.is_some() {
+            edit.draft.body.clone()
+        } else {
+            ui::task_input::prepare(
+                &edit.draft.body,
+                Some(&edit.original.body),
+                false,
+                chrono::Local::now().naive_local(),
+            )
+        };
         let original = std::mem::replace(&mut edit.draft.body, prepared);
         let result = self
             .db
@@ -595,6 +620,65 @@ impl App {
             || !self.draft.files.is_empty()
             || !self.draft_tags.is_empty()
             || self.draft.starred
+    }
+
+    pub(crate) fn toggle_note_pin(&mut self, index: usize) {
+        if !crate::store::can_pin(&self.query, self.filter) || self.editing() || self.moving() {
+            return;
+        }
+        let Some(note) = self.rows.get(index) else {
+            return;
+        };
+        let id = note.id;
+        let scope = crate::store::pin_scope(&self.query);
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .set_note_pin(id, scope, !note.pinned);
+        match result {
+            Ok(()) => {
+                self.finder.invalidate();
+                let selected = self.selected == index;
+                self.refresh();
+                if selected {
+                    self.select_by_id(id);
+                }
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    pub(crate) fn toggle_tag_pin(&mut self, path: &str) {
+        let pinned = self.catalog.pinned_tags.iter().any(|t| t == path);
+        let result = self.db.lock().unwrap().set_tag_pin(path, !pinned);
+        match result {
+            Ok(()) => {
+                self.reload_catalog();
+                if pinned {
+                    expand_ancestors(&mut self.expanded_tags, path);
+                }
+                self.reveal_tag = Some(path.to_lowercase());
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    pub(crate) fn set_syntax(&mut self, language: Option<&str>) {
+        if self.moving() || self.editing() || self.filter == Filter::Trash {
+            return;
+        }
+        let Some(note) = self.rows.get(self.selected) else {
+            return;
+        };
+        let result = self.db.lock().unwrap().set_syntax(note.id, language);
+        match result {
+            Ok(()) => {
+                self.raw_view = false;
+                self.changed();
+            }
+            Err(e) => self.error(e),
+        }
     }
 
     pub fn star(&mut self, index: usize) {
@@ -802,8 +886,16 @@ impl App {
         } else {
             Filter::All
         });
+        if self.select_by_id(entry_id) {
+            self.navigate(Page::Detail);
+        } else {
+            self.error("Исходная заметка больше не найдена");
+        }
+    }
+
+    fn select_by_id(&mut self, entry_id: i64) -> bool {
         if self.more && !self.rows.iter().any(|e| e.id == entry_id) {
-            self.limit = if archive {
+            self.limit = if self.filter == Filter::Archive {
                 self.catalog.archived
             } else {
                 self.catalog.count
@@ -812,9 +904,10 @@ impl App {
         }
         if let Some(index) = self.rows.iter().position(|row| row.id == entry_id) {
             self.selected = index;
-            self.navigate(Page::Detail);
+            self.scroll = true;
+            true
         } else {
-            self.error("Исходная заметка больше не найдена");
+            false
         }
     }
 
@@ -859,24 +952,28 @@ impl App {
             return;
         }
         self.draft.tags = parse_tags(&self.draft_tags);
-        let prepared = ui::task_input::prepare(
-            &self.draft.body,
-            None,
-            !self.disable_schedule,
-            chrono::Local::now().naive_local(),
-        );
+        let prepared = if self.draft.syntax.is_some() {
+            self.draft.body.clone()
+        } else {
+            ui::task_input::prepare(
+                &self.draft.body,
+                None,
+                !self.disable_schedule,
+                chrono::Local::now().naive_local(),
+            )
+        };
         let original = std::mem::replace(&mut self.draft.body, prepared);
         let result = self.db.lock().unwrap().insert(&self.draft);
         self.draft.body = original;
         match result {
-            Ok(_) => {
+            Ok(id) => {
                 self.reset_draft(ctx);
                 self.query.clear();
                 self.filter = Filter::All;
                 self.limit = PAGE_SIZE;
                 self.navigate(Page::List);
                 self.changed();
-                self.selected = 0;
+                self.select_by_id(id);
                 ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("query")));
                 self.say("Запись сохранена");
             }
@@ -923,6 +1020,7 @@ impl App {
     fn hide(&mut self, ctx: &Context) {
         self.notice = None;
         self.tag_menu.take();
+        self.note_menu.take();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
 
@@ -1044,6 +1142,10 @@ impl App {
                 Action::Compose => {
                     self.finder.dismiss(ctx);
                     self.quick.open();
+                }
+                Action::Task => {
+                    self.finder.dismiss(ctx);
+                    self.quick.open_task();
                 }
                 Action::Search => {
                     self.quick.dismiss(ctx);
@@ -1281,6 +1383,7 @@ impl App {
         if self.viewer.is_some()
             || self.settings.open
             || self.tag_menu.is_some()
+            || self.note_menu.is_some()
             || (self.tasks.editing() && self.confirm.is_none())
         {
             return;
@@ -1288,20 +1391,21 @@ impl App {
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, k));
         if key(Key::Escape) {
+            if ctx.memory(|m| m.any_popup_open()) {
+                ctx.memory_mut(|m| m.close_popup());
+                return;
+            }
             if let Some(Confirm::Icon(picker)) = &mut self.confirm {
                 if picker.cancel_delete() {
                     return;
                 }
             }
-            if self.confirm.take().is_none()
-                && !std::mem::take(&mut self.help)
-                && !ui::dismiss_suggestions(ctx)
-            {
+            if self.confirm.take().is_none() && !ui::dismiss_suggestions(ctx) {
                 self.back(ctx);
             }
             return;
         }
-        if self.confirm.is_some() || self.help || self.editing() {
+        if self.confirm.is_some() || self.editing() {
             return;
         }
         if ctrl(Key::Num0) {
@@ -1447,11 +1551,7 @@ impl eframe::App for App {
         self.start_ocr(ctx);
         #[cfg(windows)]
         crate::desktop::editor_window(
-            if self.page == Page::Compose
-                && self.confirm.is_none()
-                && !self.help
-                && !self.settings.open
-            {
+            if self.page == Page::Compose && self.confirm.is_none() && !self.settings.open {
                 self.hwnd
             } else {
                 0

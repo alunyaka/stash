@@ -344,7 +344,28 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                 });
             }
             if !confirming && app.settings.section == Section::Keys {
-                shortcuts(ui, app, colors);
+                let reserved = if app.settings.error.is_some(){260.}else{210.};
+                ScrollArea::vertical().id_salt("keys").auto_shrink([false,true])
+                    .max_height((ctx.screen_rect().height()-reserved).max(120.)).show(ui,|ui|{
+                        shortcuts(ui, app, colors);
+                        ui.collapsing("Сочетания внутри Stash",|ui|{
+                            Grid::new("local_keys").spacing([18.,6.]).show(ui,|ui|{
+                                for (keys,label) in [
+                                    ("Ctrl + N", "Новая запись или задача"),
+                                    ("Ctrl + F", "Поиск в текущем разделе"),
+                                    ("Ctrl + E", "Редактировать запись"),
+                                    ("Ctrl + 0", "Настройки"),
+                                    ("Ctrl + Enter", "Сохранить"),
+                                    ("Ctrl + щелчок", "Поставить или снять отметку"),
+                                    ("Shift + щелчок", "Выделить диапазон"),
+                                    ("Ctrl + Shift + щелчок", "Добавить диапазон к выбору"),
+                                    ("Esc", "Отменить выбор или вернуться назад"),
+                                ] {
+                                    ui.monospace(keys);ui.label(label);ui.end_row();
+                                }
+                            });
+                        });
+                    });
             } else if !confirming && app.settings.section == Section::Appearance {
                 appearance(ui, app, colors);
             } else {

@@ -8,9 +8,15 @@ pub enum Command {
     Compose,
     Search,
     Capture,
+    Task,
 }
 
-pub const COMMANDS: [Command; 3] = [Command::Compose, Command::Search, Command::Capture];
+pub const COMMANDS: [Command; 4] = [
+    Command::Compose,
+    Command::Search,
+    Command::Capture,
+    Command::Task,
+];
 
 impl Command {
     pub fn label(self) -> &'static str {
@@ -18,6 +24,7 @@ impl Command {
             Self::Compose => "Быстрая запись",
             Self::Search => "Быстрый поиск",
             Self::Capture => "Скопировать и сохранить",
+            Self::Task => "Новая задача",
         }
     }
 
@@ -26,6 +33,7 @@ impl Command {
             Self::Compose => b' ',
             Self::Search => b'F',
             Self::Capture => b'C',
+            Self::Task => b'T',
         };
         Chord { modifiers: 3, key }
     }
@@ -35,6 +43,7 @@ impl Command {
             Self::Compose => "compose",
             Self::Search => "search",
             Self::Capture => "capture",
+            Self::Task => "task",
         }
     }
 }
@@ -104,7 +113,7 @@ impl fmt::Display for Chord {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Bindings(pub [Option<Chord>; 3]);
+pub struct Bindings(pub [Option<Chord>; COMMANDS.len()]);
 
 impl Default for Bindings {
     fn default() -> Self {
@@ -113,7 +122,7 @@ impl Default for Bindings {
 }
 
 impl Bindings {
-    pub const OFF: Self = Self([None; 3]);
+    pub const OFF: Self = Self([None; COMMANDS.len()]);
 
     pub fn get(self, command: Command) -> Option<Chord> {
         self.0[command as usize]
@@ -163,8 +172,17 @@ impl Bindings {
         let mut result = Self::OFF;
         let mut lines = text.lines();
         for cmd in COMMANDS {
-            let (name, value) = lines
-                .next()
+            let line = lines.next();
+            // Earlier profiles have three rows. Respect profiles that opted out
+            // of all global keys or already use Ctrl+Alt+T for another action.
+            if cmd == Command::Task && line.is_none() {
+                let key = cmd.default_chord();
+                if result != Self::OFF && !result.0.contains(&Some(key)) {
+                    result.0[cmd as usize] = Some(key);
+                }
+                continue;
+            }
+            let (name, value) = line
                 .and_then(|line| line.split_once('='))
                 .context("Неполный список сочетаний")?;
             ensure!(name == cmd.name(), "Ожидалось поле {}", cmd.name());

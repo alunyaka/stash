@@ -500,7 +500,11 @@ impl Finder {
                 if !entry.body.is_empty() {
                     // Empty task handles keep the preview read-only.
                     let end = entry.body.floor_char_boundary(16 * 1024);
-                    markdown::read_only(ui, &entry.body[..end], &[]);
+                    if let Some(language) = entry.syntax.as_deref() {
+                        note_syntax::read(ui, &entry.body[..end], language);
+                    } else {
+                        markdown::read_only(ui, &entry.body[..end], &[]);
+                    }
                     if end < entry.body.len() {
                         ui.label(small("Enter  Открыть запись целиком").color(colors.muted));
                     }

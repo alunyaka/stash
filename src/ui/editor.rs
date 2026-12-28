@@ -52,7 +52,6 @@ pub fn compose(app: &mut App, ctx: &Context) {
     let body_id = Id::new(if editing { "edit-body" } else { "draft" });
     // Dispatch after the editor so a paste and save in one frame never lose text.
     let mut save = app.confirm.is_none()
-        && !app.help
         && !app.settings.open
         && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
     TopBottomPanel::top("composer")
@@ -81,7 +80,8 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     if star(ui, draft.starred).clicked() {
                         draft.starred = !draft.starred;
                     }
-                    if tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted).clicked()
+                    if draft.syntax.is_none()
+                        && tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted).clicked()
                     {
                         insert_task(ctx, body_id, &mut draft.body);
                     }
@@ -172,7 +172,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     (height * 0.32).min(134.)
                 };
                 let now = chrono::Local::now().naive_local();
-                let suggestion = if editing {
+                let suggestion = if editing || draft.syntax.is_some() {
                     None
                 } else {
                     task_input::suggest(&draft.body, now)
@@ -184,19 +184,23 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     .max_height(text_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let response = suggest::body(
-                            ui,
-                            body_id,
-                            &mut draft.body,
-                            &app.catalog.tags,
-                            suggest::Body {
-                                height: text_height,
-                                font: FontId::monospace(14.),
-                                hint: "Введите текст или вставьте скриншот, код, файлы…",
-                                previous,
-                                auto: !editing && !app.disable_schedule,
-                            },
-                        );
+                        let response = if let Some(syntax) = draft.syntax.as_deref() {
+                            note_syntax::editor(ui, body_id, &mut draft.body, syntax, text_height)
+                        } else {
+                            suggest::body(
+                                ui,
+                                body_id,
+                                &mut draft.body,
+                                &app.catalog.tags,
+                                suggest::Body {
+                                    height: text_height,
+                                    font: FontId::monospace(14.),
+                                    hint: "Введите текст или вставьте скриншот, код, файлы…",
+                                    previous,
+                                    auto: !editing && !app.disable_schedule,
+                                },
+                            )
+                        };
                         if response.changed() && draft.body.is_empty() && !editing {
                             app.disable_schedule = false;
                         }
@@ -220,6 +224,10 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
+                    if note_syntax::picker(ui, &mut draft.syntax, ui.available_width() < 352.) {
+                        app.focus = true;
+                        ui.ctx().request_repaint();
+                    }
                     tag_field(
                         ui,
                         Id::new(if editing { "edit-tags" } else { "draft_tags" }),
@@ -391,11 +399,15 @@ pub fn detail(app: &mut App, ctx: &Context) {
     };
     let colors = palette(ctx);
     let starred = entry.starred;
+    let pinned = entry.pinned;
+    let mut pin = false;
+    let mut syntax = entry.syntax.clone();
+    let mut syntax_changed = false;
     let date = list::date(entry.created_at);
     let mut toggle = false;
     let mut edit = false;
     let mut transition = None;
-    let show_date = ctx.available_rect().width() > 440.;
+    let show_date = ctx.available_rect().width() > 488.;
     let batch = app.selection.as_ref().map(|ids| ids.len());
     TopBottomPanel::top("reader_header")
         .show_separator_line(false)
@@ -472,7 +484,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                 ui,
                                 icon::CODE,
                                 if app.raw_view {
-                                    "Показать Markdown"
+                                    "Вернуть форматирование"
                                 } else {
                                     "Показать исходный текст"
                                 },
@@ -489,6 +501,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             if trash {
                                 return;
                             }
+                            syntax_changed = note_syntax::picker(ui, &mut syntax, true);
                             if tool(
                                 ui,
                                 icon::TAG,
@@ -513,6 +526,19 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             edit = tool(ui, icon::PENCIL, "Редактировать · Ctrl+E", colors.muted)
                                 .clicked();
                             toggle = star(ui, starred).clicked();
+                            if crate::store::can_pin(&app.query, app.filter) {
+                                pin = tool(
+                                    ui,
+                                    if pinned {
+                                        icon::PUSH_PIN_SLASH
+                                    } else {
+                                        icon::PUSH_PIN
+                                    },
+                                    &list::pin_label(pinned, &app.query),
+                                    if pinned { colors.accent } else { colors.muted },
+                                )
+                                .clicked();
+                            }
                         });
                     if show_date {
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -523,6 +549,16 @@ pub fn detail(app: &mut App, ctx: &Context) {
                 },
             );
         });
+    if pin {
+        app.toggle_note_pin(idx);
+        ctx.request_repaint();
+        return;
+    }
+    if syntax_changed {
+        app.set_syntax(syntax.as_deref());
+        ctx.request_repaint();
+        return;
+    }
     if let Some(action) = transition {
         app.shelf_action(action);
         ctx.request_repaint();
@@ -625,6 +661,8 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                         .selectable(true)
                                         .wrap(),
                                 );
+                            } else if let Some(language) = entry.syntax.as_deref() {
+                                note_syntax::read(ui, &entry.body, language);
                             } else {
                                 let hidden;
                                 let tasks = if app.filter.hidden() {

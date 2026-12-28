@@ -92,13 +92,12 @@ fn can_change(app: &App) -> bool {
     !app.editing()
         && !app.tasks.editing()
         && !app.edit_tags
-        && !app.help
         && !app.settings.open
         && app.confirm.is_none()
         && !app.moving()
 }
 
-pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette, footer: f32) {
+pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
     let moving_tag = matches!(
         DragAndDrop::payload::<Drag>(ui.ctx()).as_deref(),
         Some(Drag::Tag(_))
@@ -138,9 +137,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette, footer: f32) {
         }
         1.
     } else {
-        list::section_header(app, ui, list::TAGS, "ТЕГИ")
+        list::tags_header(app, ui, colors)
     };
-    let height = (ui.available_height() - footer) * openness;
+    let height = ui.available_height() * openness;
     if height < 1. {
         app.tag_menu.take();
         return;
@@ -183,8 +182,42 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette, footer: f32) {
     }
 }
 
-// Tags are in depth-first order. Only descendants of an expanded
-// branch need rows, but the full path stays available for searches.
+pub(crate) struct TagRow {
+    index: usize,
+    depth: usize,
+    pinned: bool,
+}
+
+// Keep the catalog in its searchable, alphabetical order. Lift each pinned
+// branch once, retaining its unpinned descendants and original drop targets.
+pub(crate) fn tag_rows(catalog: &crate::store::Catalog) -> Vec<TagRow> {
+    let pins: std::collections::HashMap<_, _> = catalog
+        .pinned_tags
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+    let normal = pins.len();
+    let mut groups: Vec<Vec<TagRow>> = (0..=normal).map(|_| Vec::new()).collect();
+    let mut stack = Vec::new();
+    for (index, (name, _)) in catalog.tags.iter().enumerate() {
+        let depth = name.matches('/').take(stash::tags::MAX_DEPTH - 1).count();
+        stack.truncate(depth);
+        let pin = pins.get(name.as_str());
+        let (group, base) = pin.map_or_else(
+            || stack.last().copied().unwrap_or((normal, 0)),
+            |&group| (group, depth),
+        );
+        groups[group].push(TagRow {
+            index,
+            depth: depth - base,
+            pinned: pin.is_some(),
+        });
+        stack.push((group, base));
+    }
+    groups.into_iter().flatten().collect()
+}
+
 fn rows(
     app: &mut App,
     ui: &mut Ui,
@@ -202,13 +235,24 @@ fn rows(
     } else {
         app.query.trim().to_lowercase()
     };
-    for (index, (name, count)) in app.catalog.tags.iter().enumerate() {
-        let depth = name.matches('/').take(stash::tags::MAX_DEPTH - 1).count();
+    for (
+        position,
+        &TagRow {
+            index,
+            depth,
+            pinned,
+        },
+    ) in app.tag_rows.iter().enumerate()
+    {
+        let (name, count) = &app.catalog.tags[index];
         if hidden_under.is_some_and(|level| depth > level) {
             continue;
         }
         let path = name.to_lowercase();
-        let parent = app.catalog.has_children(index);
+        let parent = app
+            .tag_rows
+            .get(position + 1)
+            .is_some_and(|next| next.depth > depth);
         let expanded = app.expanded_tags.contains(&path);
         hidden_under = (parent && !expanded).then_some(depth);
         let selected = app.page != Page::Gallery
@@ -233,7 +277,11 @@ fn rows(
         }
         let mut label = area;
         let mut arrow_response = None;
-        let mut glyph = icon::TAG_SIMPLE;
+        let mut glyph = if app.catalog.has_children(index) {
+            icon::FOLDER_SIMPLE
+        } else {
+            icon::TAG_SIMPLE
+        };
         if parent {
             label.min.x += indent + 19.;
             let arrow = ui
@@ -279,7 +327,8 @@ fn rows(
         if !DragAndDrop::has_payload_of_type::<Drag>(ui.ctx()) {
             if enabled {
                 for part in std::iter::once(&row).chain(arrow_response.as_ref()) {
-                    if let Some(choice) = tag_actions::context_menu(&mut app.tag_menu, part, colors)
+                    if let Some(choice) =
+                        tag_actions::context_menu(&mut app.tag_menu, part, colors, pinned)
                     {
                         action = Some((choice, name.clone()));
                     }
@@ -329,14 +378,35 @@ fn rows(
         let x = indent + 27.;
         let badge = tag_icons::get(ui.ctx(), name).unwrap_or(tag_icons::Mark::Glyph(glyph));
         badge.paint(ui, area.left_center() + vec2(x, 0.), 17., icon_color);
-        let leaf = name
-            .splitn(stash::tags::MAX_DEPTH, '/')
-            .nth(depth)
-            .filter(|leaf| !leaf.is_empty())
-            .unwrap_or(name);
+        let leaf = if pinned {
+            p.text(
+                area.right_center() - vec2(35., 0.),
+                Align2::CENTER_CENTER,
+                icon::PUSH_PIN,
+                FontId::proportional(14.),
+                colors.rail_accent,
+            );
+            let full_width = p
+                .layout_no_wrap(name.clone(), bold_font(14.5), icon_color)
+                .size()
+                .x;
+            if full_width > area.width() - x - 63. {
+                name.rsplit('/').next().unwrap_or(name)
+            } else {
+                name.as_str()
+            }
+        } else {
+            name.splitn(stash::tags::MAX_DEPTH, '/')
+                .last()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(name)
+        };
         list::line(
             p,
-            Rect::from_min_max(area.min + vec2(x + 17., 0.), area.max - vec2(30., 0.)),
+            Rect::from_min_max(
+                area.min + vec2(x + 17., 0.),
+                area.max - vec2(if pinned { 46. } else { 30. }, 0.),
+            ),
             leaf,
             if selected {
                 bold_font(14.5)

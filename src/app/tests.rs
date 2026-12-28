@@ -589,8 +589,8 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
 }
 
 // Sidebar coordinates shared by the drag and context-menu scenarios.
-const FIRST_TAG_Y: f32 = 425.;
-const SECOND_TAG_Y: f32 = FIRST_TAG_Y + 37.;
+const FIRST_TAG_Y: f32 = 284.;
+const SECOND_TAG_Y: f32 = FIRST_TAG_Y + 28.;
 
 fn insert_note(s: &mut Session, body: &str, tags: Vec<String>) {
     let draft = Draft {
@@ -754,7 +754,8 @@ fn sidebar_headers_fold_independently_preserving_tags_and_preferences() {
     click(&mut s, arrow, egui::PointerButton::Primary);
     let tag = ("filter-tag", "блог/макеты");
     let start = widget_pos(&s, tag).y;
-    click_label(&mut s, "БИБЛИОТЕКА");
+    let disclosure = widget_pos(&s, "fold-notes");
+    click(&mut s, disclosure, egui::PointerButton::Primary);
     let intermediate = widget_pos(&s, tag).y;
     finish_sidebar_animation(&mut s);
     assert!(widget_pos(&s, tag).y < intermediate && intermediate < start);
@@ -763,7 +764,8 @@ fn sidebar_headers_fold_independently_preserving_tags_and_preferences() {
     finish_sidebar_animation(&mut s);
     assert!(s.ctx.read_response(egui::Id::new(tag)).is_none());
     assert_eq!(s.app.location.sidebar_sections(), 3);
-    click_label(&mut s, "БИБЛИОТЕКА");
+    let disclosure = widget_pos(&s, "fold-notes");
+    click(&mut s, disclosure, egui::PointerButton::Primary);
     finish_sidebar_animation(&mut s);
     assert_eq!(s.app.folded, 2);
     click_label(&mut s, "ТЕГИ");
@@ -806,30 +808,93 @@ fn sidebar_gallery_hides_results_and_reselecting_the_same_tag_returns_to_notes()
     assert_eq!(s.app.rows.len(), 1);
 }
 
+fn resize_main_window(s: &mut Session, width: f32, height: f32) {
+    for _ in 0..2 {
+        s.frame(RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            ..Default::default()
+        });
+    }
+}
+
 #[test]
-fn short_sidebar_fits_tags_and_narrow_rail_keeps_gallery_and_help() {
+fn sidebar_and_results_drag_independently_persist_and_reset_on_double_click() {
     let mut s = tag_session();
-    let resize = |s: &mut Session, width| {
-        for _ in 0..2 {
-            s.frame(RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(width, 420.),
-                )),
-                ..Default::default()
-            });
-        }
-    };
+    resize_main_window(&mut s, 1110., 690.);
+    let sidebar = ("resize-panel", 0_usize);
+    let list = ("resize-panel", 1_usize);
+    let start = widget_pos(&s, sidebar);
+    assert_eq!(start.x, 195.);
+    press_at(&mut s, start);
+    let target = egui::pos2(241., start.y);
+    s.event(Event::PointerMoved(target));
+    s.frame(RawInput::default());
+    assert_eq!(widget_pos(&s, sidebar).x, target.x);
+    assert_eq!(s.app.location.panel_widths(), [0., 0.]);
+    move_and_release(&mut s, target);
+    assert_eq!(s.app.location.panel_widths(), [241., 0.]);
+    let start = widget_pos(&s, list);
+    drag_to(&mut s, start, egui::pos2(640., start.y), false);
+    assert_eq!(s.app.panel_widths, [241., 399.]);
+    assert_eq!(s.app.location.panel_widths(), s.app.panel_widths);
+    assert_eq!(widget_pos(&s, list).x, 640.);
+
+    resize_main_window(&mut s, 680., 420.);
+    assert!(s.ctx.read_response(egui::Id::new(sidebar)).is_none());
+    assert!(widget_pos(&s, list).x <= 680. - 354.);
+    resize_main_window(&mut s, 1110., 690.);
+    assert_eq!(widget_pos(&s, list).x, 640.);
+    assert_eq!(widget_pos(&s, sidebar).x, 241.);
+    let reset = widget_pos(&s, sidebar);
+    for _ in 0..2 {
+        click(&mut s, reset, egui::PointerButton::Primary);
+    }
+    assert_eq!(s.app.location.panel_widths(), [0., 399.]);
+    assert_eq!(widget_pos(&s, sidebar).x, 195.);
+    assert_eq!(widget_pos(&s, list).x, 594.);
+    assert!(s.app.errors.is_empty());
+}
+
+#[test]
+fn sidebar_disclosure_only_folds_nested_filters_and_notes_remains_selectable() {
+    let mut s = tag_session();
+    click_label(&mut s, "Без тегов");
+    let disclosure = widget_pos(&s, "fold-notes");
+    click(&mut s, disclosure, egui::PointerButton::Primary);
+    finish_sidebar_animation(&mut s);
+    assert_eq!(s.app.filter, Filter::Untagged);
+    let output = s.frame(RawInput::default());
+    for label in ["Важные", "Без тегов", "Задачи"] {
+        assert!(!output
+            .shapes
+            .iter()
+            .any(|sh| matches!(&sh.shape, egui::Shape::Text(t)
+            if t.pos.x < 195. && t.galley.text() == label)));
+    }
+    click_label(&mut s, "Галерея");
+    assert!(s.app.page == Page::Gallery);
+    click_label(&mut s, "Заметки");
+    assert_eq!(s.app.filter, Filter::All);
+    assert!(s.app.page == Page::List);
+    assert_eq!(s.app.folded, 1);
+}
+
+#[test]
+fn short_sidebar_fits_tags_and_narrow_rail_keeps_gallery_and_settings() {
+    let mut s = tag_session();
     s.app.say("Сохранено");
-    resize(&mut s, 1110.);
+    resize_main_window(&mut s, 1110., 420.);
     click_label(&mut s, "блог");
     assert_eq!(s.app.query, "#блог");
     s.app.folded = 3;
-    resize(&mut s, 680.);
+    resize_main_window(&mut s, 680., 420.);
     click_label(&mut s, egui_phosphor::regular::IMAGES);
     assert!(s.app.page == Page::Gallery);
-    click_label(&mut s, egui_phosphor::regular::KEYBOARD);
-    assert!(s.app.help);
+    click_label(&mut s, egui_phosphor::regular::SLIDERS_HORIZONTAL);
+    assert!(s.app.settings.open);
 }
 
 #[test]
@@ -1051,7 +1116,7 @@ fn range_drag_from_the_middle_tags_only_the_selected_rows() {
     assert_eq!(s.app.catalog.untagged, 2);
     assert_checked(&s, &[]);
     assert!(s.app.filter == Filter::Untagged && s.app.errors.is_empty());
-    click_label(&mut s, "Все записи");
+    click_label(&mut s, "Заметки");
     let tagged: HashSet<_> = s
         .app
         .rows
@@ -1078,7 +1143,7 @@ fn range_anchor_follows_ids_on_load_more_and_refresh_but_resets_on_filter_change
     assert_checked(&s, &[1, 2]);
     click_card(&mut s, 5, "open", Modifiers::SHIFT);
     assert_checked(&s, &[2, 3, 4, 5]);
-    click_label(&mut s, "Все записи");
+    click_label(&mut s, "Заметки");
     assert!(s.app.selection.is_none());
     s.key(Modifiers::NONE, Key::ArrowDown);
     let pos = card_pos(&s, 3, "open");
@@ -1161,7 +1226,7 @@ fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
     let first = pos2(70., FIRST_TAG_Y);
     press_at(&mut s, first);
     s.event(Event::PointerMoved(pos2(70., SECOND_TAG_Y + 17.)));
-    s.event(Event::PointerMoved(pos2(70., 584.)));
+    s.event(Event::PointerMoved(pos2(70., 675.)));
     for _ in 0..110 {
         s.frame(RawInput::default());
     }
@@ -1552,7 +1617,7 @@ fn untagged_sidebar_search_and_switches_are_scoped_to_the_active_filter() {
     assert_eq!(s.app.filter, Filter::All);
     assert_eq!(s.app.rows.len(), 1);
     assert_eq!(s.app.query, "#работа");
-    click_label(&mut s, "Все записи");
+    click_label(&mut s, "Заметки");
     assert_eq!(s.app.rows.len(), 4);
 }
 
@@ -1984,4 +2049,122 @@ fn dropping_back_into_stash_skips_only_the_exported_file() {
     });
     assert!(s.app.page == Page::Compose);
     assert!(matches!(&s.app.draft.files[..],[Incoming::File(path)] if path==&other));
+}
+
+#[test]
+fn note_context_pin_is_scoped_and_new_notes_are_selected_below_global_pins() {
+    use egui::PointerButton::{Primary, Secondary};
+    let mut s = Session::new();
+    insert_note(&mut s, "Первая #проект #ещё", vec![]);
+    insert_note(&mut s, "Вторая #проект #ещё", vec![]);
+    let first = s.app.rows[1].id;
+    s.frame(RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1110., 690.),
+        )),
+        ..Default::default()
+    });
+    s.app.toggle_tag("#проект".into());
+    s.frame(RawInput::default());
+    let card = widget_pos(&s, ("open", first));
+    click(&mut s, card, Secondary);
+    assert!(s.app.note_menu.is_some());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.note_menu.is_none() && s.app.page == Page::List);
+    click(&mut s, card, Secondary);
+    click_label(&mut s, "Закрепить в #проект");
+    assert_eq!(s.app.rows[0].id, first);
+    assert!(s.app.rows[0].pinned);
+    s.app.toggle_tag("#ещё".into());
+    assert!(!s.app.rows[1].pinned);
+    s.app.select_filter(Filter::All);
+    assert_eq!(s.app.rows[1].id, first);
+    assert!(!s.app.rows[1].pinned);
+    finish_sidebar_animation(&mut s);
+    let pos = widget_pos(&s, ("open", first));
+    click(&mut s, pos, Primary);
+    assert_eq!(s.app.rows[s.app.selected].id, first);
+    click_label(&mut s, egui_phosphor::regular::PUSH_PIN);
+    assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
+    assert!(
+        s.app.rows[0].pinned && s.app.rows[0].id == first,
+        "{:?}",
+        s.app.rows
+    );
+    s.key(CTRL, Key::N);
+    s.event(Event::Paste("Новая заметка".into()));
+    s.key(CTRL, Key::Enter);
+    assert_eq!(s.app.rows[0].id, first);
+    assert_eq!(s.app.rows[s.app.selected].body, "Новая заметка");
+}
+
+#[test]
+fn pinning_a_nested_tag_lifts_its_branch_once_and_unpin_restores_position() {
+    use egui::PointerButton::{Primary, Secondary};
+    let mut s = tag_session();
+    insert_note(&mut s, "Тема #блог/макеты/веб", vec![]);
+    s.frame(RawInput::default());
+    let parent = widget_pos(&s, ("expand-tag", "блог"));
+    click(&mut s, parent, Primary);
+    let nested = ("filter-tag", "блог/макеты");
+    let child = ("filter-tag", "блог/макеты/веб");
+    let initial = widget_pos(&s, nested);
+    click(&mut s, initial, Secondary);
+    click_label(&mut s, "Закрепить тег");
+    assert_eq!(s.app.catalog.pinned_tags, ["блог/макеты"]);
+    assert_eq!(s.app.tag_rows.len(), s.app.catalog.tags.len());
+    s.frame(RawInput::default());
+    assert!(
+        widget_pos(&s, nested).y < initial.y,
+        "{:?}, {:?}",
+        initial,
+        widget_pos(&s, nested)
+    );
+    let expand = widget_pos(&s, ("expand-tag", "блог/макеты"));
+    click(&mut s, expand, Primary);
+    s.frame(RawInput::default());
+    assert!(widget_pos(&s, child).y < widget_pos(&s, ("filter-tag", "блог")).y);
+    let top = widget_pos(&s, nested);
+    click(&mut s, top, Secondary);
+    click_label(&mut s, "Открепить тег");
+    assert!(s.app.catalog.pinned_tags.is_empty());
+    s.frame(RawInput::default());
+    assert_eq!(widget_pos(&s, nested).y, initial.y);
+}
+
+#[test]
+fn whole_note_picker_preserves_code_on_copy_edit_and_reopening() {
+    use egui_phosphor::regular::BRACKETS_CURLY;
+    let mut s = Session::new();
+    let code = "#include <stdio.h>\n  // #пример\n- [ ] завтра в 10:00 звонок\n";
+    insert_note(&mut s, code, vec!["код".into()]);
+    assert_eq!(s.app.rows[0].tags, ["код", "пример"]);
+    click_label(&mut s, BRACKETS_CURLY);
+    click_label(&mut s, "C++");
+    assert_eq!(s.app.rows[0].syntax.as_deref(), Some("cpp"));
+    assert_eq!(s.app.rows[0].tags, ["код"]);
+    assert!(s.app.db.lock().unwrap().tasks().unwrap().is_empty());
+    s.key(CTRL, Key::E);
+    assert_eq!(s.app.active_draft().syntax.as_deref(), Some("cpp"));
+    let edited = format!("{code}- [ ] завтра в 11:00 пример #строка\n");
+    s.app.active_draft().body = edited.clone();
+    s.key(CTRL, Key::Enter);
+    assert_eq!(s.app.rows[0].body, edited);
+    assert_eq!(s.app.rows[0].tags, ["код"]);
+    let output = s
+        .ctx
+        .run(RawInput::default(), |ctx| s.app.copy_selected(ctx));
+    assert!(output
+        .platform_output
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd,egui::OutputCommand::CopyText(text) if text==&edited)));
+    s.app.refresh();
+    assert_eq!(s.app.rows[0].syntax.as_deref(), Some("cpp"));
+    click_label(&mut s, BRACKETS_CURLY);
+    click_label(&mut s, "Markdown");
+    assert_eq!(s.app.rows[0].syntax, None);
+    assert_eq!(s.app.rows[0].body, edited);
+    assert_eq!(s.app.rows[0].tags, ["код", "пример", "строка"]);
 }

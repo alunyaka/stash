@@ -3,6 +3,7 @@ use super::*;
 use crate::store::TagMove;
 
 pub(super) enum Action {
+    Pin,
     Rename,
     Icon,
     Delete,
@@ -11,6 +12,7 @@ pub(super) enum Action {
 impl Action {
     pub(super) fn open(self, app: &mut App, source: String) {
         match self {
+            Self::Pin => app.toggle_tag_pin(&source),
             Self::Rename => {
                 app.confirm = Some(Confirm::RenameTag {
                     name: leaf(&source).to_owned(),
@@ -35,6 +37,7 @@ pub(super) fn context_menu(
     manager: &mut menu::MenuRootManager,
     part: &Response,
     colors: Palette,
+    pinned: bool,
 ) -> Option<Action> {
     let owns_menu = manager.as_ref().is_some_and(|root| root.id == part.id);
     if !part.secondary_clicked() && !owns_menu {
@@ -42,15 +45,27 @@ pub(super) fn context_menu(
     }
     menu::MenuRoot::context_click_interaction(part, manager);
     // egui returns the inner response only when the menu closes.
-    manager.show(part, |ui| menu_items(ui, colors))?.inner
+    manager
+        .show(part, |ui| menu_items(ui, colors, pinned))?
+        .inner
 }
 
-fn menu_items(ui: &mut Ui, colors: Palette) -> Option<Action> {
+fn menu_items(ui: &mut Ui, colors: Palette, pinned: bool) -> Option<Action> {
     ui.set_min_width(176.);
     ui.spacing_mut().button_padding = vec2(10., 6.);
     ui.spacing_mut().item_spacing.y = 2.;
     let mut selected = None;
     for (icon, label, color, action) in [
+        if pinned {
+            (
+                icon::PUSH_PIN_SLASH,
+                "Открепить тег",
+                colors.ink,
+                Action::Pin,
+            )
+        } else {
+            (icon::PUSH_PIN, "Закрепить тег", colors.ink, Action::Pin)
+        },
         (icon::PENCIL, "Переименовать", colors.ink, Action::Rename),
         (icon::SHAPES, "Выбрать значок…", colors.ink, Action::Icon),
         (icon::TRASH, "Удалить", colors.red, Action::Delete),

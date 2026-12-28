@@ -22,6 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub enum Action {
     Compose,
+    Task,
     Search,
     Library,
     Capture(Result<crate::store::Draft, String>),
@@ -48,6 +49,7 @@ const COMPOSE: usize = 1;
 const LIBRARY: usize = 2;
 const QUIT: usize = 4;
 const NOTIFICATION: usize = 6;
+const TASK: usize = 7;
 const REBIND: u32 = WM_APP + 6;
 const TRAY: u32 = WM_APP + 1;
 const MENU: u32 = WM_APP + 2;
@@ -267,6 +269,7 @@ unsafe fn menu(hwnd: HWND) -> usize {
     }
     AppendMenuW(popup, MF_STRING, LIBRARY, w!("Открыть Stash"));
     AppendMenuW(popup, MF_STRING, COMPOSE, w!("Быстрая запись"));
+    AppendMenuW(popup, MF_STRING, TASK, w!("Новая задача"));
     AppendMenuW(popup, MF_SEPARATOR, 0, null());
     AppendMenuW(popup, MF_STRING, QUIT, w!("Выйти"));
     SetMenuDefaultItem(popup, LIBRARY as u32, 0);
@@ -366,6 +369,7 @@ fn run(
                 if let Some((cmd, chord)) = keys.lookup(msg.wParam) {
                     send(match cmd {
                         Command::Compose => Action::Compose,
+                        Command::Task => Action::Task,
                         Command::Search => Action::Search,
                         Command::Capture => {
                             Action::Capture(crate::capture::selection(chord.key.into()))
@@ -375,6 +379,7 @@ fn run(
             }
             MENU if msg.hwnd == hwnd => match msg.wParam {
                 COMPOSE => send(Action::Compose),
+                TASK => send(Action::Task),
                 LIBRARY => send(Action::Library),
                 NOTIFICATION => send(if reminder {
                     Action::NotificationClick

@@ -346,7 +346,7 @@ impl Store {
         let mut stmt = db.prepare(
             "SELECT e.id,c.body,c.tags,e.manual_tag_count FROM content c
              JOIN entries e ON e.id=c.rowid
-             WHERE e.id NOT IN (SELECT entry_id FROM shelves)
+             WHERE e.syntax IS NULL AND e.id NOT IN (SELECT entry_id FROM shelves)
              AND (instr(c.body, '[ ]')>0 OR instr(c.body, '[x]')>0 OR instr(c.body, '[X]')>0)
              ORDER BY c.rowid DESC",
         )?;
@@ -418,7 +418,7 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (mut body, labels, count): (String, String, Option<usize>) = tx.query_row(
-            "SELECT c.body,c.tags,e.manual_tag_count FROM content c JOIN entries e ON e.id=c.rowid WHERE e.id=?",
+            "SELECT c.body,c.tags,e.manual_tag_count FROM content c JOIN entries e ON e.id=c.rowid WHERE e.id=? AND e.syntax IS NULL",
             [task.entry_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         ).context("Запись не найдена")?;
         let manual = manual_tags(&labels, count)?;
@@ -541,6 +541,7 @@ mod tests {
         let id = store.insert(&Draft {
             body: body.into(),
             tags: vec!["ручной".into()],
+            syntax: None,
             starred: true,
             files: vec![Incoming::File(file.clone())],
         })?;
