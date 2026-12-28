@@ -1,4 +1,5 @@
 //! Markdown preview. Only task checkboxes can request a change to the source.
+mod fold;
 mod mark;
 pub(super) mod syntax;
 mod table;
@@ -250,6 +251,7 @@ struct Block<'a> {
     marker: Option<Marker<'a>>,
     clicked: Option<usize>,
     heading: Option<HeadingLevel>,
+    section: Option<fold::Heading>,
     language: Option<String>,
     raw_indented_code: bool,
     read_only: bool,
@@ -356,6 +358,9 @@ impl Block<'_> {
             left: indent,
             ..Default::default()
         };
+        if block.section.as_ref().is_some_and(|s| s.foldable) {
+            margin.left += 24;
+        }
         let mut frame = Frame::new();
         if quotes > 0 {
             margin.top = 10;
@@ -376,7 +381,14 @@ impl Block<'_> {
                 if let Some(lang) = block.language {
                     code_block(ui, &lang, &block.text.text, colors);
                 } else if !block.text.text.is_empty() {
-                    first_line = paragraph(ui, block.text, &block.links, &block.inline, colors);
+                    first_line = paragraph(
+                        ui,
+                        block.text,
+                        &block.links,
+                        &block.inline,
+                        colors,
+                        block.section.as_ref(),
+                    );
                 } else {
                     ui.add_space(22.);
                 }
@@ -386,6 +398,9 @@ impl Block<'_> {
             })
             .response
             .rect;
+        if let Some(section) = block.section {
+            section.control(ui, rect, first_line, colors);
+        }
         let p = ui.painter();
         if quotes > 0 {
             p.rect_filled(
@@ -558,6 +573,7 @@ fn paragraph(
     links: &[(Range<usize>, Destination)],
     inline: &[Inline],
     colors: &Palette,
+    section: Option<&fold::Heading>,
 ) -> f32 {
     let tail = inline.last().copied().map_or(0., Inline::padding);
     text.wrap.max_width = (ui.available_width() - tail).max(1.);
@@ -568,6 +584,9 @@ fn paragraph(
         .any(|kind| *kind != Inline::Text)
         .then(|| ui.painter().add(Shape::Noop));
     let response = ui.add(Label::new(galley.clone()).selectable(true));
+    if let Some(section) = section {
+        section.menu(&response, &galley.job.text);
+    }
     if let Some(layer) = background {
         let mut shapes = Vec::new();
         let origin = response.rect.min.to_vec2();
@@ -637,10 +656,14 @@ fn paragraph(
     first_line
 }
 
-pub(super) fn render(ui: &mut Ui, body: &str, tasks: &[&Task]) -> Option<usize> {
-    ui.scope(|ui| {
+pub(super) fn render(ui: &mut Ui, note: i64, body: &str, tasks: &[&Task]) -> Option<usize> {
+    ui.push_id(("note-reader", note), |ui| {
         ui.spacing_mut().item_spacing.y = 0.;
-        render_blocks(ui, body, tasks, false)
+        let mut sections = fold::Sections::new(ui.ctx(), body, note);
+        let marker = render_blocks(ui, body, tasks, Some(&mut sections));
+        ui.ctx()
+            .data_mut(|d| d.remove::<String>(Id::new("jump-heading")));
+        marker
     })
     .inner
 }
@@ -648,11 +671,17 @@ pub(super) fn render(ui: &mut Ui, body: &str, tasks: &[&Task]) -> Option<usize> 
 pub(super) fn read_only(ui: &mut Ui, body: &str, tasks: &[&Task]) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.;
-        let _ = render_blocks(ui, body, tasks, true);
+        let _ = render_blocks(ui, body, tasks, None);
     });
 }
 
-fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> Option<usize> {
+fn render_blocks(
+    ui: &mut Ui,
+    body: &str,
+    tasks: &[&Task],
+    mut sections: Option<&mut fold::Sections>,
+) -> Option<usize> {
+    let read_only = sections.is_none();
     let colors = palette(ui.ctx());
     // Defer the hashtag parser until a plain text span actually contains '#'.
     let mut tags = std::iter::once(body)
@@ -667,6 +696,12 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
     let mut hidden = 0..0;
     let mut table = table::Table::default();
     for (mut event, mut span) in parse(body).into_offset_iter() {
+        if sections
+            .as_ref()
+            .is_some_and(|s| s.hidden.contains(&span.start))
+        {
+            continue;
+        }
         // Clip the task suffix in the event stream. Parsing the original
         // source keeps byte offsets valid for nested tasks, tags and links.
         if let Event::Text(text) = &mut event {
@@ -737,7 +772,12 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
                 block.flush(ui, depth, quotes, &colors);
                 quotes -= 1;
             }
-            Event::Start(Tag::Heading { level, .. }) => block.heading = Some(level),
+            Event::Start(Tag::Heading { level, .. }) => {
+                block.heading = Some(level);
+                block.section = sections
+                    .as_mut()
+                    .and_then(|s| s.heading(ui.ctx(), body, span.start));
+            }
             Event::Start(Tag::Paragraph) if depth == 0 && !quote => {
                 let prefix = body[..span.start].rsplit('\n').next().unwrap_or_default();
                 if !prefix.is_empty() && prefix.trim().is_empty() {
@@ -878,7 +918,7 @@ mod tests {
         ctx.run(Default::default(), |ctx| {
             let tasks = stash::store::tasks::parse(1, body, &[]);
             let refs = tasks.iter().collect::<Vec<_>>();
-            CentralPanel::default().show(ctx, |ui| render(ui, body, &refs));
+            CentralPanel::default().show(ctx, |ui| render(ui, 1, body, &refs));
         })
     }
 
@@ -919,6 +959,7 @@ mod tests {
                     ui.set_width(245.);
                     render(
                         ui,
+                        1,
                         "| А | Б | В | Г | Д |\n|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 |",
                         &[],
                     );
@@ -1033,7 +1074,7 @@ mod tests {
                 },
                 |ctx| {
                     CentralPanel::default().show(ctx, |ui| {
-                        clicked = render(ui, body, &refs);
+                        clicked = render(ui, 1, body, &refs);
                     });
                 },
             );
@@ -1145,7 +1186,7 @@ mod tests {
         fonts::apply(&ctx, &prefs).unwrap();
         let output = ctx.run(Default::default(), |ctx| {
             CentralPanel::default().show(ctx, |ui| {
-                render(ui, "# Тема\n\nСм. `файл`\n\n~~~sql\nSELECT 1\n~~~", &[]);
+                render(ui, 1, "# Тема\n\nСм. `файл`\n\n~~~sql\nSELECT 1\n~~~", &[]);
                 super::super::note_syntax::read(ui, "Пример", "text");
                 super::super::note_syntax::read(ui, "SELECT 2", "sql");
             });

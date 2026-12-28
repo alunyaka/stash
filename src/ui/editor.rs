@@ -733,7 +733,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                     markdown::read_only(ui, &entry.body, &tasks);
                                     None
                                 } else {
-                                    markdown::render(ui, &entry.body, &tasks)
+                                    markdown::render(ui, entry.id, &entry.body, &tasks)
                                 };
                                 if let Some(marker) = marker {
                                     toggle_task =

@@ -76,6 +76,7 @@ impl Table {
                                                         &cell.links,
                                                         &cell.inline,
                                                         colors,
+                                                        None,
                                                     );
                                                 }
                                             },
