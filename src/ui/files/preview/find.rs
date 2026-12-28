@@ -256,7 +256,13 @@ mod tests {
                     },
                     |ctx| {
                         CentralPanel::default().show(ctx, |ui| {
-                            preview.show(ui, &file, &mut wrap, palette(ctx));
+                            preview.show(
+                                ui,
+                                &file,
+                                &mut wrap,
+                                palette(ctx),
+                                crate::store::links::Target::File(1, 0),
+                            );
                         });
                     },
                 );

@@ -216,7 +216,7 @@ pub(super) fn editor(
         // switched this editor to code. Never suggest tags for comments.
         suggest::field(ui, id, body, suggest::Source::InlineSnippet, tags, draw)
     } else {
-        draw(ui, body).response
+        suggest::field(ui, id, body, suggest::Source::Code, tags, draw)
     }
 }
 

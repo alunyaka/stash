@@ -75,16 +75,22 @@ pub(crate) struct Preview {
     reset_scroll: Option<Align>,
     copied: Option<Instant>,
     find: Option<Find>,
+    pub(crate) binary: bool,
 }
 
 impl Preview {
     pub(super) fn open(ctx: &Context, index: usize, file: &Attachment) -> Self {
         let mut preview = Self {
             path: file.path.clone(),
+            binary: is_binary_format(&crate::store::file_format(&file.name)),
             index,
             ..Default::default()
         };
-        preview.load(ctx, file, TextRequest::First);
+        // A wiki link can point at an archive, executable or other opaque
+        // attachment. Show its metadata without launching or parsing it.
+        if !preview.binary {
+            preview.load(ctx, file, TextRequest::First);
+        }
         preview
     }
 
@@ -118,6 +124,7 @@ impl Preview {
         file: &Attachment,
         wrap: &mut bool,
         c: Palette,
+        target: crate::store::links::Target,
     ) -> bool {
         let page = self.result.get().and_then(|r| r.as_ref().ok());
         let mut close = false;
@@ -165,17 +172,23 @@ impl Preview {
                         *wrap = !*wrap;
                     }
                 }
-                toggle_find = tool(
-                    ui,
-                    icon::MAGNIFYING_GLASS,
-                    "Найти в файле  (Ctrl+F)",
-                    if self.find.is_some() {
-                        c.accent
-                    } else {
-                        c.muted
-                    },
-                )
-                .clicked();
+                if links::catalog(ui.ctx()).get(target).is_some()
+                    && tool(ui, icon::LINK, "Ссылки и обратные ссылки", c.muted).clicked()
+                {
+                    links::show(ui.ctx(), target);
+                }
+                toggle_find = !self.binary
+                    && tool(
+                        ui,
+                        icon::MAGNIFYING_GLASS,
+                        "Найти в файле  (Ctrl+F)",
+                        if self.find.is_some() {
+                            c.accent
+                        } else {
+                            c.muted
+                        },
+                    )
+                    .clicked();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(Label::new(bold(&file.name, 17.).color(c.ink)).truncate())
                         .on_hover_text(&file.name);
@@ -184,6 +197,35 @@ impl Preview {
         );
         if close {
             return true;
+        }
+        if self.binary {
+            ui.label(
+                small(format!(
+                    "{}  ·  {}",
+                    crate::store::file_format(&file.name),
+                    attachment::size(file.size)
+                ))
+                .color(c.muted),
+            );
+            ui.label(small("Для этого формата нет предпросмотра.").color(c.muted));
+            ScrollArea::vertical()
+                .id_salt(("file-links", target))
+                .show(ui, |ui| {
+                    links::related(ui, &links::catalog(ui.ctx()), target, 5)
+                });
+            return false;
+        }
+        if self.find.is_none() {
+            let index = links::catalog(ui.ctx());
+            let count = index.backlinks(target).len() + index.outgoing(target).len();
+            if count > 0 && ui.available_height() < 270. {
+                if compact_button(ui, format!("{}  Связи  ·  {count}", icon::LINK)).clicked()
+                {
+                    links::show(ui.ctx(), target);
+                }
+            } else {
+                links::related(ui, &index, target, 1);
+            }
         }
         if toggle_find && !self.close_find(ui.ctx()) {
             self.find(ui.ctx());

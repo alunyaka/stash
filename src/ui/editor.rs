@@ -797,6 +797,21 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                 }
                             }
                         });
+                        use stash::store::links::Target;
+                        let target = if entry.syntax.is_some() {
+                            Target::Snippet(entry.id)
+                        } else {
+                            Target::Note(entry.id)
+                        };
+                        if app.links.get(target).is_some() {
+                            links::related(ui, &app.links, target, 5);
+                            if compact_button(ui, format!("{}  Связать", icon::LINK))
+                                .on_hover_text("Все ссылки и обратные ссылки")
+                                .clicked()
+                            {
+                                links::show(ctx, target);
+                            }
+                        }
                         ui.add_space(16.);
                     });
                 });
@@ -832,6 +847,6 @@ pub fn detail(app: &mut App, ctx: &Context) {
             app.filter_changed();
             return;
         }
-        app.toggle_tag(query);
+        app.tag_clicked(ctx, query);
     }
 }

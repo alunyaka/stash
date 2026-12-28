@@ -1,5 +1,5 @@
 //! Extract and relocate hashtags in source Markdown without reformatting it.
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -185,8 +185,18 @@ pub fn active(text: &str, cursor: usize) -> Option<Range<usize>> {
     Some(start..start + 1 + raw.chars().count())
 }
 
+/// Byte position inside Markdown that should suppress link completion.
+/// Wiki links themselves remain editable, hence no ENABLE_WIKILINKS here.
+pub fn protected_at(text: &str, position: usize) -> bool {
+    protected_ranges(text, Options::empty()).any(|range| range.contains(&position))
+}
+
 pub(crate) fn protected(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
-    Parser::new(text)
+    protected_ranges(text, Options::ENABLE_WIKILINKS)
+}
+
+fn protected_ranges(text: &str, options: Options) -> impl Iterator<Item = Range<usize>> + '_ {
+    Parser::new_ext(text, options)
         .into_offset_iter()
         .filter_map(|(event, span)| match event {
             Event::Code(_)

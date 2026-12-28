@@ -1,11 +1,12 @@
-//! In-place tag completion shared by the library and quick editor.
+//! In-place tag and wikilink completion shared by the library and quick editor.
+mod wiki;
 use super::*;
 use eframe::egui::{
     text::{CCursor, CCursorRange},
     text_edit::TextEditOutput,
 };
 use stash::snippets;
-use std::{ops::Range, sync::Arc};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 const ROW: f32 = 27.;
 const PAD: f32 = 4.;
@@ -15,8 +16,30 @@ pub(super) enum Source {
     Body,
     Manual,
     InlineSnippet,
+    Code,
     TaskTitle,
     TaskTags,
+}
+
+enum Choices {
+    Tags(Vec<String>),
+    Links(wiki::Matches),
+}
+
+impl Choices {
+    fn len(&self) -> usize {
+        match self {
+            Self::Tags(tags) => tags.len(),
+            Self::Links(links) => links.len(),
+        }
+    }
+
+    fn replacement(&self, index: usize) -> Cow<'_, str> {
+        match self {
+            Self::Tags(tags) => Cow::Borrowed(&tags[index]),
+            Self::Links(links) => Cow::Owned(links.replacement(index)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -29,7 +52,7 @@ struct Menu {
     fragment: String,
     // One snapshot per text change. Cursor movement reuses it and paints
     // only the rows that fit in the viewport, even for a large tag tree.
-    choices: Arc<[String]>,
+    choices: Arc<Choices>,
     selected: usize,
     rect: Rect,
     first: usize,
@@ -66,13 +89,15 @@ fn manual_span(text: &str, cursor: usize) -> Option<Range<usize>> {
 }
 
 impl Menu {
-    fn new(
-        field: Id,
+    fn tag_choices(
         text: &str,
         cursor: usize,
         source: Source,
         tags: &[(String, usize)],
-    ) -> Option<Self> {
+    ) -> Option<(Range<usize>, Vec<String>)> {
+        if source == Source::Code {
+            return None;
+        }
         let span = if !matches!(source, Source::Manual | Source::TaskTags) {
             stash::tags::active(text, cursor)?
         } else {
@@ -111,18 +136,43 @@ impl Menu {
         if !languages {
             choices.sort_by_key(|tag| snippets::is_snippet(tag));
         }
+        Some((span, choices))
+    }
+
+    fn new(
+        ctx: &Context,
+        field: Id,
+        text: &str,
+        cursor: usize,
+        source: Source,
+        tags: &[(String, usize)],
+    ) -> Option<Self> {
+        let (span, choices) = if let Some(part) = wiki::active(text, cursor, source) {
+            let links = wiki::Matches::new(ctx, &part)?;
+            (part.span, Choices::Links(links))
+        } else {
+            let (span, tags) = Self::tag_choices(text, cursor, source, tags)?;
+            (span, Choices::Tags(tags))
+        };
         Some(Self {
             source,
             field,
             pass: 0,
+            fragment: text.char_range(span.clone()).to_owned(),
             span,
             cursor,
-            fragment: fragment.into(),
-            choices: choices.into(),
+            choices: Arc::new(choices),
             selected: 0,
             rect: Rect::NOTHING,
             first: 0,
         })
+    }
+
+    fn row_height(&self) -> f32 {
+        match self.choices.as_ref() {
+            Choices::Tags(_) => ROW,
+            Choices::Links(_) => 42.,
+        }
     }
 
     // Consume only unmodified navigation keys while the list is actually visible.
@@ -132,10 +182,29 @@ impl Menu {
             if input.pointer.primary_pressed() {
                 if let Some(pos) = input.pointer.interact_pos() {
                     if self.rect.shrink(PAD).contains(pos) {
-                        let row = ((pos.y - self.rect.top() - PAD) / ROW) as usize;
+                        let row = ((pos.y - self.rect.top() - PAD) / self.row_height()) as usize;
                         self.selected = (self.first + row).min(self.choices.len() - 1);
                         return true;
                     }
+                }
+            }
+            let visible = ((self.rect.height() - 2. * PAD) / self.row_height()).round() as usize;
+            if (1..self.choices.len()).contains(&visible)
+                && input.modifiers.is_none()
+                && input
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|p| self.rect.contains(p))
+            {
+                let scroll = std::mem::take(&mut input.raw_scroll_delta.y);
+                input.smooth_scroll_delta.y = 0.;
+                if scroll != 0. {
+                    let step = if scroll < 0. { 1 } else { -1 };
+                    self.first = self
+                        .first
+                        .saturating_add_signed(step)
+                        .min(self.choices.len() - visible);
+                    self.selected = self.selected.clamp(self.first, self.first + visible - 1);
                 }
             }
             // A final character and Enter can arrive in one frame. Never
@@ -158,7 +227,8 @@ impl Menu {
     }
 
     fn apply(&self, ctx: &Context, text: &mut String) {
-        let chosen = &self.choices[self.selected];
+        let replacement = self.choices.replacement(self.selected);
+        let chosen = replacement.as_ref();
         text.delete_char_range(self.span.clone());
         let previous = (self.source == Source::Manual && snippets::is_snippet(chosen))
             .then(|| crate::app::parse_tags(text))
@@ -181,9 +251,10 @@ impl Menu {
         let below = bounds.bottom() - caret.bottom() - PAD;
         let above = caret.top() - bounds.top() - PAD;
         let rows = self.choices.len().min(6);
-        let up = below < ROW * rows as f32 + 2. * PAD && above > below;
+        let height = self.row_height();
+        let up = below < height * rows as f32 + 2. * PAD && above > below;
         let space = if up { above } else { below };
-        let visible = rows.min(((space - 2. * PAD) / ROW) as usize);
+        let visible = rows.min(((space - 2. * PAD) / height) as usize);
         if visible == 0 || bounds.width() < 80. {
             return;
         }
@@ -192,7 +263,14 @@ impl Menu {
             .min(self.selected)
             .max((self.selected + 1).saturating_sub(visible))
             .min(self.choices.len() - visible);
-        let size = vec2(235_f32.min(bounds.width()), ROW * visible as f32 + 2. * PAD);
+        let width: f32 = match self.choices.as_ref() {
+            Choices::Tags(_) => 235.,
+            Choices::Links(_) => 360.,
+        };
+        let size = vec2(
+            width.min(bounds.width()),
+            height * visible as f32 + 2. * PAD,
+        );
         let x = caret.left().clamp(bounds.left(), bounds.right() - size.x);
         let y = if up {
             caret.top() - PAD - size.y
@@ -220,8 +298,8 @@ impl Menu {
                 );
                 let pointer = ui.input(|i| i.pointer.hover_pos());
                 for i in self.first..self.first + visible {
-                    let start = self.rect.min + vec2(PAD, PAD + (i - self.first) as f32 * ROW);
-                    let row = Rect::from_min_size(start, vec2(size.x - 2. * PAD, ROW));
+                    let start = self.rect.min + vec2(PAD, PAD + (i - self.first) as f32 * height);
+                    let row = Rect::from_min_size(start, vec2(size.x - 2. * PAD, height));
                     let hover = pointer.is_some_and(|pos| row.contains(pos));
                     if hover {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -239,8 +317,15 @@ impl Menu {
                         };
                         p.rect_filled(row, 6, fill);
                     }
+                    let tag = match self.choices.as_ref() {
+                        Choices::Links(links) => {
+                            links.draw(ui, row, i, selected, colors);
+                            continue;
+                        }
+                        Choices::Tags(tags) => &tags[i],
+                    };
                     let mut offset = 8.;
-                    if let Some(mark) = tag_icons::get(ctx, &self.choices[i]) {
+                    if let Some(mark) = tag_icons::get(ctx, tag) {
                         mark.paint(
                             ui,
                             row.left_center() + vec2(15., 0.),
@@ -256,10 +341,19 @@ impl Menu {
                     p.with_clip_rect(row.shrink(3.)).text(
                         row.left_center() + vec2(offset, 0.),
                         Align2::LEFT_CENTER,
-                        &self.choices[i],
+                        tag,
                         FontId::proportional(14.),
                         if selected { colors.accent } else { colors.ink },
                     );
+                }
+                if visible < self.choices.len() {
+                    let height = self.rect.height() - 2. * PAD;
+                    let count = self.choices.len() as f32;
+                    let thumb = (height * visible as f32 / count).max(10.);
+                    let y = (height - thumb) * self.first as f32
+                        / (self.choices.len() - visible) as f32;
+                    let pos = pos2(self.rect.right() - PAD, self.rect.top() + PAD + y);
+                    p.rect_filled(Rect::from_min_size(pos, vec2(2., thumb)), 1, colors.muted);
                 }
             });
         ctx.memory_mut(|m| {
@@ -308,7 +402,7 @@ pub(super) fn field(
     if let Some(range) = out.cursor_range.filter(|r| r.is_empty()) {
         let cursor = range.primary.ccursor.index;
         let menu = if out.response.changed() {
-            Menu::new(id, text, cursor, source, tags)
+            Menu::new(ui.ctx(), id, text, cursor, source, tags)
         } else {
             previous.filter(|m| m.cursor == cursor && m.fragment == text.char_range(m.span.clone()))
         };
@@ -412,7 +506,7 @@ mod tests {
         ]
     }
 
-    fn press(key: Key) -> Event {
+    pub(super) fn press(key: Key) -> Event {
         Event::Key {
             key,
             physical_key: None,
@@ -422,7 +516,7 @@ mod tests {
         }
     }
 
-    fn frame(ctx: &Context, text: &mut String, multiline: bool, events: Vec<Event>) {
+    pub(super) fn frame(ctx: &Context, text: &mut String, multiline: bool, events: Vec<Event>) {
         frame_with_tags(ctx, text, multiline, events, &catalog());
     }
 
@@ -484,26 +578,22 @@ mod tests {
             ("snippets/yara".into(), 0),
             ("работа".into(), 1),
         ];
-        let menu = |s: &str, field| Menu::new(Id::new("body"), s, s.chars().count(), field, &tags);
+        let menu = |s: &str, field| {
+            Menu::tag_choices(s, s.chars().count(), field, &tags).map(|(_, tags)| tags)
+        };
+        assert_eq!(menu("#", Source::Body).unwrap(), &["#работа", "#snippets"]);
         assert_eq!(
-            &*menu("#", Source::Body).unwrap().choices,
-            &["#работа", "#snippets"]
-        );
-        assert_eq!(
-            &*menu("sni", Source::Manual).unwrap().choices,
+            menu("sni", Source::Manual).unwrap(),
             &["snippets", "snippets/python", "snippets/yara"]
         );
         assert!(menu("#snippets", Source::Body).is_none());
-        assert_eq!(
-            &*menu("#", Source::TaskTitle).unwrap().choices,
-            &["#работа"]
-        );
+        assert_eq!(menu("#", Source::TaskTitle).unwrap(), &["#работа"]);
         assert!(menu("sni", Source::TaskTags).is_none());
         let js = [("snippets/js".into(), 0), ("snippets/json".into(), 0)];
         let exact = "#snippets/js";
-        assert!(Menu::new(Id::new("tags"), exact, exact.len(), Source::Manual, &js).is_none());
+        assert!(Menu::tag_choices(exact, exact.len(), Source::Manual, &js).is_none());
         assert_eq!(
-            &*menu("#snippets/", Source::InlineSnippet).unwrap().choices,
+            menu("#snippets/", Source::InlineSnippet).unwrap(),
             &["#snippets/python", "#snippets/yara"]
         );
         assert!(menu("#snippets/yara\n// #ра", Source::InlineSnippet).is_none());
@@ -515,6 +605,7 @@ mod tests {
         let tags = vec![("snippets/yara".into(), 0)];
         let mut text = "работа, snippets/python #snippets/y".to_owned();
         let choice = Menu::new(
+            &ctx,
             Id::new("tags"),
             &text,
             text.chars().count(),
@@ -526,6 +617,7 @@ mod tests {
         assert_eq!(text, "работа snippets/yara");
         let mut body = "snippets/python #snippets/y".to_owned();
         let choice = Menu::new(
+            &ctx,
             Id::new("body"),
             &body,
             body.chars().count(),
@@ -611,12 +703,20 @@ mod tests {
     fn completing_in_the_middle_preserves_surrounding_text() {
         let ctx = Context::default();
         let mut text = "📂 «#рАзное» потом".to_string();
-        let menu = Menu::new(Id::new("edit"), &text, 6, Source::Body, &catalog()).unwrap();
+        let menu = Menu::new(&ctx, Id::new("edit"), &text, 6, Source::Body, &catalog()).unwrap();
         menu.apply(&ctx, &mut text);
         assert_eq!(text, "📂 «#Работа» потом");
         for source in ["обычный текст", "`#ра`", "~~~\n#ра\n~~~"] {
             let cursor = source.trim_end_matches(['`', '~', '\n']).chars().count();
-            assert!(Menu::new(Id::new("edit"), source, cursor, Source::Body, &catalog()).is_none());
+            assert!(Menu::new(
+                &ctx,
+                Id::new("edit"),
+                source,
+                cursor,
+                Source::Body,
+                &catalog()
+            )
+            .is_none());
         }
     }
 

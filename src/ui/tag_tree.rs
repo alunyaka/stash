@@ -253,7 +253,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
         app.tag_menu.take();
     }
     if let Some(query) = tag {
-        app.toggle_tag(query);
+        app.tag_clicked(ui.ctx(), query);
     }
     if let Some(source) = DragAndDrop::payload::<Drag>(ui.ctx()) {
         if !can_change(app) || !ui.input(|i| i.focused) {
@@ -524,6 +524,9 @@ fn rows(
                             "Перетащите для переноса или нажмите правой кнопкой для изменения"
                         };
                         ui.label(format!("#{name}\n{hint}"));
+                        if !builtin {
+                            ui.label("Щелчок — обзор тега. Ctrl+щелчок — фильтр в разделе");
+                        }
                     }
                 });
             }

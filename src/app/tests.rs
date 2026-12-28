@@ -813,7 +813,7 @@ fn sidebar_folded_tags_open_only_for_the_duration_of_a_note_drag() {
 }
 
 #[test]
-fn sidebar_gallery_hides_results_and_reselecting_the_same_tag_returns_to_notes() {
+fn sidebar_gallery_hides_results_and_reselecting_the_same_tag_opens_overview() {
     let mut s = tag_session();
     click_label(&mut s, "работа");
     assert_eq!(s.app.query, "#работа");
@@ -822,6 +822,8 @@ fn sidebar_gallery_hides_results_and_reselecting_the_same_tag_returns_to_notes()
     assert!(s.app.page == Page::Gallery);
     assert!(s.ctx.read_response(egui::Id::new("query")).is_none());
     click_label(&mut s, "работа");
+    assert!(s.app.page == Page::Tag);
+    click_label(&mut s, "Заметки");
     assert!(s.app.page == Page::List);
     assert_eq!(s.app.query, "#работа");
     assert_eq!(s.app.rows.len(), 1);
@@ -1658,6 +1660,8 @@ fn untagged_sidebar_search_and_switches_are_scoped_to_the_active_filter() {
     assert_eq!(s.app.rows.len(), 2);
     click_label(&mut s, "Без тегов");
     click_label(&mut s, "работа");
+    assert!(s.app.page == Page::Tag);
+    click_label(&mut s, "Заметки");
     assert_eq!(s.app.filter, Filter::Notes);
     assert_eq!(s.app.rows.len(), 1);
     assert_eq!(s.app.query, "#работа");
@@ -2760,4 +2764,6 @@ fn file_page_rename_uses_name_without_extension_and_refreshes_library() {
     assert_eq!(s.app.rows[s.app.selected].id, id);
 }
 
+mod links;
 mod sections;
+mod tag_overview;

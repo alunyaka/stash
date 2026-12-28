@@ -45,10 +45,10 @@ impl Scope {
     }
 }
 
-fn matches_tag(task: &Task, key: &str) -> bool {
+fn matches_tag(task: &Task, key: &str, exact: bool) -> bool {
     task.tags.iter().chain(&task.inherited_tags).any(|name| {
         let name = name.to_lowercase();
-        name == key || name.strip_prefix(key).is_some_and(|r| r.starts_with('/'))
+        name == key || !exact && name.strip_prefix(key).is_some_and(|r| r.starts_with('/'))
     })
 }
 
@@ -58,10 +58,12 @@ pub struct TaskView {
     scope: Scope,
     query: String,
     pub(crate) tag: String,
+    pub(crate) exact_tag: bool,
     priority: u8,
     form: Option<Form>,
     reset_scroll: bool,
     reveal: Option<i64>,
+    target: Option<(i64, usize)>,
 }
 
 impl TaskView {
@@ -110,6 +112,8 @@ impl TaskView {
     // Sidebar navigation resets local filters while keeping the shared tag.
     // Tabs inside the task list refine the existing search.
     pub(super) fn set_scope(&mut self, scope: Scope) {
+        self.target = None;
+        self.exact_tag = false;
         self.scope = scope;
         self.priority = 0;
         self.query.clear();
@@ -122,9 +126,23 @@ impl TaskView {
         self.items
             .iter()
             .filter(|task| {
-                scope.includes(task, today) && (tag.is_empty() || matches_tag(task, &tag))
+                scope.includes(task, today)
+                    && (tag.is_empty() || matches_tag(task, &tag, self.exact_tag))
             })
             .count()
+    }
+
+    pub(crate) fn show_target(&mut self, id: i64, marker: usize) {
+        self.reset_filters();
+        if self
+            .items
+            .iter()
+            .any(|t| t.entry_id == id && t.marker == marker && t.done)
+        {
+            self.scope = Scope::Done;
+        }
+        self.reveal = Some(id);
+        self.target = Some((id, marker));
     }
 
     pub(crate) fn show_saved(&mut self, id: i64) {
@@ -146,6 +164,7 @@ impl TaskView {
     }
 
     pub(crate) fn toggle_tag(&mut self, tag: &str) {
+        self.exact_tag = false;
         if self.tag.to_lowercase() == tag.to_lowercase() {
             self.tag.clear();
         } else {
@@ -185,7 +204,7 @@ impl TaskView {
             .filter(|(_, t)| {
                 if !self.scope.includes(t, today)
                     || (self.priority != 0 && t.priority != self.priority)
-                    || (!tag.is_empty() && !matches_tag(t, &tag))
+                    || (!tag.is_empty() && !matches_tag(t, &tag, self.exact_tag))
                 {
                     return false;
                 }
@@ -202,7 +221,7 @@ impl TaskView {
                 .to_lowercase();
                 query.split_whitespace().all(|word| {
                     word.strip_prefix('#')
-                        .map_or_else(|| haystack.contains(word), |tag| matches_tag(t, tag))
+                        .map_or_else(|| haystack.contains(word), |tag| matches_tag(t, tag, false))
                 })
             })
             .map(|(i, _)| i)
@@ -253,14 +272,21 @@ fn when(due: Option<NaiveDate>, time: Option<NaiveTime>, today: NaiveDate) -> St
     label
 }
 
-#[derive(Clone, Copy)]
 enum Action {
+    Tag(String),
     Toggle(usize),
     Edit(usize),
     Open(i64),
 }
 
-fn row(ui: &mut Ui, index: usize, t: &Task, today: NaiveDate, c: Palette) -> Option<Action> {
+fn row(
+    ui: &mut Ui,
+    index: usize,
+    t: &Task,
+    today: NaiveDate,
+    c: Palette,
+    selected: bool,
+) -> Option<Action> {
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::hover());
     if !ui.is_rect_visible(area) {
         return None;
@@ -289,8 +315,12 @@ fn row(ui: &mut Ui, index: usize, t: &Task, today: NaiveDate, c: Palette) -> Opt
     });
     let p = ui.painter();
     let hot = ui.rect_contains_pointer(area);
-    if hot || body.has_focus() {
-        p.rect_filled(area.shrink2(vec2(0., 2.)), 9, c.hover);
+    if hot || body.has_focus() || selected {
+        p.rect_filled(
+            area.shrink2(vec2(0., 2.)),
+            9,
+            if selected { c.selected } else { c.hover },
+        );
     }
     let ink = if t.done {
         c.muted
@@ -358,22 +388,8 @@ fn row(ui: &mut Ui, index: usize, t: &Task, today: NaiveDate, c: Palette) -> Opt
     } else {
         &t.title
     };
-    let font = FontId::proportional(16.);
-    list::line(
-        p,
-        heading,
-        title,
-        font.clone(),
-        if t.done { c.muted } else { c.ink },
-    );
-    if t.done {
-        let width = p
-            .layout_no_wrap(title.to_owned(), font, c.muted)
-            .size()
-            .x
-            .min(heading.width());
-        p.hline(left..=left + width, center.y, Stroke::new(1_f32, c.muted));
-    }
+    let target = stash::store::links::Target::Task(t.entry_id, t.marker);
+    links::task_title(ui, heading, title, target, t.done, c);
     let y = area.top() + 47.;
     let width = p
         .layout_no_wrap(t.note.clone(), FontId::proportional(12.5), c.muted)
@@ -415,6 +431,23 @@ fn row(ui: &mut Ui, index: usize, t: &Task, today: NaiveDate, c: Palette) -> Opt
         );
         end = rect.left() - 8.;
     }
+    let link_area = Rect::from_center_size(pos2(end - 12., y), Vec2::splat(22.));
+    let link = ui
+        .interact(link_area, id.with("links"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Ссылки и обратные ссылки");
+    p.text(
+        link_area.center(),
+        Align2::CENTER_CENTER,
+        icon::LINK,
+        FontId::proportional(16.),
+        if link.hovered() { c.accent } else { c.muted },
+    );
+    if link.clicked() {
+        links::show(ui.ctx(), target);
+        return None;
+    }
+    end -= 31.;
     let mut shown = std::collections::HashSet::new();
     for tag in t
         .tags
@@ -437,6 +470,13 @@ fn row(ui: &mut Ui, index: usize, t: &Task, today: NaiveDate, c: Palette) -> Opt
         let rect = Rect::from_min_size(pos2(x, y - 10.), vec2(w, 20.));
         p.rect_filled(rect, 7, c.tint);
         list::line(p, rect.shrink2(vec2(7., 0.)), &name, font, c.accent);
+        let tag_hit = ui
+            .interact(rect, id.with(tag), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Показать всё с этим тегом");
+        if tag_hit.clicked() {
+            return Some(Action::Tag(name));
+        }
         x += w + 5.;
     }
     p.hline(
@@ -655,11 +695,17 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                     });
                     ui.add_space(6.);
                     for i in group {
-                        if Some(view.items[*i].entry_id) == reveal {
+                        let t = &view.items[*i];
+                        let selected = view.target == Some((t.entry_id, t.marker));
+                        if Some(t.entry_id) == reveal && (view.target.is_none() || selected) {
                             ui.scroll_to_cursor(Some(Align::Center));
                         }
-                        if let Some(a) = row(ui, *i, &view.items[*i], today, c) {
+                        if let Some(a) = row(ui, *i, t, today, c, selected) {
                             action = Some(a);
+                        }
+                        let target = stash::store::links::Target::Task(t.entry_id, t.marker);
+                        if app.links.has_links(target) {
+                            ui.indent(target, |ui| links::related(ui, &app.links, target, 2));
                         }
                     }
                 }
@@ -676,6 +722,7 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
             view.form = Some(Form::new(ctx, Some(t), draft));
         }
         Some(Action::Open(id)) => app.open_task_note(id),
+        Some(Action::Tag(query)) => app.tag_clicked(ctx, query),
         None => {}
     }
 }

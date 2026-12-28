@@ -9,7 +9,7 @@ use std::{borrow::Cow, ops::Range, sync::Arc};
 fn parse(body: &str) -> Parser<'_> {
     Parser::new_ext(
         body,
-        Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH,
+        Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_WIKILINKS,
     )
 }
 
@@ -217,6 +217,12 @@ impl Kind {
     }
 }
 
+enum Destination {
+    Web(String),
+    Tag(String),
+    Local(String),
+}
+
 #[derive(Default)]
 struct Block<'a> {
     text: LayoutJob,
@@ -231,8 +237,8 @@ struct Block<'a> {
     strong: usize,
     italic: usize,
     strike: usize,
-    link: Option<(usize, String)>,
-    links: Vec<(Range<usize>, String)>,
+    link: Option<(usize, Destination)>,
+    links: Vec<(Range<usize>, Destination)>,
 }
 
 impl Block<'_> {
@@ -530,7 +536,7 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
 fn paragraph(
     ui: &mut Ui,
     mut text: LayoutJob,
-    links: &[(Range<usize>, String)],
+    links: &[(Range<usize>, Destination)],
     inline: &[Inline],
     colors: &Palette,
 ) -> f32 {
@@ -595,12 +601,18 @@ fn paragraph(
         .iter()
         .find(|(range, _)| section.is_some_and(|i| range.contains(&i)))
     {
-        if response.clicked() {
-            ui.ctx().open_url(OpenUrl::new_tab(url));
+        match url {
+            Destination::Web(url) => {
+                if response.clicked() {
+                    ui.ctx().open_url(OpenUrl::new_tab(url));
+                }
+                response
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(url);
+            }
+            Destination::Tag(label) => super::links::tag(response, label),
+            Destination::Local(label) => super::links::inline(response, label),
         }
-        response
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(url);
     }
     first_line
 }
@@ -719,8 +731,27 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
             Event::End(TagEnd::Emphasis) => block.italic -= 1,
             Event::Start(Tag::Strikethrough) => block.strike += 1,
             Event::End(TagEnd::Strikethrough) => block.strike -= 1,
+            Event::Start(Tag::Link {
+                link_type: pulldown_cmark::LinkType::WikiLink { .. },
+                ..
+            }) => {
+                let label = body[span]
+                    .trim_start_matches("[[")
+                    .trim_end_matches("]]")
+                    .split('|')
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                block.link = Some((
+                    block.text.sections.len(),
+                    Destination::Local(label.to_owned()),
+                ));
+            }
             Event::Start(Tag::Link { dest_url, .. }) if web_link(&dest_url) => {
-                block.link = Some((block.text.sections.len(), dest_url.into_string()));
+                block.link = Some((
+                    block.text.sections.len(),
+                    Destination::Web(dest_url.into_string()),
+                ));
             }
             Event::End(TagEnd::Link) => {
                 if let Some((start, url)) = block.link.take() {
@@ -747,6 +778,13 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
                         quote,
                         &colors,
                     );
+                    if !read_only {
+                        let section = block.text.sections.len();
+                        block.links.push((
+                            section..section + 1,
+                            Destination::Tag(body[tag.start - 1..tag.end].to_owned()),
+                        ));
+                    }
                     block.append(
                         ui,
                         &body[tag.start - 1..tag.end],

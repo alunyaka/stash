@@ -18,6 +18,7 @@ mod attachment;
 pub(crate) use attachment::{finish_drag, recent_drag};
 mod icon_catalog;
 mod icon_picker;
+pub(crate) mod links;
 mod list;
 mod markdown;
 mod note_syntax;
@@ -26,6 +27,7 @@ mod settings;
 mod suggest;
 mod tag_actions;
 mod tag_icons;
+pub(crate) mod tag_overview;
 mod tag_svg;
 mod tag_tree;
 pub(crate) use tag_tree::{tag_rows, TagRow};
@@ -139,6 +141,7 @@ fn toolbar(colors: Palette) -> Frame {
 }
 
 pub fn render(app: &mut App, ctx: &Context) {
+    links::install(ctx, app.links.clone());
     app.icons.sync(ctx, &app.catalog);
     let colors = palette(ctx);
     if !app.errors.is_empty() {
@@ -208,7 +211,21 @@ pub fn render(app: &mut App, ctx: &Context) {
         }
     }
     list::show(app, ctx);
+    links::trail(app, ctx);
     match app.page {
+        Page::Tag => {
+            CentralPanel::default()
+                .frame(
+                    Frame::new()
+                        .fill(colors.panel)
+                        .inner_margin(Margin::symmetric(24, 18)),
+                )
+                .show(ctx, |ui| {
+                    if !app.moving() {
+                        tag_overview::show(app, ui);
+                    }
+                });
+        }
         Page::Tasks => tasks::board(app, ctx),
         Page::Gallery => gallery::board(app, ctx),
         Page::Files => files::board(app, ctx),
@@ -216,6 +233,7 @@ pub fn render(app: &mut App, ctx: &Context) {
         _ => editor::detail(app, ctx),
     }
     viewer::show(app, ctx);
+    links::process(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {
         tasks::dialog(app, ctx);
     }

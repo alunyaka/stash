@@ -9,6 +9,7 @@ const PAGE: usize = 100;
 
 pub(crate) struct Files {
     pub archive: bool,
+    pub(crate) exact_tag: bool,
     pub query: String,
     pub format: Option<String>,
     pub formats: Vec<(String, usize)>,
@@ -20,12 +21,14 @@ pub(crate) struct Files {
     list_width: Option<f32>,
     wrap: bool,
     reset_query: bool,
+    reveal: Option<(i64, usize)>,
 }
 
 impl Default for Files {
     fn default() -> Self {
         Self {
             archive: false,
+            exact_tag: false,
             query: String::new(),
             format: None,
             formats: Vec::new(),
@@ -37,13 +40,20 @@ impl Default for Files {
             list_width: None,
             wrap: true,
             reset_query: false,
+            reveal: None,
         }
     }
 }
 
 impl Files {
+    pub(crate) fn show_target(&mut self, id: i64, pos: usize, count: usize) {
+        self.reveal = Some((id, pos));
+        self.limit = count.max(PAGE);
+    }
+
     pub(crate) fn set_query(&mut self, query: String) {
         self.query = query;
+        self.exact_tag = false;
         self.reset_query = true;
     }
 
@@ -60,11 +70,12 @@ impl Files {
     }
 
     fn refresh_items(&mut self, db: &crate::store::Store) -> anyhow::Result<()> {
-        self.items = db.file_library(
+        self.items = db.file_library_scoped(
             &self.query,
             self.archive,
             self.format.as_deref(),
             self.limit + 1,
+            !self.exact_tag,
         )?;
         self.more = self.items.len() > self.limit;
         self.items.truncate(self.limit);
@@ -121,6 +132,9 @@ impl Files {
                             .hint_text("Поиск по имени файла, названию записи и #тегам"),
                     );
                     reset |= search.changed();
+                    if search.changed() {
+                        self.exact_tag = false;
+                    }
                     if !self.query.is_empty()
                         && small_tool(ui, icon::X, "Очистить поиск", c.muted).clicked()
                     {
@@ -219,6 +233,7 @@ impl Files {
 
 #[derive(Clone, Copy)]
 enum Action {
+    Links,
     Rename,
     Parent,
     Reveal,
@@ -232,6 +247,13 @@ impl Action {
     fn apply(self, app: &mut App, ctx: &Context, index: usize) {
         let item = &app.file_browser.items[index];
         match self {
+            Self::Links if app.file_browser.archive => {
+                app.say("Для работы со ссылками верните запись из архива")
+            }
+            Self::Links => links::show(
+                ctx,
+                crate::store::links::Target::File(item.entry_id, item.position),
+            ),
             Self::Rename => {
                 let file = item.file.clone();
                 app.begin_rename_file(item.entry_id, item.position, &file);
@@ -260,6 +282,7 @@ impl Action {
 const ACTIONS: &[(Action, &str, &str)] = &[
     (Action::Rename, icon::PENCIL, "Переименовать"),
     (Action::Parent, icon::ARROW_UP_RIGHT, "Открыть запись"),
+    (Action::Links, icon::LINK, "Ссылки и обратные ссылки"),
     (Action::Reveal, icon::FOLDER_OPEN, "Показать в папке"),
     #[cfg(windows)]
     (Action::Save, icon::ARROW_LINE_DOWN, "Сохранить копию как…"),
@@ -478,11 +501,28 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                 files.empty(ui, c);
                 return;
             }
+            let mut jump = None;
+            if let Some((id, pos)) = files.reveal.take() {
+                if let Some(index) = files
+                    .items
+                    .iter()
+                    .position(|i| i.entry_id == id && i.position == pos)
+                {
+                    let item = &files.items[index];
+                    if crate::store::is_image(&item.file.name) {
+                        action = Some((Action::Image, index));
+                    } else {
+                        files.preview = Some(Preview::open(ctx, index, &item.file));
+                    }
+                    jump = Some(index);
+                }
+            }
             let mut bounds = ui.available_rect_before_wrap();
             if let Some(preview) = &mut files.preview {
                 let mut pane = preview::split(ui, &mut bounds, &mut files.list_width, c);
-                let file = &files.items[preview.index].file;
-                if preview.show(&mut pane, file, &mut files.wrap, c) {
+                let item = &files.items[preview.index];
+                let target = crate::store::links::Target::File(item.entry_id, item.position);
+                if preview.show(&mut pane, &item.file, &mut files.wrap, c, target) {
                     files.preview = None;
                     ctx.request_repaint();
                 }
@@ -492,7 +532,10 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
             let mut area = ScrollArea::vertical()
                 .id_salt("file-library")
                 .auto_shrink([false, false]);
-            if reset {
+            if let Some(i) = jump {
+                area = area
+                    .vertical_scroll_offset((i as f32 * HEIGHT - bounds.height() * 0.4).max(0.));
+            } else if reset {
                 area = area.vertical_scroll_offset(0.);
             }
             list.spacing_mut().item_spacing.y = 0.;

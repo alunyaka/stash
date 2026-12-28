@@ -97,7 +97,8 @@ fn common_tag_follows_notes_tasks_snippets_and_files() {
     assert!(s.app.page == Page::Files);
     assert_eq!(s.app.file_browser.query, "#проект");
     assert_eq!(s.app.file_browser.items.len(), 1);
-    click_label(&mut s, "личное");
+    let pos = tag_pos(&s, "личное");
+    click_with(&mut s, pos, egui::PointerButton::Primary, CTRL);
     assert!(s.app.page == Page::Files);
     assert_eq!(s.app.file_browser.query, "#личное");
     assert_eq!(s.app.file_browser.items.len(), 1);
@@ -106,7 +107,8 @@ fn common_tag_follows_notes_tasks_snippets_and_files() {
     assert_eq!(s.app.filter, Filter::Notes);
     assert_eq!(s.app.query, "#личное");
     assert!(s.app.rows.is_empty());
-    click_label(&mut s, "личное");
+    let pos = tag_pos(&s, "личное");
+    click_with(&mut s, pos, egui::PointerButton::Primary, CTRL);
     assert_eq!(s.app.rows.len(), 1);
 }
 

@@ -199,7 +199,7 @@ pub(super) fn show(app: &mut App, ctx: &Context) {
                         .inner
                         .clicked();
                 }
-                let width = ui.available_width() - if v.gallery { 164. } else { 48. };
+                let width = ui.available_width() - if v.gallery { 202. } else { 86. };
                 let name = &v.items[v.index].file.name;
                 ui.add_sized(
                     [width, 32.],
@@ -208,6 +208,13 @@ pub(super) fn show(app: &mut App, ctx: &Context) {
                 .on_hover_text(name);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = tool(ui, icon::X, "Закрыть · Esc", c.muted).clicked();
+                    let item = &v.items[v.index];
+                    let target = crate::store::links::Target::File(item.entry_id, item.position);
+                    if app.links.get(target).is_some()
+                        && tool(ui, icon::LINK, "Ссылки и обратные ссылки", c.muted).clicked()
+                    {
+                        links::show(ctx, target);
+                    }
                     if v.gallery {
                         go = compact_button(ui, "К записи").clicked();
                     }

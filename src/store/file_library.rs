@@ -40,6 +40,17 @@ impl Store {
         format: Option<&str>,
         limit: usize,
     ) -> Result<Vec<GalleryItem>> {
+        self.file_library_scoped(query, archive, format, limit, true)
+    }
+
+    pub fn file_library_scoped(
+        &self,
+        query: &str,
+        archive: bool,
+        format: Option<&str>,
+        limit: usize,
+        nested: bool,
+    ) -> Result<Vec<GalleryItem>> {
         // FTS covers all attachments on the same entry. Match words individually
         // here so searching a filename does not return all its siblings.
         let mut sql = String::from(
@@ -61,7 +72,7 @@ impl Store {
             Filter::All
         };
         let mut args = Vec::new();
-        append_search(&mut sql, &mut args, &tags.join(" "), filter, true);
+        append_search(&mut sql, &mut args, &tags.join(" "), filter, nested);
         sql.push_str(" ORDER BY f.entry_id DESC, f.position");
         let mut stmt = self.db.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(args))?;

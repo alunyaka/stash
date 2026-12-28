@@ -1,6 +1,8 @@
+mod navigation;
 #[cfg(windows)]
 mod recognition;
 mod shelves;
+pub(crate) use navigation::Origin;
 
 use crate::{
     store::{Catalog, Draft, Entry, Filter, Incoming, ShelfAction, Store, TagMove},
@@ -22,6 +24,7 @@ pub enum Page {
     List,
     Compose,
     Detail,
+    Tag,
     Tasks,
     Gallery,
     Files,
@@ -88,6 +91,10 @@ pub struct App {
     pub fonts: stash::typography::Fonts,
     pub page: Page,
     pub tasks: ui::TaskView,
+    pub(crate) overview: ui::tag_overview::Overview,
+    pub(crate) links: Arc<crate::store::links::Links>,
+    pub(crate) trail: Vec<Origin>,
+    pub(crate) link_dialog: Option<ui::links::Dialog>,
     pub(crate) reminders: Vec<String>,
     next_reminder: Option<chrono::NaiveDateTime>,
     pub rows: Vec<Entry>,
@@ -176,6 +183,10 @@ impl App {
             move_job: None,
             page: Page::List,
             tasks: ui::TaskView::default(),
+            overview: Default::default(),
+            links: Arc::default(),
+            trail: vec![],
+            link_dialog: None,
             reminders: Vec::new(),
             next_reminder: None,
             rows: vec![],
@@ -271,7 +282,22 @@ impl App {
         self.refresh();
     }
 
+    pub(crate) fn reload_links(&mut self) {
+        let snapshot = self.db.lock().unwrap().links();
+        self.links = match snapshot {
+            Ok(links) => Arc::new(links),
+            Err(err) => {
+                self.error(format!("Не удалось прочитать ссылки. {err:#}"));
+                Arc::default()
+            }
+        };
+        // A task offset or file slot in an old dialog may have changed.
+        self.link_dialog = None;
+    }
+
     fn reload_catalog(&mut self) {
+        self.overview.reset();
+        self.reload_links();
         self.gallery.dirty = true;
         self.file_browser.dirty = true;
         self.finder.invalidate();
@@ -503,8 +529,8 @@ impl App {
     }
 
     pub(crate) fn open_notes(&mut self) {
-        let switch =
-            matches!(self.page, Page::Tasks | Page::Files) || self.filter == Filter::Snippets;
+        let switch = matches!(self.page, Page::Tasks | Page::Files | Page::Tag)
+            || self.filter == Filter::Snippets;
         let shared = switch.then(|| self.shared_tag()).flatten();
         self.query = shared.map(|tag| format!("#{tag}")).unwrap_or_default();
         self.filter = Filter::Notes;
@@ -654,6 +680,9 @@ impl App {
                 };
                 self.preset_snippet = Some(self.draft_tags.clone());
             }
+        }
+        if page != Page::Compose {
+            self.trail.clear();
         }
         self.show_page(page);
     }
@@ -1272,6 +1301,8 @@ impl App {
             self.edit_tags = false;
         } else if self.selection.is_some() {
             self.end_selection();
+        } else if self.page == Page::Tag {
+            self.select_filter(Filter::Notes);
         } else if self.page == Page::Files && self.file_browser.preview.is_some() {
             if !self
                 .file_browser
@@ -1282,8 +1313,11 @@ impl App {
                 self.file_browser.preview = None;
             }
             ctx.request_repaint();
+        } else if !self.trail.is_empty() && self.page != Page::Compose {
+            self.previous_link();
         } else if self.page != Page::List {
             self.navigate(Page::List);
+            self.refresh();
         } else if self.tray {
             self.hide(ctx);
         }
@@ -1299,6 +1333,10 @@ impl App {
                 // Keep unrelated filters, the selected record and draft fields intact.
                 self.reload_catalog();
                 self.query = remap_query(&self.query, &plan, &self.catalog);
+                self.trail.clear();
+                if self.page == Page::Tag && self.query.is_empty() {
+                    self.navigate(Page::List);
+                }
                 self.file_browser.set_query(remap_query(
                     &self.file_browser.query,
                     &plan,
@@ -1657,6 +1695,7 @@ impl App {
 
     fn keyboard(&mut self, ctx: &Context) {
         if self.viewer.is_some()
+            || self.link_dialog.is_some()
             || self.settings.open
             || self.tag_menu.is_some()
             || self.note_menu.is_some()
@@ -1684,7 +1723,12 @@ impl App {
         if self.confirm.is_some() || self.editing() {
             return;
         }
-        if ctrl(Key::Num0) {
+        if !self.trail.is_empty()
+            && self.page != Page::Compose
+            && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowLeft))
+        {
+            self.previous_link();
+        } else if ctrl(Key::Num0) {
             self.open_settings();
         } else if self.page == Page::Tasks {
             if ctrl(Key::N) {
@@ -1692,11 +1736,22 @@ impl App {
             } else if ctrl(Key::F) {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("task-search")));
             }
+        } else if self.page == Page::Tag {
+            if ctrl(Key::N) {
+                if !self.has_draft() {
+                    self.draft_tags = self.query.trim_start_matches('#').to_owned();
+                    self.preset_snippet = Some(self.draft_tags.clone());
+                }
+                self.open_notes();
+                self.navigate(Page::Compose);
+            } else if ctrl(Key::F) {
+                self.focus = true;
+            }
         } else if matches!(self.page, Page::Gallery | Page::Files) {
             if ctrl(Key::N) {
                 self.navigate(Page::Compose);
             } else if ctrl(Key::F) {
-                if let Some(preview) = &mut self.file_browser.preview {
+                if let Some(preview) = self.file_browser.preview.as_mut().filter(|p| !p.binary) {
                     self.focus = false;
                     preview.find(ctx);
                 } else {
@@ -1783,6 +1838,7 @@ impl eframe::App for App {
             self.poll_reminders(ctx, chrono::Local::now().naive_local());
         }
         if self.viewer.is_none()
+            && self.link_dialog.is_none()
             && self.confirm.is_none()
             && !self.settings.open
             && !self.tasks.editing()

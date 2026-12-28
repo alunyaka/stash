@@ -567,6 +567,17 @@ mod tests {
     }
 
     #[test]
+    fn dates_in_wikilinks_are_part_of_the_title_only() {
+        let title = "Обсудить [[Встреча завтра в 10:00 с командой]]";
+        assert!(parse(title, at("2026-04-22 11:15")).is_none());
+        assert_schedule(
+            &format!("сегодня в 16:00 {title}"),
+            title,
+            "2026-04-22 16:00",
+        );
+    }
+
+    #[test]
     fn russian_reminders_accept_different_word_orders_and_preserve_the_title() {
         let title = "созвон с коллегой";
         for input in [

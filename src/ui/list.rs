@@ -231,7 +231,10 @@ fn nav(
 }
 
 fn note_filters(app: &mut App, ui: &mut Ui, level: Level) {
-    let notes = !matches!(app.page, Page::Tasks | Page::Gallery | Page::Files);
+    let notes = !matches!(
+        app.page,
+        Page::Tasks | Page::Gallery | Page::Files | Page::Tag
+    );
     for (filter, glyph, title, count) in [
         (Filter::Starred, icon::STAR, "Важные", app.catalog.starred),
         (
@@ -314,7 +317,10 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     sidebar_header(app, ui, narrow, can_expand);
     ui.add_space(4.);
     let level = if narrow { Level::Rail } else { Level::Section };
-    let list_page = !matches!(app.page, Page::Tasks | Page::Gallery | Page::Files);
+    let list_page = !matches!(
+        app.page,
+        Page::Tasks | Page::Gallery | Page::Files | Page::Tag
+    );
     let notes = nav(
         ui,
         icon::NOTE,
@@ -405,8 +411,10 @@ pub(super) fn library_links(app: &mut App, ui: &mut Ui, narrow: bool) {
         ),
         (Filter::Trash, icon::TRASH, "Корзина", app.catalog.trashed),
     ] {
-        let active =
-            !matches!(app.page, Page::Tasks | Page::Gallery | Page::Files) && app.filter == filter;
+        let active = !matches!(
+            app.page,
+            Page::Tasks | Page::Gallery | Page::Files | Page::Tag
+        ) && app.filter == filter;
         if nav(ui, glyph, title, count, active, level).clicked() {
             app.select_filter(filter);
         }
@@ -786,7 +794,10 @@ pub fn show(app: &mut App, ctx: &Context) {
                 divider(ui, 0, colors);
             }
         });
-    if matches!(app.page, Page::Tasks | Page::Gallery | Page::Files) {
+    if matches!(
+        app.page,
+        Page::Tasks | Page::Gallery | Page::Files | Page::Tag
+    ) {
         return;
     }
     if narrow && tag_tree::peek_sidebar(app, ctx, rail) {

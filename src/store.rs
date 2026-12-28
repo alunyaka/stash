@@ -2,6 +2,7 @@
 
 mod file_library;
 mod gallery;
+pub mod links;
 pub use file_library::{file_format, valid_file_name};
 mod note_syntax;
 pub use crate::snippets::SYNTAXES;
@@ -213,6 +214,7 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS pending_removal (folder TEXT PRIMARY KEY NOT NULL);",
         )?;
+        links::init(&db)?;
         register_sections(&db)?;
         shelves::init(&db)?;
         recognition::init(&db)?;
@@ -243,6 +245,7 @@ impl Store {
         .context("Файл не содержит базу данных Stash")?;
         note_syntax::upgrade(&db)?;
         note_syntax::upgrade_titles(&mut db)?;
+        links::init(&db)?;
         tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
         register_sections(&db)?;
         shelves::init(&db)?;
@@ -309,6 +312,7 @@ impl Store {
         );
         let tx = self.db.transaction()?;
         let id = if let Some(id) = id {
+            links::move_tasks(&tx, id, &draft.body, tags.syntax.is_some())?;
             // Refuse to replace a folder if another writer changed it during staging.
             let n = tx.execute(
                 "UPDATE entries SET starred=?,folder=?,manual_tag_count=?,syntax=? WHERE id=? AND folder IS ?",
@@ -326,6 +330,7 @@ impl Store {
             ensure!(n == 1, "Не удалось обновить содержимое записи");
             tag_icons::reconcile(&tx, None)?;
             if !unchanged {
+                links::move_files(&tx, id, &originals, &draft.files)?;
                 tx.execute("DELETE FROM files WHERE entry_id=?", [id])?;
                 if let Some(old) = &previous {
                     tx.execute("INSERT INTO pending_removal(folder) VALUES (?)", [old])?;
@@ -422,6 +427,21 @@ impl Store {
         limit: usize,
         include_nested: bool,
     ) -> Result<Vec<Entry>> {
+        let mut result = Vec::new();
+        self.visit_filtered(q, filter, limit, include_nested, |entry| result.push(entry))?;
+        Ok(result)
+    }
+
+    /// Tag overviews need all matches but only keep a short summary of each.
+    /// Let the caller discard each body before loading the next one.
+    pub fn visit_filtered(
+        &self,
+        q: &str,
+        filter: Filter,
+        limit: usize,
+        include_nested: bool,
+        mut visit: impl FnMut(Entry),
+    ) -> Result<()> {
         let mut sql = String::from(
             "WITH matches AS NOT MATERIALIZED (
              SELECT e.id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count,
@@ -459,7 +479,6 @@ impl Store {
         args.push(limit.into());
         let mut stmt = self.db.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(args))?;
-        let mut result = Vec::new();
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
             let folder: Option<String> = row.get(3)?;
@@ -468,7 +487,7 @@ impl Store {
                 .lines()
                 .map(str::to_owned)
                 .collect();
-            result.push(Entry {
+            visit(Entry {
                 id,
                 created_at: row.get(1)?,
                 trashed_at: row.get(7)?,
@@ -482,7 +501,7 @@ impl Store {
                 files: self.read_files(id, folder.as_deref())?,
             });
         }
-        Ok(result)
+        Ok(())
     }
 
     /// Navigation counts cover the entire library, independent of search and pagination.
