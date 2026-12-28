@@ -216,9 +216,32 @@ pub fn render(app: &mut App, ctx: &Context) {
                 });
         }
     }
-    list::show(app, ctx);
-    tabs::bar(app, ctx);
-    links::trail(app, ctx);
+    if app.focus_mode {
+        TopBottomPanel::top("focus_exit")
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(colors.panel)
+                    .inner_margin(Margin::symmetric(14, 3)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if compact_button(ui, format!("{}  Вернуть панели  ·  F11", icon::SIDEBAR))
+                        .clicked()
+                    {
+                        app.toggle_focus();
+                    }
+                    if small_tool(ui, icon::COMMAND, "Команды · Ctrl+K", colors.muted).clicked()
+                    {
+                        app.commands(ctx);
+                    }
+                });
+            });
+    } else {
+        list::show(app, ctx);
+        tabs::bar(app, ctx);
+        links::trail(app, ctx);
+    }
     match app.page {
         Page::Tag | Page::Search => {
             CentralPanel::default()

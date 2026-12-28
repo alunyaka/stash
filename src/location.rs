@@ -164,6 +164,18 @@ impl Location {
         )
     }
 
+    pub fn compact_list(&self) -> bool {
+        fs::read_to_string(self.default_dir.join("density.txt"))
+            .is_ok_and(|s| s.trim() == "compact")
+    }
+
+    pub fn save_compact_list(&self, compact: bool) -> Result<()> {
+        self.write_setting(
+            &self.default_dir.join("density.txt"),
+            if compact { "compact" } else { "normal" },
+        )
+    }
+
     pub fn sidebar_sections(&self) -> u8 {
         fs::read_to_string(self.default_dir.join("sidebar.txt"))
             .ok()

@@ -17,6 +17,7 @@ pub enum Section {
 
 #[derive(Default)]
 pub struct Settings {
+    pub compact_list: bool,
     pub open: bool,
     pub section: Section,
     pub keys: Bindings,
@@ -278,6 +279,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
             } else if !confirming && app.settings.section == Section::Quick {
                 quick_settings(ui, &mut app.settings.quick_minutes, colors);
             } else if !confirming && app.settings.section == Section::Appearance {
+                ui.checkbox(&mut app.settings.compact_list,"Компактный список записей");
                 appearance::show(ui, app, colors);
             } else if !confirming && app.settings.section==Section::Fonts {
                 typefaces::show(ui, &mut app.settings, colors);
@@ -346,7 +348,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                 ui.separator();
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 35.), Layout::right_to_left(Align::Center), |ui| {
                     if primary(ui, "Применить").clicked() {
-                        close = app.save_theme();
+                        close = app.save_theme() && app.set_density(app.settings.compact_list);
                     }
                     close |= button(ui, "Отмена").clicked();
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

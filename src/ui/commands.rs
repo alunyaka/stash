@@ -5,6 +5,9 @@ use stash::store::{links::Target, Filter, ShelfAction};
 
 #[derive(Clone)]
 enum Action {
+    Focus,
+    Top,
+    Density,
     Tab(i64),
     Recent,
     New,
@@ -268,6 +271,36 @@ impl App {
                 );
             }
         }
+        menu.add(
+            icon::SIDEBAR,
+            if self.focus_mode {
+                "Выйти из режима фокуса"
+            } else {
+                "Режим фокуса"
+            },
+            "F11",
+            Action::Focus,
+        );
+        menu.add(
+            icon::PUSH_PIN,
+            if self.on_top {
+                "Отключить поверх всех окон"
+            } else {
+                "Поверх всех окон"
+            },
+            "",
+            Action::Top,
+        );
+        menu.add(
+            icon::LIST,
+            if self.compact_list {
+                "Обычный список записей"
+            } else {
+                "Компактный список записей"
+            },
+            "",
+            Action::Density,
+        );
         for &preset in theme::THEMES.iter().chain(theme::COLLECTION) {
             menu.add(
                 icon::PALETTE,
@@ -328,6 +361,11 @@ impl App {
             Action::Pin => self.toggle_note_pin(self.selected),
             Action::Tab(id) => self.open_tab(id),
             Action::Recent => self.recent(ctx),
+            Action::Focus => self.toggle_focus(),
+            Action::Top => self.toggle_top(ctx),
+            Action::Density => {
+                self.set_density(!self.compact_list);
+            }
             Action::Undo => self.undo_action(),
             Action::Theme(preset) => {
                 self.settings.preview = Some(preset);

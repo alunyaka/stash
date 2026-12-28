@@ -948,6 +948,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                     for (i, item) in app.rows.iter().enumerate() {
                         let chosen = selected == Some(i);
                         let state = RowState {
+                            dense: app.compact_list,
                             current: chosen,
                             checked: app.selection.as_ref().map(|ids| ids.contains(&item.id)),
                             dragging: dragging
@@ -1165,6 +1166,7 @@ fn summary(p: &Painter, item: &Entry, area: Rect, colors: Palette) {
 }
 
 struct RowState {
+    dense: bool,
     current: bool,
     checked: Option<bool>,
     dragging: bool,
@@ -1181,13 +1183,16 @@ fn row(
     let body = item.body.trim();
     let width = ui.available_width();
     // Size rows without parsing offscreen Markdown or waiting for thumbnail decoding.
-    let compact = body.is_empty()
+    let compact = state.dense
+        || body.is_empty()
         || (item.snippet_title.is_empty()
             && body.chars().nth(((width - 66.) / 8.) as usize).is_none()
             && !body.contains('\n'));
     let text_height = if compact { 22. } else { 62. };
     let image_height = if photo.is_none() {
         0.
+    } else if state.dense {
+        44.
     } else if body.is_empty() {
         96.
     } else {

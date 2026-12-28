@@ -2892,3 +2892,18 @@ fn switch_and_pin_tabs_independent_of_ranking_and_shelves() {
     assert!(s.app.db.lock().unwrap().pinned_tabs().unwrap().is_empty());
     assert_eq!(s.app.rows[s.app.selected].id, b);
 }
+
+#[test]
+fn focus_mode_temporarily_hides_panels_without_discarding_editor() {
+    let mut s = Session::new();
+    s.app.navigate(Page::Compose);
+    s.app.draft.body = "Черновик".to_owned();
+    s.key(Modifiers::NONE, Key::F11);
+    assert!(s.app.focus_mode);
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(!s.app.focus_mode);
+    assert!(s.app.page == Page::Compose);
+    assert_eq!(s.app.draft.body, "Черновик");
+    assert!(s.app.set_density(true));
+    assert!(Location::new(s.dir.path()).unwrap().compact_list());
+}

@@ -154,6 +154,9 @@ pub struct App {
     pub edit_tags: bool,
     pub raw_view: bool,
     pub collapsed: bool,
+    pub(crate) focus_mode: bool,
+    pub(crate) on_top: bool,
+    pub(crate) compact_list: bool,
     pub(crate) folded: u8,
     pub(crate) panel_widths: [f32; 2],
     tray: bool,
@@ -178,6 +181,9 @@ impl App {
         let mut quick = ui::Quick::default();
         quick.set_remember_minutes(quick_minutes);
         let mut app = Self {
+            focus_mode: false,
+            on_top: false,
+            compact_list: location.compact_list(),
             autosave: Default::default(),
             undo: None,
             commands: None,
@@ -1676,6 +1682,7 @@ impl App {
         self.settings = ui::Settings {
             open: true,
             keys: self.hotkeys,
+            compact_list: self.compact_list,
             quick_minutes: self.quick_minutes,
             fonts: self.fonts.clone(),
             ..Default::default()
@@ -1703,6 +1710,39 @@ impl App {
         }
         self.fonts = draft.clone();
         true
+    }
+
+    pub(crate) fn set_density(&mut self, compact: bool) -> bool {
+        if self.compact_list != compact {
+            if let Err(e) = self.location.save_compact_list(compact) {
+                self.error(e);
+                return false;
+            }
+            self.compact_list = compact;
+        }
+        true
+    }
+
+    pub(crate) fn toggle_top(&mut self, ctx: &Context) {
+        self.on_top = !self.on_top;
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        }));
+        self.say(if self.on_top {
+            "Окно поверх остальных"
+        } else {
+            "Обычное расположение окна"
+        });
+    }
+
+    pub(crate) fn toggle_focus(&mut self) {
+        self.focus_mode = !self.focus_mode;
+        if self.focus_mode {
+            self.end_selection();
+            self.focus = false;
+        }
     }
 
     pub fn save_theme(&mut self) -> bool {
@@ -1810,6 +1850,10 @@ impl App {
             self.recent(ctx);
             return;
         }
+        if self.confirm.is_none() && !self.edit_tags && key(Key::F11) {
+            self.toggle_focus();
+            return;
+        }
         if key(Key::Escape) {
             if ctx.memory(|m| m.any_popup_open()) {
                 ctx.memory_mut(|m| m.close_popup());
@@ -1821,7 +1865,11 @@ impl App {
                 }
             }
             if self.confirm.take().is_none() && !ui::dismiss_suggestions(ctx) {
-                self.back(ctx);
+                if self.focus_mode {
+                    self.toggle_focus();
+                } else {
+                    self.back(ctx);
+                }
             }
             return;
         }
