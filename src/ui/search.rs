@@ -252,6 +252,7 @@ impl Results {
 pub(crate) struct LibrarySearch {
     pub(crate) query: String,
     job: Option<Job>,
+    pending_open: bool,
     due: Option<Instant>,
     results: Results,
     error: Option<String>,
@@ -270,6 +271,7 @@ impl LibrarySearch {
     }
 
     pub(crate) fn invalidate(&mut self) {
+        self.pending_open = false;
         self.job = None;
         self.results = Results::default();
         self.error = None;
@@ -438,9 +440,17 @@ fn suggestions(ui: &mut Ui, search: &mut LibrarySearch, focus: &mut bool) {
 }
 
 pub(super) fn show(app: &mut App, ui: &mut Ui) {
+    let blocked = app.modal_open() || app.moving();
     let search = &mut app.library_search;
     let c = palette(ui.ctx());
-    let keys = field(search, ui, &mut app.focus);
+    let mut keys = field(search, ui, &mut app.focus);
+    if blocked || search.collections.opened || search.help || ui.input(|i| i.pointer.any_pressed())
+    {
+        search.pending_open = false;
+    }
+    if blocked {
+        keys = Keys::default();
+    }
     ui.add_space(8.);
     if search.collections.opened || search.query.trim().is_empty() {
         search.poll(ui.ctx());
@@ -498,6 +508,15 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         )));
     }
     let entered = keys.enter;
+    // Enter immediately after typing must survive debounce and a slow disk.
+    if search.pending_open && !blocked && results.visible().next().is_some() {
+        keys.enter = true;
+        search.pending_open = false;
+    } else if search.job.is_none() {
+        search.pending_open = false;
+    } else if entered && results.visible().next().is_none() {
+        search.pending_open = true;
+    }
     let selected = results.list(ui, &app.links, keys);
     if entered || selected.is_some() {
         if let Err(e) = search.collections.remember(&app.db, &search.query) {

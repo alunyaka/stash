@@ -1867,7 +1867,7 @@ impl App {
         }
     }
 
-    fn modal_open(&self) -> bool {
+    pub(crate) fn modal_open(&self) -> bool {
         self.viewer.is_some()
             || self.commands.is_some()
             || self.history.is_some()

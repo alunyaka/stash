@@ -51,6 +51,19 @@ impl Default for Files {
 }
 
 impl Files {
+    pub(crate) fn current_file(&self) -> Option<crate::store::links::Target> {
+        if self.archive {
+            return None;
+        }
+        if let Some((id, pos)) = self.reveal {
+            return Some(crate::store::links::Target::File(id, pos));
+        }
+        let current = self.items.get(self.preview.as_ref()?.index)?;
+        Some(crate::store::links::Target::File(
+            current.entry_id,
+            current.position,
+        ))
+    }
     pub(crate) fn show_target(&mut self, id: i64, pos: usize, count: usize) {
         self.jump_to_line(0);
         self.reveal = Some((id, pos));

@@ -114,3 +114,23 @@ fn save_a_pinned_collection_and_rerun_it_from_the_sidebar() {
         .recent
         .is_empty());
 }
+
+#[test]
+fn enter_before_debounce_opens_the_first_match_of_the_current_query() {
+    let mut s = Session::new();
+    insert_note(&mut s, "Строка для мгновенного перехода", vec![]);
+    s.key(CTRL | Modifiers::SHIFT, Key::F);
+    s.event(Event::Paste("type:note перехода".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.app.page == Page::Search {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+        s.frame(RawInput::default());
+    }
+    assert!(s.app.page == Page::Detail);
+    assert_eq!(
+        s.app.rows[s.app.selected].body,
+        "Строка для мгновенного перехода"
+    );
+}

@@ -84,6 +84,8 @@ impl App {
                     Target::Note(row.id)
                 }
             })
+        } else if self.page == Page::Files {
+            self.file_browser.current_file()
         } else {
             self.destination
         }
