@@ -332,8 +332,11 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                 ui.label("Stash скопирует записи и вложения, проверит копию и только потом удалит данные из прежней папки.");
             } else {
                 let reserved=if app.settings.error.is_some(){278.}else{226.};
+                // Keep a stable viewport after the short progress dialog. Otherwise
+                // egui clips the export result until the modal has grown for several frames.
+                let height=(ctx.screen_rect().height()-reserved).clamp(108.,540.);
                 ScrollArea::vertical().id_salt("storage-tools").auto_shrink([false,true])
-                    .max_height((ctx.screen_rect().height()-reserved).max(108.)).show(ui, |ui| {
+                    .min_scrolled_height(height).max_height(height).show(ui, |ui| {
                         folder(ui,"Папка хранилища",app.storage_path());
                         ui.label(small("Для переноса выберите папку без других данных Stash."));
                         export::show(app, ui);
