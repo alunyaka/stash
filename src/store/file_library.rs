@@ -3,6 +3,23 @@ use super::*;
 use rusqlite::{Transaction, TransactionBehavior};
 use std::collections::BTreeMap;
 
+pub(super) fn init(db: &Connection) -> Result<()> {
+    // The primary key is ASC/ASC. Browsing reverses entry order while keeping
+    // each entry's attachment positions ascending, in both paging directions.
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS files_display_order ON files(entry_id DESC,position ASC)",
+    )?;
+    Ok(())
+}
+
+const FILE_SELECT: &str = "SELECT f.entry_id,f.position,e.folder,f.name,f.size,e.created_at,
+                    coalesce(nullif(c.snippet_title,''),substr(c.body,1,160)),l.width_pct,
+                    nullif(c.snippet_title,'') IS NOT NULL
+             FROM files f JOIN entries e ON e.id=f.entry_id JOIN content c ON c.rowid=e.id
+             LEFT JOIN shelves s ON s.entry_id=e.id
+             LEFT JOIN image_layout l ON l.entry_id=f.entry_id AND l.position=f.position
+             WHERE 1";
+
 fn extension(name: &str) -> &str {
     Path::new(name)
         .extension()
@@ -53,15 +70,7 @@ impl Store {
     ) -> Result<Vec<GalleryItem>> {
         // FTS covers all attachments on the same entry. Match words individually
         // here so searching a filename does not return all its siblings.
-        let mut sql = String::from(
-            "SELECT f.entry_id,f.position,e.folder,f.name,f.size,e.created_at,
-                    coalesce(nullif(c.snippet_title,''),substr(c.body,1,160)),l.width_pct,
-                    nullif(c.snippet_title,'') IS NOT NULL
-             FROM files f JOIN entries e ON e.id=f.entry_id JOIN content c ON c.rowid=e.id
-             LEFT JOIN shelves s ON s.entry_id=e.id
-             LEFT JOIN image_layout l ON l.entry_id=f.entry_id AND l.position=f.position
-             WHERE 1",
-        );
+        let mut sql = String::from(FILE_SELECT);
         let (tags, words): (Vec<_>, Vec<_>) = query
             .split_whitespace()
             .partition(|word| word.starts_with('#') && word.len() > 1);
@@ -76,8 +85,64 @@ impl Store {
         sql.push_str(" ORDER BY f.entry_id DESC, f.position");
         let mut stmt = self.db.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(args))?;
-        let format = format.map(str::to_uppercase);
         let mut items = Vec::new();
+        self.collect_files(&mut rows, &words, format, limit, &mut items)?;
+        Ok(items)
+    }
+
+    /// The active shelf starting at a linked attachment, in display order.
+    pub fn files_from(&self, key: (i64, usize), limit: usize) -> Result<Vec<GalleryItem>> {
+        self.file_page(key, limit, false)
+    }
+
+    /// Items immediately before a key, closest first, excluding the key.
+    pub fn files_before(&self, key: (i64, usize), limit: usize) -> Result<Vec<GalleryItem>> {
+        self.file_page(key, limit, true)
+    }
+
+    fn file_page(
+        &self,
+        (id, pos): (i64, usize),
+        limit: usize,
+        before: bool,
+    ) -> Result<Vec<GalleryItem>> {
+        // Separate seeks let SQLite use both key columns when the target is
+        // deep inside a single note. No OFFSET or scan of intervening notes.
+        let (ranges, order) = if before {
+            (
+                ["f.entry_id=?1 AND f.position<?2", "f.entry_id>?1"],
+                "f.entry_id, f.position DESC",
+            )
+        } else {
+            (
+                ["f.entry_id=?1 AND f.position>=?2", "f.entry_id<?1"],
+                "f.entry_id DESC, f.position",
+            )
+        };
+        let mut items = Vec::new();
+        for range in ranges {
+            let remaining = limit - items.len();
+            if remaining == 0 {
+                break;
+            }
+            let mut stmt = self.db.prepare_cached(&format!(
+                "{FILE_SELECT} AND s.entry_id IS NULL AND {range} ORDER BY {order} LIMIT ?3"
+            ))?;
+            let mut rows = stmt.query(params![id, pos, remaining])?;
+            self.collect_files(&mut rows, &[], None, limit, &mut items)?;
+        }
+        Ok(items)
+    }
+
+    fn collect_files(
+        &self,
+        rows: &mut rusqlite::Rows<'_>,
+        words: &[String],
+        format: Option<&str>,
+        limit: usize,
+        items: &mut Vec<GalleryItem>,
+    ) -> Result<()> {
+        let format = format.map(str::to_uppercase);
         while items.len() < limit {
             let Some(row) = rows.next()? else { break };
             let name: String = row.get(3)?;
@@ -124,7 +189,7 @@ impl Store {
                 },
             });
         }
-        Ok(items)
+        Ok(())
     }
 
     /// The original filename is never used to locate the imported bytes. Keeping
@@ -258,6 +323,61 @@ mod tests {
         let path = dir.join(name);
         fs::write(&path, text)?;
         Ok(Incoming::File(path))
+    }
+
+    #[test]
+    fn cursor_pages_seek_within_notes_and_cross_only_visible_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let mut add = |count| {
+            db.insert(&Draft {
+                files: vec![Incoming::Png(vec![0]); count],
+                ..Default::default()
+            })
+        };
+        let older = add(2)?;
+        let archived = add(2)?;
+        let target = add(4)?;
+        let trashed = add(1)?;
+        let newer = add(2)?;
+        db.change_shelf(&[archived], ShelfAction::Archive, 1)?;
+        db.change_shelf(&[trashed], ShelfAction::Trash, 2)?;
+        let keys = |items: Vec<GalleryItem>| {
+            items
+                .into_iter()
+                .map(|item| (item.entry_id, item.position))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(db.files_from((target, 2), 3)?),
+            [(target, 2), (target, 3), (older, 0)]
+        );
+        assert_eq!(
+            keys(db.files_before((target, 2), 3)?),
+            [(target, 1), (target, 0), (newer, 1)]
+        );
+        assert_eq!(
+            keys(db.files_from((target, 4), 3)?),
+            [(older, 0), (older, 1)]
+        );
+        assert_eq!(
+            keys(db.files_before((older, 0), 5)?),
+            [
+                (target, 3),
+                (target, 2),
+                (target, 1),
+                (target, 0),
+                (newer, 1)
+            ]
+        );
+        assert!(db.files_from((older, 2), 1)?.is_empty());
+        assert!(db.files_before((newer, 0), 1)?.is_empty());
+        assert!(db.files_from((target, 1), 0)?.is_empty());
+        drop(db);
+        // Existing libraries receive the index on open as well.
+        let db = Store::open(dir.path())?;
+        assert_eq!(keys(db.files_from((archived, 0), 1)?), [(older, 0)]);
+        Ok(())
     }
 
     #[test]

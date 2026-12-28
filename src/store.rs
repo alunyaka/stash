@@ -251,6 +251,7 @@ impl Store {
         shelves::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
+        file_library::init(&db)?;
         tag_icons::init(&db)?;
         pins::init(&db)?;
         db.pragma_update(None, "user_version", 1)?;
@@ -285,6 +286,7 @@ impl Store {
         shelves::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
+        file_library::init(&db)?;
         tag_icons::init(&db)?;
         pins::init(&db)?;
         note_syntax::migrate(&mut db)?;

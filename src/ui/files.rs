@@ -19,6 +19,7 @@ pub(crate) struct Files {
     pub dirty: bool,
     pub limit: usize,
     pub more: bool,
+    previous: bool,
     pub(crate) preview: Option<Preview>,
     list_width: Option<f32>,
     wrap: bool,
@@ -40,6 +41,7 @@ impl Default for Files {
             dirty: true,
             limit: PAGE,
             more: false,
+            previous: false,
             preview: None,
             list_width: None,
             wrap: true,
@@ -64,10 +66,18 @@ impl Files {
             current.position,
         ))
     }
-    pub(crate) fn show_target(&mut self, id: i64, pos: usize, count: usize) {
-        self.jump_to_line(0);
-        self.reveal = Some((id, pos));
-        self.limit = count.max(PAGE);
+
+    pub(crate) fn show_target(&mut self, id: i64, pos: usize) {
+        // Keep counts for repeated links into the same active shelf. A catalog
+        // change invalidates these just as it does for the normal file list.
+        let cached = !self.archive && !self.dirty;
+        let formats = std::mem::take(&mut self.formats);
+        *self = Self {
+            reveal: Some((id, pos)),
+            dirty: !cached,
+            formats: if cached { formats } else { Vec::new() },
+            ..Self::default()
+        };
     }
 
     /// One-based line number for a pending file navigation. Zero clears it.
@@ -93,14 +103,71 @@ impl Files {
         Ok(())
     }
 
-    fn refresh_items(&mut self, db: &crate::store::Store) -> anyhow::Result<()> {
-        self.items = db.file_library_scoped(
-            &self.query,
-            self.archive,
-            self.format.as_deref(),
-            self.limit + 1,
-            !self.exact_tag,
-        )?;
+    fn reset_page(&mut self) {
+        self.limit = PAGE;
+        self.previous = false;
+        self.reveal = None;
+        self.line = None;
+    }
+
+    fn prepend(&mut self, db: &crate::store::Store) -> anyhow::Result<usize> {
+        let Some(first) = self.items.first() else {
+            return Ok(0);
+        };
+        let mut earlier = db.files_before((first.entry_id, first.position), PAGE + 1)?;
+        self.previous = earlier.len() > PAGE;
+        earlier.truncate(PAGE);
+        earlier.reverse();
+        let added = earlier.len();
+        self.items.splice(0..0, earlier);
+        self.limit += added;
+        if let Some(preview) = &mut self.preview {
+            preview.index += added;
+        }
+        Ok(added)
+    }
+
+    fn refresh_items(&mut self, db: &crate::store::Store, extend: bool) -> anyhow::Result<()> {
+        let plain = !self.archive && self.query.trim().is_empty() && self.format.is_none();
+        let large = self.formats.iter().map(|(_, count)| count).sum::<usize>() > PAGE;
+        if let Some(target) = self.reveal.filter(|_| plain && large) {
+            // Reserve room on either side of the destination. The closest
+            // preceding row is returned first, so reverse only that half.
+            let mut page = db.files_before(target, PAGE / 2 + 1)?;
+            self.previous = page.len() > PAGE / 2;
+            page.truncate(PAGE / 2);
+            page.reverse();
+            let rest = db.files_from(target, PAGE + 1 - page.len())?;
+            if !rest
+                .first()
+                .is_some_and(|item| (item.entry_id, item.position) == target)
+            {
+                self.reveal = None;
+                self.line = None;
+            }
+            page.extend(rest);
+            self.items = page;
+        } else if let Some(last) = self.items.last().filter(|_| plain && extend) {
+            let from = (last.entry_id, last.position + 1);
+            self.items.extend(db.files_from(from, PAGE + 1)?);
+        } else if let Some(first) = self.items.first().filter(|_| plain && self.previous) {
+            // Preserve a deep window across renames and background captures.
+            let from = (first.entry_id, first.position);
+            self.items = db.files_from(from, self.limit + 1)?;
+            if self.items.is_empty() {
+                self.reset_page();
+                self.items = db.file_library("", false, None, PAGE + 1)?;
+            }
+        } else {
+            self.previous = false;
+            self.items = db.file_library_scoped(
+                &self.query,
+                self.archive,
+                self.format.as_deref(),
+                self.limit + 1,
+                !self.exact_tag,
+            )?;
+        }
         self.more = self.items.len() > self.limit;
         self.items.truncate(self.limit);
         // The internal path stays stable across display-name edits. Resolve it
@@ -120,7 +187,8 @@ impl Files {
     }
 
     fn header(&mut self, ui: &mut Ui, focus: &mut bool, c: Palette) -> bool {
-        let mut reset = std::mem::take(&mut self.reset_query) || *focus && self.items.is_empty();
+        let mut reset = std::mem::take(&mut self.reset_query)
+            || *focus && self.items.is_empty() && self.reveal.is_none();
         ui.horizontal(|ui| {
             ui.label(bold("Файлы", 24.).color(c.ink));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -508,29 +576,44 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                     files.items.clear();
                     files.preview = None;
                     files.more = false;
+                    files.reset_page();
                     app.error(err);
                     return;
                 }
             }
             reset |= files.filters(ui);
             if reset {
-                files.limit = PAGE;
+                files.reset_page();
             }
-            if dirty || reset || (files.more && files.items.len() < files.limit) {
-                let result = files.refresh_items(&app.db.lock().unwrap());
+            let extend = !dirty && !reset && files.more && files.items.len() < files.limit;
+            if dirty || reset || files.reveal.is_some() || extend {
+                let result = files.refresh_items(&app.db.lock().unwrap(), extend);
                 if let Err(err) = result {
                     files.items.clear();
                     files.preview = None;
                     files.more = false;
+                    files.reset_page();
                     app.error(err);
                     return;
                 }
             }
             if files.items.is_empty() {
+                files.reset_page();
                 files.empty(ui, c);
                 return;
             }
             let mut jump = None;
+            if files.previous && compact_button(ui, "↑  Предыдущие файлы").clicked()
+            {
+                let result = files.prepend(&app.db.lock().unwrap());
+                match result {
+                    Ok(added) => jump = Some(added.saturating_sub(1)),
+                    Err(err) => {
+                        app.error(err);
+                        return;
+                    }
+                }
+            }
             if let Some((id, pos)) = files.reveal.take() {
                 if let Some(index) = files
                     .items
@@ -607,6 +690,102 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_file_link_opens_one_page_then_keeps_its_preview_during_paging() -> anyhow::Result<()> {
+        use crate::store::{links::Target, Draft, Incoming, Store};
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let zip = dir.path().join("archive.zip");
+        std::fs::write(&zip, [1])?;
+        let id = db.insert(&Draft {
+            files: vec![Incoming::File(zip); PAGE * 3 + 2],
+            ..Default::default()
+        })?;
+        let newest = db.insert(&Draft {
+            body: "Последняя".into(),
+            files: vec![Incoming::Png(vec![1])],
+            ..Default::default()
+        })?;
+        let ctx = Context::default();
+        let mut app = App::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            db,
+            stash::location::Location::new(dir.path())?,
+        );
+        let target = Target::File(id, 180);
+        app.open_target(target);
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 700.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| board(app, ctx),
+            )
+        };
+        let out = frame(&mut app, vec![]);
+        assert_eq!(app.file_browser.items.len(), PAGE);
+        assert!(app.file_browser.previous && app.file_browser.more);
+        assert!(app.file_browser.preview.as_ref().unwrap().binary);
+        assert_eq!(app.file_browser.current_file(), Some(target));
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text().contains("Предыдущие файлы") => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("previous page button");
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let files = &mut app.file_browser;
+        assert_eq!(files.items.len(), 2 * PAGE);
+        assert!(files.previous && files.more);
+        assert_eq!(files.current_file(), Some(target));
+        {
+            let db = app.db.lock().unwrap();
+            files.limit += PAGE;
+            files.refresh_items(&db, true)?;
+            assert!(!files.more);
+            assert_eq!(files.items.last().unwrap().position, 3 * PAGE + 1);
+            files.refresh_items(&db, false)?;
+            assert_eq!(files.current_file(), Some(target));
+            files.prepend(&db)?;
+            assert!(!files.previous);
+            assert_eq!(files.items[0].entry_id, newest);
+            assert!(files.items[1..]
+                .iter()
+                .enumerate()
+                .all(|(index, item)| item.entry_id == id && item.position == index));
+        }
+        assert_eq!(files.current_file(), Some(target));
+        app.open_target(target);
+        frame(&mut app, vec![]);
+        assert_eq!(app.file_browser.items.len(), PAGE);
+        assert!(app.file_browser.previous);
+        app.file_browser.set_query("последняя".into());
+        frame(&mut app, vec![]);
+        assert_eq!(app.file_browser.items.len(), 1);
+        assert_eq!(app.file_browser.items[0].entry_id, newest);
+        assert!(app.file_browser.preview.is_none() && !app.file_browser.previous);
+        Ok(())
+    }
 
     #[test]
     fn format_strip_scrolls_without_moving_the_file_list() {

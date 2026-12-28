@@ -148,8 +148,7 @@ impl App {
             }
             Target::File(id, index) => {
                 self.navigate(Page::Files);
-                self.file_browser = ui::Files::default();
-                self.file_browser.show_target(id, index, self.catalog.files);
+                self.file_browser.show_target(id, index);
             }
         }
         self.focus = false;
