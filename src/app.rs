@@ -318,6 +318,9 @@ impl App {
     }
 
     pub(crate) fn reload_links(&mut self) {
+        // The palette captures a specific selection and task/file slots.
+        // Never apply it to a new first row after an asynchronous capture.
+        self.commands = None;
         self.library_search.invalidate();
         let snapshot = self.db.lock().unwrap().links();
         self.links = match snapshot {
@@ -727,6 +730,7 @@ impl App {
     }
 
     fn show_page(&mut self, page: Page) {
+        self.commands = None;
         if self.editing() {
             return;
         }
@@ -1634,6 +1638,9 @@ impl App {
             }
         }
         if let Some(result) = crate::desktop::take_paste() {
+            if self.modal_open() {
+                return;
+            }
             match result {
                 Ok(files) => self.attach(files),
                 Err(err) => self.error(err),
@@ -1860,6 +1867,17 @@ impl App {
         }
     }
 
+    fn modal_open(&self) -> bool {
+        self.viewer.is_some()
+            || self.commands.is_some()
+            || self.history.is_some()
+            || self.file_browser.dialog.is_some()
+            || self.link_dialog.is_some()
+            || self.confirm.is_some()
+            || self.settings.open
+            || self.tasks.editing()
+    }
+
     fn keyboard(&mut self, ctx: &Context) {
         if self.file_browser.dialog.is_some()
             || self.viewer.is_some()
@@ -2053,6 +2071,8 @@ impl eframe::App for App {
         }
         if ctx.input(|i| i.viewport().close_requested()) {
             self.viewer = None;
+            self.commands = None;
+            self.history = None;
             self.file_browser.dialog = None;
             self.settings = ui::Settings::default();
             if self.tray {
@@ -2080,13 +2100,7 @@ impl eframe::App for App {
         if self.next_reminder.is_some() {
             self.poll_reminders(ctx, chrono::Local::now().naive_local());
         }
-        if self.viewer.is_none()
-            && self.file_browser.dialog.is_none()
-            && self.link_dialog.is_none()
-            && self.confirm.is_none()
-            && !self.settings.open
-            && !self.tasks.editing()
-        {
+        if !self.modal_open() {
             #[cfg(windows)]
             let own_drag = ui::recent_drag(ctx);
             #[cfg(not(windows))]
@@ -2119,8 +2133,7 @@ impl eframe::App for App {
             self.quick.dismiss(ctx);
             ctx.request_repaint();
         } else if self.finder.visible() {
-            let blocked =
-                self.editing() || self.edit_tags || self.tasks.editing() || self.confirm.is_some();
+            let blocked = self.editing() || self.edit_tags || self.modal_open();
             let chosen = self.finder.show(
                 ctx,
                 &self.db.lock().unwrap(),
@@ -2158,13 +2171,11 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.start_ocr(ctx);
         #[cfg(windows)]
-        crate::desktop::editor_window(
-            if self.page == Page::Compose && self.confirm.is_none() && !self.settings.open {
-                self.hwnd
-            } else {
-                0
-            },
-        );
+        crate::desktop::editor_window(if self.page == Page::Compose && !self.modal_open() {
+            self.hwnd
+        } else {
+            0
+        });
     }
 }
 

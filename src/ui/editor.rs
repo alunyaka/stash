@@ -57,6 +57,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
     let body_id = Id::new(if editing { "edit-body" } else { "draft" });
     // Dispatch after the editor so a paste and save in one frame never lose text.
     let mut save = app.confirm.is_none()
+        && app.commands.is_none()
         && !app.settings.open
         && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
     TopBottomPanel::top("composer")

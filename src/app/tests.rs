@@ -2908,3 +2908,28 @@ fn focus_mode_temporarily_hides_panels_without_discarding_editor() {
     assert!(s.app.set_density(true));
     assert!(Location::new(s.dir.path()).unwrap().compact_list());
 }
+
+#[test]
+fn palette_guards_the_underlying_selection_and_editor() {
+    let mut s = Session::new();
+    insert_note(&mut s, "Строка", vec![]);
+    s.key(CTRL, Key::K);
+    assert!(s.app.commands.is_some());
+    insert_note(&mut s, "Новая запись", vec![]);
+    assert!(s.app.commands.is_none());
+    s.app.navigate(Page::Compose);
+    s.app.draft.body = "Черновик".into();
+    s.key(CTRL, Key::K);
+    s.key(CTRL, Key::Enter);
+    assert!(s.app.commands.is_some());
+    s.frame(RawInput {
+        dropped_files: vec![egui::DroppedFile {
+            path: Some(s.dir.path().join("input.log")),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(s.app.draft.files.is_empty());
+    assert_eq!(s.app.draft.body, "Черновик");
+    assert_eq!(s.app.rows.len(), 2);
+}
