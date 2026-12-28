@@ -2933,3 +2933,23 @@ fn palette_guards_the_underlying_selection_and_editor() {
     assert_eq!(s.app.draft.body, "Черновик");
     assert_eq!(s.app.rows.len(), 2);
 }
+
+#[test]
+fn editing_tags_blocks_storage_switches() {
+    let mut s = Session::new();
+    insert_note(&mut s, "С тегами", vec![]);
+    s.app.edit_tags = true;
+    s.app.detail_tags = "новый тег".into();
+    let dest = tempfile::tempdir().unwrap();
+    s.app.open_settings();
+    s.app.settings.destination = Some(dest.path().into());
+    s.app.start_move();
+    assert!(!s.app.moving());
+    s.app.storage_operation(super::backups::Operation::Restore {
+        source: dest.path().join("backup"),
+        parent: dest.path().into(),
+    });
+    assert!(!s.app.backups.running());
+    assert!(s.app.backups.error.is_some());
+    assert_eq!(s.app.detail_tags, "новый тег");
+}

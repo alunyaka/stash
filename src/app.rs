@@ -878,7 +878,6 @@ impl App {
     pub(crate) fn update_blocked(&self) -> bool {
         self.backups.running()
             || self.any_draft()
-            || self.edit_tags
             || self.moving()
             || self.applying_keys
             || self.confirm.is_some()
@@ -906,7 +905,8 @@ impl App {
     }
 
     fn any_draft(&self) -> bool {
-        self.tasks.editing()
+        self.edit_tags
+            || self.tasks.editing()
             || self.has_draft()
             || self.quick.has_draft()
             || self.edit.as_ref().is_some_and(Edit::dirty)
@@ -1805,6 +1805,10 @@ impl App {
 
     pub fn start_move(&mut self) {
         if self.moving() || self.editing() {
+            return;
+        }
+        if self.edit_tags {
+            self.settings.error = Some("Завершите редактирование тегов перед переносом.".into());
             return;
         }
         if self.backups.running() {
