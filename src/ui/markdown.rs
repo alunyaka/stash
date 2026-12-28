@@ -1,4 +1,5 @@
 //! Markdown preview. Only task checkboxes can request a change to the source.
+mod mark;
 pub(super) mod syntax;
 use super::{fonts, palette, Palette};
 use eframe::egui::{text::LayoutJob, *};
@@ -126,17 +127,25 @@ pub(super) fn entry_summary(entry: &crate::store::Entry) -> (String, String) {
 fn summary(body: &str) -> (String, String) {
     let body = body.trim_start();
     let mut plain = String::new();
-    for event in parse(&body[..body.floor_char_boundary(4096)]) {
+    let mut literal = false;
+    for (event, span) in parse(&body[..body.floor_char_boundary(4096)]).into_offset_iter() {
         match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. }) => literal = true,
+            Event::End(TagEnd::Link) => literal = false,
+            Event::End(TagEnd::CodeBlock) => {
+                literal = false;
+                plain.push('\n');
+            }
+            Event::Text(s) if !literal && s.contains("==") && body[span.clone()] == *s => {
+                mark::split(body, span, |range, _| plain.push_str(&body[range]));
+            }
             Event::Text(s) | Event::Code(s) | Event::InlineHtml(s) | Event::Html(s) => {
                 plain.push_str(&s)
             }
             Event::SoftBreak
             | Event::HardBreak
             | Event::Start(Tag::Item)
-            | Event::End(
-                TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::CodeBlock | TagEnd::Item,
-            ) => plain.push('\n'),
+            | Event::End(TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item) => plain.push('\n'),
             _ => {}
         }
     }
@@ -183,12 +192,14 @@ enum Inline {
     Text,
     Code,
     Tag,
+    Highlight,
 }
 
 impl Inline {
     fn padding(self) -> f32 {
         match self {
             Self::Text => 0.,
+            Self::Highlight => 1.5,
             Self::Code => 4.,
             Self::Tag => 6.,
         }
@@ -567,6 +578,7 @@ fn paragraph(
                     Inline::Text => continue,
                     Inline::Tag => (colors.pale, 12),
                     Inline::Code => (colors.tint, 4),
+                    Inline::Highlight => (mark::fill(colors), 3),
                 };
                 let mut rect = first.logical_rect();
                 rect.max.x = run[run.len() - 1].max_x();
@@ -763,38 +775,39 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
             Event::Text(s)
                 if block.language.is_none()
                     && block.link.is_none()
-                    && s.contains('#')
+                    && (s.contains('#') || s.contains("=="))
                     && body[span.clone()] == *s =>
             {
-                let mut start = span.start;
-                while let Some(tag) = tags.next_if(|t| t.end <= span.end) {
-                    if tag.start <= start {
-                        continue;
+                mark::split(body, span, |run, highlighted| {
+                    let kind = if highlighted {
+                        Inline::Highlight
+                    } else {
+                        Inline::Text
+                    };
+                    let mut start = run.start;
+                    while let Some(tag) = tags.next_if(|t| t.end <= run.end) {
+                        if tag.start <= start {
+                            continue;
+                        }
+                        block.append(ui, &body[start..tag.start - 1], kind, quote, &colors);
+                        if !read_only {
+                            let section = block.text.sections.len();
+                            block.links.push((
+                                section..section + 1,
+                                Destination::Tag(body[tag.start - 1..tag.end].to_owned()),
+                            ));
+                        }
+                        block.append(
+                            ui,
+                            &body[tag.start - 1..tag.end],
+                            Inline::Tag,
+                            quote,
+                            &colors,
+                        );
+                        start = tag.end;
                     }
-                    block.append(
-                        ui,
-                        &body[start..tag.start - 1],
-                        Inline::Text,
-                        quote,
-                        &colors,
-                    );
-                    if !read_only {
-                        let section = block.text.sections.len();
-                        block.links.push((
-                            section..section + 1,
-                            Destination::Tag(body[tag.start - 1..tag.end].to_owned()),
-                        ));
-                    }
-                    block.append(
-                        ui,
-                        &body[tag.start - 1..tag.end],
-                        Inline::Tag,
-                        quote,
-                        &colors,
-                    );
-                    start = tag.end;
-                }
-                block.append(ui, &body[start..span.end], Inline::Text, quote, &colors);
+                    block.append(ui, &body[start..run.end], kind, quote, &colors);
+                });
             }
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => {
                 block.append(ui, &s, Inline::Text, quote, &colors)
@@ -853,6 +866,22 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("Missing text {text:?}"))
+    }
+
+    #[test]
+    fn highlights_hide_delimiters_but_preserve_code_links_and_tags() {
+        let body = "==Заметка== #дом и ==ещё раз==, `==код==` [==сайт==](https://example.org)\n\n~~~\n==пример==\n~~~";
+        let expected = "Заметка #дом и ещё раз, ==код== ==сайт==";
+        assert_eq!(summary(body), (expected.into(), "==пример==".into()));
+        for theme in ["paper", "dark"] {
+            let output = paint(body, theme);
+            let text = galley(&output, expected);
+            galley(&output, "==пример==");
+            let fill = mark::fill(&crate::ui::by_id(theme).colors(None));
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Vec(parts)
+                if parts.iter().filter(|p| matches!(p, Shape::Rect(r) if r.fill == fill)).count() == 2)));
+            assert!(text.job.sections.last().unwrap().format.underline.width > 0.);
+        }
     }
 
     #[test]
