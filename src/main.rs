@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod instance;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
@@ -25,6 +26,19 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
     let location = Location::from_env()?;
+    let writer = match instance::Writer::acquire(&location)? {
+        Some(writer) => writer,
+        None => {
+            #[cfg(windows)]
+            for _ in 0..60 {
+                if shell::show_running_instance() {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            anyhow::bail!("Эта библиотека уже открыта в другом экземпляре Stash.");
+        }
+    };
     let db = store::Store::open_profile(&location)?;
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -41,7 +55,11 @@ fn run() -> anyhow::Result<()> {
     eframe::run_native(
         "Stash",
         opts,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, db, location)))),
+        Box::new(move |cc| {
+            let mut app = app::App::new(cc, db, location);
+            app.writer = Some(writer);
+            Ok(Box::new(app))
+        }),
     )
     .map_err(|err| anyhow::anyhow!("{err}"))
 }

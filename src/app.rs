@@ -93,6 +93,7 @@ pub struct App {
     #[cfg(windows)]
     pub(crate) updates: crate::update::Updates,
     root: PathBuf,
+    pub(crate) writer: Option<crate::instance::Writer>,
     move_job: Option<JoinHandle<anyhow::Result<Option<String>>>>,
     pub(crate) history: Option<ui::versions::History>,
     pub settings: ui::Settings,
@@ -210,6 +211,7 @@ impl App {
             key_warnings: vec![],
             theme,
             fonts: ui::fonts::current(&cc.egui_ctx).as_ref().clone(),
+            writer: None,
             move_job: None,
             page: Page::List,
             tasks: ui::TaskView::default(),
@@ -1819,6 +1821,12 @@ impl App {
         let Some(target) = self.settings.destination.take() else {
             return;
         };
+        if let Some(writer) = &mut self.writer {
+            if let Err(err) = writer.reserve(&target) {
+                self.settings.error = Some(format!("Папка недоступна. {err:#}"));
+                return;
+            }
+        }
         self.library_search.invalidate();
         let db = self.db.clone();
         let location = self.location.clone();
@@ -1828,7 +1836,12 @@ impl App {
             .spawn(move || db.lock().unwrap().move_to(&location, &target))
         {
             Ok(job) => self.move_job = Some(job),
-            Err(err) => self.settings.error = Some(format!("Не удалось начать перенос. {err}")),
+            Err(err) => {
+                if let Some(writer) = &mut self.writer {
+                    writer.finish_move(false);
+                }
+                self.settings.error = Some(format!("Не удалось начать перенос. {err}"));
+            }
         }
     }
 
@@ -1848,6 +1861,9 @@ impl App {
                 ))
             }
         });
+        if let Some(writer) = &mut self.writer {
+            writer.finish_move(result.is_ok());
+        }
         match result {
             Err(err) => {
                 self.settings.error = Some(format!("Данные остались в прежней папке. {err:#}"))
@@ -2038,6 +2054,7 @@ impl eframe::App for App {
             // The new instance normally reactivates our tray window. Release
             // that window and its global shortcuts before asking Windows to start it.
             drop(self.shell.take());
+            drop(self.writer.take());
             if let Err(e) = launch.open() {
                 rfd::MessageDialog::new()
                     .set_title("Stash")
