@@ -22,6 +22,7 @@ pub(crate) struct Files {
     wrap: bool,
     reset_query: bool,
     reveal: Option<(i64, usize)>,
+    line: Option<usize>,
 }
 
 impl Default for Files {
@@ -41,14 +42,21 @@ impl Default for Files {
             wrap: true,
             reset_query: false,
             reveal: None,
+            line: None,
         }
     }
 }
 
 impl Files {
     pub(crate) fn show_target(&mut self, id: i64, pos: usize, count: usize) {
+        self.jump_to_line(0);
         self.reveal = Some((id, pos));
         self.limit = count.max(PAGE);
+    }
+
+    /// One-based line number for a pending file navigation. Zero clears it.
+    pub(crate) fn jump_to_line(&mut self, line: usize) {
+        self.line = (line > 0).then_some(line);
     }
 
     pub(crate) fn set_query(&mut self, query: String) {
@@ -512,7 +520,9 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                     if crate::store::is_image(&item.file.name) {
                         action = Some((Action::Image, index));
                     } else {
-                        files.preview = Some(Preview::open(ctx, index, &item.file));
+                        let mut preview = Preview::open(ctx, index, &item.file);
+                        preview.lines.request = files.line.take();
+                        files.preview = Some(preview);
                     }
                     jump = Some(index);
                 }

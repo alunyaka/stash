@@ -1,6 +1,7 @@
 //! Read-only view of one saved attachment. Each request owns its result slot,
 //! so closing the pane or switching files also discards any late reply.
 mod find;
+mod lines;
 mod search;
 use super::*;
 use crate::store::{read_text_page, Attachment, TextPage, TextRequest};
@@ -75,6 +76,7 @@ pub(crate) struct Preview {
     reset_scroll: Option<Align>,
     copied: Option<Instant>,
     find: Option<Find>,
+    pub(super) lines: lines::Index,
     pub(crate) binary: bool,
 }
 
@@ -249,6 +251,12 @@ impl Preview {
             ui.ctx().request_repaint();
             return false;
         }
+        let (lines, jump) = self.lines.update(ui.ctx(), file, page);
+        if let Some(offset) = jump {
+            self.load(ui.ctx(), file, TextRequest::Next(offset));
+            ui.ctx().request_repaint();
+            return false;
+        }
         let font = fonts::code(ui.ctx(), 14.);
         let language = syntax::file_language(&file.name, &page.text);
         let info = format!(
@@ -256,7 +264,11 @@ impl Preview {
             page.encoding,
             attachment::size(file.size)
         );
-        ui.label(small(info).color(c.muted));
+        ui.horizontal(|ui| {
+            self.lines.go_to(ui, c);
+            ui.add(Label::new(small(info).color(c.muted)).truncate());
+        });
+        self.lines.status(ui, c);
         ui.add_space(6.);
         if page.text.is_empty() {
             ui.label(RichText::new("Пустой файл").color(c.muted));
@@ -303,21 +315,30 @@ impl Preview {
         let mut body = ui.new_child(UiBuilder::new().id_salt("contents").max_rect(inner));
         body.shrink_clip_rect(inner);
         scroll.show(&mut body, |ui| {
-            let mut job = rendered.job.clone();
-            job.wrap.max_width = if *wrap {
-                ui.available_width()
-            } else {
-                f32::INFINITY
-            };
-            let galley = ui.painter().layout_job(job);
-            if let Some(find) = &mut self.find {
-                find.paint(ui, page.start, &galley, c);
+            let mut rect = ui.available_rect_before_wrap();
+            if let Some(lines) = lines {
+                rect.min.x += lines.last.to_string().len().max(2) as f32 * 8. + 12.;
             }
-            let response = ui.add(Label::new(galley).selectable(true));
-            if align == Some(Align::BOTTOM) {
-                let end = Rect::from_min_size(response.rect.left_bottom(), Vec2::ZERO);
-                ui.scroll_to_rect(end, Some(Align::BOTTOM));
-            }
+            ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                let mut job = rendered.job.clone();
+                job.wrap.max_width = if *wrap {
+                    ui.available_width()
+                } else {
+                    f32::INFINITY
+                };
+                let galley = ui.painter().layout_job(job);
+                if let Some(lines) = lines {
+                    self.lines.paint(ui, lines, &galley, c);
+                }
+                if let Some(find) = &mut self.find {
+                    find.paint(ui, page.start, &galley, c);
+                }
+                let response = ui.add(Label::new(galley).selectable(true));
+                if align == Some(Align::BOTTOM) {
+                    let end = Rect::from_min_size(response.rect.left_bottom(), Vec2::ZERO);
+                    ui.scroll_to_rect(end, Some(Align::BOTTOM));
+                }
+            });
         });
         false
     }
