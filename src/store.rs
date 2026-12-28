@@ -6,6 +6,7 @@ pub use file_library::{file_format, valid_file_name};
 mod note_syntax;
 pub use crate::snippets::SYNTAXES;
 mod pins;
+mod quick_append;
 mod recognition;
 mod relocation;
 mod shelves;
@@ -20,7 +21,7 @@ mod tag_index;
 mod tag_move;
 pub mod tasks;
 mod text_preview;
-pub use text_preview::{read_text_page, TextPage, TextRequest};
+pub use text_preview::{read_text_page, TextPage, TextReader, TextRequest};
 
 pub use tag_icons::{CustomIcon, TagIcon, MAX_CUSTOM_ICONS, MAX_ICON_BYTES};
 use tag_index::TagIndex;
@@ -105,6 +106,8 @@ impl Entry {
 pub enum Filter {
     #[default]
     All,
+    Notes,
+    Snippets,
     Starred,
     Untagged,
     Archive,
@@ -120,6 +123,8 @@ impl Filter {
 #[derive(Default)]
 pub struct Catalog {
     pub count: usize,
+    pub notes: usize,
+    pub snippets: usize,
     pub images: usize,
     pub files: usize,
     pub starred: usize,
@@ -139,6 +144,28 @@ pub struct Catalog {
 pub struct Store {
     db: Connection,
     attachments: PathBuf,
+}
+
+// A saved checklist with a heading or explanatory text is still a note.
+// Classify existing entries at query time so older libraries, edits, restores
+// and tag changes all use the same rules, before applying LIMIT or pin order.
+fn register_sections(db: &Connection) -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    db.create_scalar_function(
+        "stash_note",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| {
+            let text = ctx
+                .get_raw(0)
+                .as_str()
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            Ok(tasks::is_note(text))
+        },
+    )?;
+    Ok(())
 }
 
 impl Store {
@@ -186,6 +213,7 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS pending_removal (folder TEXT PRIMARY KEY NOT NULL);",
         )?;
+        register_sections(&db)?;
         shelves::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
@@ -216,6 +244,7 @@ impl Store {
         note_syntax::upgrade(&db)?;
         note_syntax::upgrade_titles(&mut db)?;
         tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
+        register_sections(&db)?;
         shelves::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
@@ -463,6 +492,13 @@ impl Store {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let (notes, snippets) = self.db.query_row(
+            "SELECT count(*) FILTER (WHERE e.syntax IS NULL AND stash_note(c.body)),
+                    count(e.syntax) FROM entries e JOIN content c ON c.rowid=e.id
+             WHERE e.id NOT IN (SELECT entry_id FROM shelves)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let tagged = tag_index::scan_tags(&self.db, true)?;
         let (archived, trashed, oldest): (usize, usize, Option<i64>) = self.db.query_row(
             "SELECT count(*)-count(trashed_at),count(trashed_at),min(trashed_at) FROM shelves",
@@ -477,6 +513,8 @@ impl Store {
                 |r| r.get(0),
             )?,
             count,
+            notes,
+            snippets,
             starred,
             archived,
             trashed,
@@ -633,6 +671,8 @@ fn append_search(
         Filter::Archive => sql.push_str(" AND s.archived=1 AND s.trashed_at IS NULL"),
         Filter::Trash => sql.push_str(" AND s.trashed_at IS NOT NULL"),
         Filter::All => {}
+        Filter::Notes => sql.push_str(" AND e.syntax IS NULL AND stash_note(c.body)"),
+        Filter::Snippets => sql.push_str(" AND e.syntax IS NOT NULL"),
         Filter::Starred => sql.push_str(" AND e.starred=1"),
         Filter::Untagged => sql.push_str(" AND c.tags=''"),
     }

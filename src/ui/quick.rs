@@ -1,4 +1,5 @@
 //! The quick editor owns its text, files and native window independently of the library.
+mod destination;
 use super::*;
 use crate::{
     app::parse_tags,
@@ -11,6 +12,8 @@ pub struct Quick {
     visible: bool,
     activate: bool,
     as_task: bool,
+    destination: destination::Destination,
+    blocked_note: Option<i64>,
     note: QuickDraft,
     task: QuickDraft,
     #[cfg(windows)]
@@ -36,7 +39,7 @@ impl QuickDraft {
             || !self.tags.is_empty()
     }
 
-    fn save(&mut self, db: &mut Store, as_task: bool) -> bool {
+    fn save(&mut self, db: &mut Store, as_task: bool, target: Option<i64>) -> bool {
         let now = chrono::Local::now().naive_local();
         let tags = parse_tags(&self.tags);
         let body = if as_task {
@@ -66,7 +69,11 @@ impl QuickDraft {
             starred: self.draft.starred,
             files: std::mem::take(&mut self.draft.files),
         };
-        if let Err(err) = db.insert(&saved) {
+        let result = match target {
+            Some(id) => db.append_quick(id, &saved),
+            None => db.insert(&saved).map(|_| ()),
+        };
+        if let Err(err) = result {
             self.draft.files = saved.files;
             self.error = Some(format!("{err:#}"));
             return false;
@@ -77,6 +84,10 @@ impl QuickDraft {
 }
 
 impl Quick {
+    pub(crate) fn set_remember_minutes(&mut self, minutes: u32) {
+        self.destination.set_minutes(minutes);
+    }
+
     pub fn rebase_files(&mut self, old: &std::path::Path, new: &std::path::Path) {
         self.note.draft.rebase_files(old, new);
         self.task.draft.rebase_files(old, new);
@@ -148,8 +159,23 @@ impl Quick {
 
     fn save(&mut self, db: &mut Store, ctx: &Context) -> bool {
         let as_task = self.as_task;
-        if !self.current().save(db, as_task) {
+        let target =
+            if !as_task && note_syntax::snippet(&self.note.draft.body, &self.note.tags).is_none() {
+                self.destination.id()
+            } else {
+                None
+            };
+        if target.is_some() && self.blocked_note == target {
+            self.note.error = Some(
+                "Завершите редактирование этой заметки в основном окне или выберите другую.".into(),
+            );
             return false;
+        }
+        if !self.current().save(db, as_task, target) {
+            return false;
+        }
+        if target.is_some() {
+            self.destination.remember();
         }
         self.dismiss(ctx);
         Self::reset_fields(ctx, self.fields());
@@ -180,7 +206,17 @@ impl Quick {
             });
         }
         let as_task = self.as_task;
-        let current = self.current();
+        if activate && !as_task {
+            if let Err(err) = self.destination.reopen(db, Instant::now()) {
+                self.note.error = Some(err.to_string());
+            }
+        }
+        let current = if as_task {
+            &mut self.task
+        } else {
+            &mut self.note
+        };
+        let destination = &mut self.destination;
         #[cfg(windows)]
         if let Some(paste) = crate::desktop::take_quick_paste() {
             match paste {
@@ -198,7 +234,8 @@ impl Quick {
         });
         let snippet = note_syntax::snippet(&current.draft.body, &current.tags);
         let colors = palette(ctx);
-        let mut submit = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
+        let mut submit = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter))
+            && !ctx.memory(|m| m.is_popup_open(destination::popup_id()));
         let mut cancel = false;
         CentralPanel::default()
             .frame(popup_frame(ctx, colors))
@@ -231,6 +268,21 @@ impl Quick {
                             ui.available_width() - 140.,
                             true,
                         );
+                    } else if !as_task && !current.confirm_clear {
+                        let now = chrono::Local::now().naive_local();
+                        let suggestion = task_input::suggest(&current.draft.body, now);
+                        if destination.show(ui, db, suggestion.is_some(), colors) {
+                            current.error = None;
+                            focus_code = true;
+                        }
+                        if let Some(suggestion) = suggestion {
+                            task_input::badge(
+                                ui,
+                                &suggestion,
+                                &mut current.task_disabled,
+                                now.date(),
+                            );
+                        }
                     } else {
                         ui.label(bold(
                             if as_task {
@@ -242,17 +294,6 @@ impl Quick {
                             },
                             17.,
                         ));
-                    }
-                    if !current.confirm_clear && !as_task && snippet.is_none() {
-                        let now = chrono::Local::now().naive_local();
-                        if let Some(suggestion) = task_input::suggest(&current.draft.body, now) {
-                            task_input::badge(
-                                ui,
-                                &suggestion,
-                                &mut current.task_disabled,
-                                now.date(),
-                            );
-                        }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if tool(
@@ -385,8 +426,14 @@ impl Quick {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let valid = !current.draft.body.trim().is_empty()
                             || (!as_task && !current.draft.files.is_empty());
+                        let action = if !as_task && snippet.is_none() && destination.id().is_some()
+                        {
+                            "Дополнить"
+                        } else {
+                            "Сохранить"
+                        };
                         submit |= ui
-                            .add_enabled_ui(valid, |ui| primary(ui, "Сохранить"))
+                            .add_enabled_ui(valid, |ui| primary(ui, action))
                             .inner
                             .clicked();
                         submit |= ui
@@ -467,7 +514,9 @@ pub fn quick_window(
     db: &mut Store,
     ctx: &Context,
     tags: &[(String, usize)],
+    blocked_note: Option<i64>,
 ) -> bool {
+    quick.blocked_note = blocked_note;
     if !quick.visible {
         return false;
     }
@@ -997,5 +1046,113 @@ rule sample { condition: true }
         assert!(!quick.visible && !quick.has_draft());
         assert!(frame.viewport_output[&ViewportId::ROOT].commands.is_empty());
         assert_eq!(store.search("#test", false, 1).unwrap()[0].body, "Срочное");
+    }
+    fn picker_click(ctx: &Context, quick: &mut Quick, db: &mut Store, label: &str) {
+        quick_frame(ctx, quick, db, vec![]);
+        let output = quick_frame(ctx, quick, db, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {label}"));
+        assert!(ctx.screen_rect().contains(pos));
+        for pressed in [true, false] {
+            quick_frame(
+                ctx,
+                quick,
+                db,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn quick_picker_searches_remembers_switches_and_returns_to_new_note() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(temp.path()).unwrap();
+        let note = |body: &str| Draft {
+            body: body.into(),
+            ..Draft::default()
+        };
+        let a = db.insert(&note("Первая\n#работа/июнь")).unwrap();
+        let b = db.insert(&note("Вторая")).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        quick.note.draft.body = "Добавлено".into();
+        picker_click(&ctx, &mut quick, &mut db, "Новая заметка");
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut db,
+            vec![Event::Text("#работа".into())],
+        );
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        quick_frame(&ctx, &mut quick, &mut db, vec![key(Key::Enter)]);
+        assert_eq!(quick.destination.id(), Some(a));
+        assert!(ctx.memory(|m| m.has_focus(quick.fields()[0])));
+        assert_eq!(quick.note.draft.body, "Добавлено");
+        picker_click(&ctx, &mut quick, &mut db, "Дополнить");
+        assert!(!quick.visible);
+        assert_eq!(db.search("добавлено", false, 1).unwrap()[0].id, a);
+
+        quick.open_task();
+        quick.task.draft.body = "Другая задача".into();
+        assert!(quick.save(&mut db, &ctx));
+        quick.open();
+        quick_frame(&ctx, &mut quick, &mut db, vec![]);
+        assert_eq!(quick.destination.id(), Some(a));
+        picker_click(&ctx, &mut quick, &mut db, "Первая");
+        picker_click(&ctx, &mut quick, &mut db, "Вторая");
+        assert_eq!(quick.destination.id(), Some(b));
+        quick.note.draft.body = "Другая строка".into();
+        quick.blocked_note = Some(b);
+        assert!(!quick.save(&mut db, &ctx));
+        assert!(quick.has_draft());
+        quick.blocked_note = None;
+        assert!(quick.save(&mut db, &ctx));
+        assert_eq!(
+            db.search("строка", false, 1).unwrap()[0].body,
+            "Вторая\nДругая строка"
+        );
+
+        quick.open();
+        picker_click(&ctx, &mut quick, &mut db, "Вторая");
+        quick_frame(&ctx, &mut quick, &mut db, vec![key(Key::Escape)]);
+        assert!(quick.visible && !ctx.memory(|m| m.any_popup_open()));
+        picker_click(&ctx, &mut quick, &mut db, "Вторая");
+        picker_click(
+            &ctx,
+            &mut quick,
+            &mut db,
+            &format!("{}   Новая заметка", icon::PLUS),
+        );
+        assert_eq!(quick.destination.id(), None);
+        quick.note.draft.body = "Новая строка".into();
+        assert!(quick.save(&mut db, &ctx));
+        quick.open();
+        quick_frame(&ctx, &mut quick, &mut db, vec![]);
+        assert_eq!(quick.destination.id(), None);
+        assert_eq!(db.quick_targets("", None, 10).unwrap().len(), 3);
     }
 }

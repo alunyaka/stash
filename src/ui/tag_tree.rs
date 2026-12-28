@@ -159,6 +159,39 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
     let assigning = dragging_notes(ui.ctx()).is_some()
         && (dragged_pin(app, ui.ctx()).is_none() || ui.rect_contains_pointer(ui.max_rect()));
     let mut target = None;
+    // Keep the immutable Snippets branch above the library links. Its
+    // languages have their own scroll area, leaving common tags in reach.
+    let mut menu_shown = false;
+    let mut tag = rows(app, ui, colors, &mut target, Part::Root, &mut menu_shown);
+    if app.expanded_tags.contains(snippets::ROOT) {
+        let row = ui.spacing().interact_size.y + 1.;
+        let reserve = row * 5. + list::SECTION_HEIGHT + 14.;
+        let height = (((ui.available_height() - reserve) * 0.70 / row)
+            .floor()
+            .clamp(2., 16.))
+            * row;
+        let language = ScrollArea::vertical()
+            .id_salt("languages")
+            .max_height(height)
+            .min_scrolled_height(0.)
+            .show(ui, |ui| {
+                if moving_tag || assigning {
+                    scroll_at_edge(ui);
+                }
+                rows(
+                    app,
+                    ui,
+                    colors,
+                    &mut target,
+                    Part::Languages,
+                    &mut menu_shown,
+                )
+            })
+            .inner;
+        tag = language.or(tag);
+    }
+    list::library_links(app, ui, false);
+    ui.add_space(8.);
     // Unfold immediately for drops, including fast drags released on this frame.
     // Leave the user's choice intact when the operation ends.
     let openness = if moving_tag || assigning {
@@ -200,33 +233,25 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
         list::tags_header(app, ui, colors)
     };
     let height = ui.available_height() * openness;
-    if height < 1. {
-        app.tag_menu.take();
-        return;
+    if height >= 1. {
+        let common = ScrollArea::vertical()
+            .id_salt("tags")
+            .min_scrolled_height(0.)
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.multiply_opacity(openness);
+                if moving_tag || assigning {
+                    scroll_at_edge(ui);
+                }
+                rows(app, ui, colors, &mut target, Part::Shared, &mut menu_shown)
+            })
+            .inner;
+        tag = common.or(tag);
     }
-    let tag = ScrollArea::vertical()
-        .id_salt("tags")
-        .min_scrolled_height(0.)
-        .max_height(height)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.multiply_opacity(openness);
-            if app.catalog.tags.is_empty() {
-                ui.add_space(4.);
-                Frame::new().inner_margin(9).show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Теги появятся здесь, когда вы добавите их к записи.")
-                            .size(13.)
-                            .color(colors.rail_muted),
-                    );
-                });
-            }
-            if moving_tag || assigning {
-                scroll_at_edge(ui);
-            }
-            rows(app, ui, colors, &mut target)
-        })
-        .inner;
+    if !menu_shown {
+        app.tag_menu.take();
+    }
     if let Some(query) = tag {
         app.toggle_tag(query);
     }
@@ -289,23 +314,50 @@ pub(crate) fn tag_rows(catalog: &crate::store::Catalog) -> Vec<TagRow> {
     groups.into_iter().flatten().collect()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    Root,
+    Languages,
+    Shared,
+}
+
+fn part(path: &str) -> Part {
+    if path.eq_ignore_ascii_case(snippets::ROOT) {
+        Part::Root
+    } else if snippets::is_snippet(path) {
+        Part::Languages
+    } else {
+        Part::Shared
+    }
+}
+
 fn rows(
     app: &mut App,
     ui: &mut Ui,
     colors: Palette,
     target: &mut Option<Target>,
+    group: Part,
+    menu_shown: &mut bool,
 ) -> Option<String> {
     let mut tag = None;
     let mut action = None;
-    let mut menu_shown = false;
     let enabled = can_change(app);
     let mut hidden_under = None;
     let mut in_target_branch = false;
-    let reveal = app.reveal_tag.take();
-    let current = if app.page == Page::Tasks {
-        format!("#{}", app.tasks.tag.to_lowercase())
+    let reveal = if app
+        .reveal_tag
+        .as_ref()
+        .is_some_and(|path| part(path) == group)
+    {
+        app.reveal_tag.take()
     } else {
-        app.query.trim().to_lowercase()
+        None
+    };
+    let shared = app.shared_tag().map(str::to_lowercase);
+    let language = if matches!(app.page, Page::List | Page::Detail | Page::Compose) {
+        app.snippet_scope().map(str::to_lowercase)
+    } else {
+        None
     };
     for (
         position,
@@ -317,6 +369,9 @@ fn rows(
     ) in app.tag_rows.iter().enumerate()
     {
         let (name, count) = &app.catalog.tags[index];
+        if part(name) != group {
+            continue;
+        }
         if hidden_under.is_some_and(|level| depth > level) {
             continue;
         }
@@ -327,10 +382,12 @@ fn rows(
             .is_some_and(|next| next.depth > depth);
         let expanded = app.expanded_tags.contains(&path);
         hidden_under = (parent && !expanded).then_some(depth);
-        let selected = !matches!(app.page, Page::Gallery | Page::Files)
-            && (app.page == Page::Tasks
-                || (!app.filter.hidden() && app.filter != crate::store::Filter::Untagged))
-            && current.strip_prefix('#') == Some(&path);
+        let selected = if group == Part::Shared {
+            shared.as_ref() == Some(&path)
+        } else {
+            language.as_ref() == Some(&path)
+                || group == Part::Root && language.is_some() && !expanded
+        };
         let indent = depth.min(5) as f32 * 13.;
         let height = ui.spacing().interact_size.y.min(33.);
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -441,7 +498,7 @@ fn rows(
                     }
                     menu_here |= app.tag_menu.as_ref().is_some_and(|root| root.id == part.id);
                 }
-                menu_shown |= menu_here;
+                *menu_shown |= menu_here;
             }
             if app.tag_menu.is_none() {
                 row.on_hover_ui(|ui| {
@@ -473,10 +530,12 @@ fn rows(
         }
         let p = ui.painter();
         list::rail_highlight(ui, id, area, selected, hovered || menu_here, colors);
-        let icon_color = if selected || root {
+        let icon_color = if selected || (root && hovered) {
             colors.rail_accent
         } else if hovered {
             colors.rail_title
+        } else if root {
+            colors.rail_text
         } else {
             colors.rail_muted
         };
@@ -512,7 +571,7 @@ fn rows(
         };
         badge.paint(ui, area.left_center() + vec2(x, 0.), 17., icon_color);
         let leaf = if root {
-            "Snippets"
+            "Сниппеты"
         } else if builtin {
             let key = name.rsplit('/').next().unwrap_or(name);
             snippets::SYNTAXES
@@ -561,14 +620,14 @@ fn rows(
             p,
             Rect::from_min_max(area.min + vec2(x + 17., 0.), area.max - vec2(gutter, 0.)),
             leaf,
-            if selected || root {
+            if selected {
                 bold_font(14.5)
             } else {
                 FontId::proportional(14.5)
             },
-            if selected || hovered || root {
+            if selected || hovered {
                 colors.rail_title
-            } else if *count == 0 {
+            } else if *count == 0 && !root {
                 colors.rail_muted
             } else {
                 colors.rail_text
@@ -584,10 +643,6 @@ fn rows(
             FontId::proportional(12.),
             colors.rail_muted,
         );
-    }
-    // Drop menus whose row scrolled away or is no longer available.
-    if !menu_shown {
-        app.tag_menu.take();
     }
     if let Some((choice, source)) = action {
         choice.open(app, source);

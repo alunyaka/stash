@@ -21,12 +21,35 @@ pub(super) fn priority_color(priority: u8, c: &Palette) -> Color32 {
 }
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
-enum Scope {
+pub(super) enum Scope {
     #[default]
     Active,
     Today,
+    Backlog,
     Upcoming,
     Done,
+}
+
+impl Scope {
+    fn includes(self, task: &Task, today: NaiveDate) -> bool {
+        if task.done {
+            return self == Self::Done;
+        }
+        match self {
+            Self::Active => true,
+            Self::Today => task.due.is_some_and(|d| d <= today),
+            Self::Backlog => task.due.is_none(),
+            Self::Upcoming => task.due.is_some_and(|d| d > today),
+            Self::Done => false,
+        }
+    }
+}
+
+fn matches_tag(task: &Task, key: &str) -> bool {
+    task.tags.iter().chain(&task.inherited_tags).any(|name| {
+        let name = name.to_lowercase();
+        name == key || name.strip_prefix(key).is_some_and(|r| r.starts_with('/'))
+    })
 }
 
 #[derive(Default)]
@@ -80,12 +103,46 @@ impl TaskView {
         self.items.iter().filter(|t| !t.done).count()
     }
 
-    pub(crate) fn reset_filters(&mut self) {
-        self.scope = Scope::Active;
+    pub(super) fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    // Sidebar navigation resets local filters while keeping the shared tag.
+    // Tabs inside the task list refine the existing search.
+    pub(super) fn set_scope(&mut self, scope: Scope) {
+        self.scope = scope;
         self.priority = 0;
         self.query.clear();
-        self.tag.clear();
         self.reset_scroll = true;
+    }
+
+    pub(super) fn scope_count(&self, scope: Scope, tag: &str) -> usize {
+        let today = Local::now().date_naive();
+        let tag = tag.to_lowercase();
+        self.items
+            .iter()
+            .filter(|task| {
+                scope.includes(task, today) && (tag.is_empty() || matches_tag(task, &tag))
+            })
+            .count()
+    }
+
+    pub(crate) fn show_saved(&mut self, id: i64) {
+        self.reset_filters();
+        if self
+            .items
+            .iter()
+            .filter(|t| t.entry_id == id)
+            .all(|t| t.done)
+        {
+            self.scope = Scope::Done;
+        }
+        self.reveal = Some(id);
+    }
+
+    pub(crate) fn reset_filters(&mut self) {
+        self.tag.clear();
+        self.set_scope(Scope::Active);
     }
 
     pub(crate) fn toggle_tag(&mut self, tag: &str) {
@@ -126,24 +183,14 @@ impl TaskView {
             .iter()
             .enumerate()
             .filter(|(_, t)| {
-                if (self.scope == Scope::Done) != t.done
+                if !self.scope.includes(t, today)
                     || (self.priority != 0 && t.priority != self.priority)
-                    || (self.scope == Scope::Today && !t.due.is_some_and(|d| d <= today))
-                    || (self.scope == Scope::Upcoming && !t.due.is_some_and(|d| d > today))
+                    || (!tag.is_empty() && !matches_tag(t, &tag))
                 {
                     return false;
                 }
-                if query.is_empty() && tag.is_empty() {
+                if query.is_empty() {
                     return true;
-                }
-                let matches_tag = |key: &str| {
-                    t.tags.iter().chain(&t.inherited_tags).any(|s| {
-                        let s = s.to_lowercase();
-                        s == key || s.strip_prefix(key).is_some_and(|r| r.starts_with('/'))
-                    })
-                };
-                if !tag.is_empty() && !matches_tag(&tag) {
-                    return false;
                 }
                 let haystack = format!(
                     "{} {} {} {}",
@@ -155,7 +202,7 @@ impl TaskView {
                 .to_lowercase();
                 query.split_whitespace().all(|word| {
                     word.strip_prefix('#')
-                        .map_or_else(|| haystack.contains(word), matches_tag)
+                        .map_or_else(|| haystack.contains(word), |tag| matches_tag(t, tag))
                 })
             })
             .map(|(i, _)| i)
@@ -408,60 +455,37 @@ fn row(ui: &mut Ui, index: usize, t: &Task, today: NaiveDate, c: Palette) -> Opt
     }
 }
 
-fn filters(view: &mut TaskView, ui: &mut Ui, c: Palette) {
+fn filters(view: &mut TaskView, ui: &mut Ui, c: Palette, compact: bool) {
+    if compact {
+        ui.horizontal(|ui| {
+            search(view, ui, ui.available_width() - 154., c);
+            priority_filter(view, ui, c);
+        });
+    }
+    ui.add_space(6.);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.;
         for (scope, title) in [
             (Scope::Active, "Активные"),
             (Scope::Today, "Сегодня"),
+            (Scope::Backlog, "Беклог"),
             (Scope::Upcoming, "Предстоит"),
             (Scope::Done, "Завершённые"),
         ] {
             let r = tab_button(ui, title, scope == view.scope);
-            let r = if scope == Scope::Today {
-                r.on_hover_text("На сегодня и просроченные")
-            } else {
-                r
+            let r = match scope {
+                Scope::Today => r.on_hover_text("На сегодня и просроченные"),
+                Scope::Backlog => r.on_hover_text("Активные задачи без срока"),
+                _ => r,
             };
             if r.clicked() {
                 view.scope = scope;
                 view.reset_scroll = true;
             }
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let title = if view.priority == 0 {
-                "Приоритет".into()
-            } else {
-                format!("P{}", view.priority)
-            };
-            let color = priority_color(view.priority, &c);
-            ComboBox::from_id_salt("priorities")
-                .width(108.)
-                .selected_text(
-                    RichText::new(format!("{}  {title}", icon::FLAG))
-                        .color(color)
-                        .size(13.),
-                )
-                .show_ui(ui, |ui| {
-                    for (n, title) in [
-                        "Все",
-                        "P1 · Срочный",
-                        "P2 · Высокий",
-                        "P3 · Средний",
-                        "P4 · Обычный",
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        if ui
-                            .selectable_value(&mut view.priority, n as u8, *title)
-                            .changed()
-                        {
-                            view.reset_scroll = true;
-                        }
-                    }
-                });
-        });
+        if !compact {
+            priority_filter(view, ui, c);
+        }
     });
     if !view.tag.is_empty() {
         ui.horizontal(|ui| {
@@ -471,6 +495,43 @@ fn filters(view: &mut TaskView, ui: &mut Ui, c: Palette) {
             }
         });
     }
+}
+
+fn priority_filter(view: &mut TaskView, ui: &mut Ui, c: Palette) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let title = if view.priority == 0 {
+            "Приоритет".into()
+        } else {
+            format!("P{}", view.priority)
+        };
+        let color = priority_color(view.priority, &c);
+        ComboBox::from_id_salt("priorities")
+            .width(108.)
+            .selected_text(
+                RichText::new(format!("{}  {title}", icon::FLAG))
+                    .color(color)
+                    .size(13.),
+            )
+            .show_ui(ui, |ui| {
+                for (n, title) in [
+                    "Все",
+                    "P1 · Срочный",
+                    "P2 · Высокий",
+                    "P3 · Средний",
+                    "P4 · Обычный",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if ui
+                        .selectable_value(&mut view.priority, n as u8, *title)
+                        .changed()
+                    {
+                        view.reset_scroll = true;
+                    }
+                }
+            });
+    });
 }
 
 fn search(view: &mut TaskView, ui: &mut Ui, width: f32, c: Palette) {
@@ -541,11 +602,7 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                     }
                 });
             });
-            if compact {
-                search(view, ui, width, c);
-            }
-            ui.add_space(6.);
-            filters(view, ui, c);
+            filters(view, ui, c, compact);
             let reveal = view.reveal.take();
             let indices = view.filtered(today);
             if indices.is_empty() {
@@ -1030,6 +1087,86 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
 mod tests {
     use super::*;
     use stash::store::tasks::parse;
+
+    #[test]
+    fn sidebar_counts_and_new_tasks_share_the_selected_scope_and_tag() {
+        let today = Local::now().date_naive();
+        let mut view = TaskView::default();
+        view.replace(parse(
+            1,
+            &format!(
+                "- [ ] Тест #Работа/Код @due({today})\n\
+                 - [ ] Вчера #Работа @due({})\n\
+                 - [ ] Позже #Работа @due({})\n\
+                 - [x] Готово #Работа\n\
+                 - [ ] Разобрать #Работа/Планы\n\
+                 - [ ] Покупки #Дом\n",
+                today.pred_opt().unwrap(),
+                today.succ_opt().unwrap(),
+            ),
+            &["Общий/Проект".into()],
+        ));
+        view.toggle_tag("работа");
+        view.query = "старый запрос".into();
+        view.priority = 1;
+        assert_eq!(view.scope_count(Scope::Active, &view.tag), 4);
+        assert_eq!(view.scope_count(Scope::Today, &view.tag), 2);
+        assert_eq!(view.scope_count(Scope::Backlog, &view.tag), 1);
+        view.set_scope(Scope::Backlog);
+        assert_eq!(view.scope(), Scope::Backlog);
+        assert_eq!(view.filtered(today), [4]);
+        let ctx = Context::default();
+        view.new_task(&ctx);
+        let draft = view.form.take().unwrap().draft;
+        assert!(draft.due.is_none());
+        assert_eq!(draft.tags, ["работа"]);
+        view.set_scope(Scope::Today);
+        assert_eq!(view.filtered(today), [1, 0]);
+        view.new_task(&ctx);
+        assert_eq!(view.form.take().unwrap().draft.due, Some(today));
+        view.toggle_tag("Общий");
+        view.set_scope(Scope::Backlog);
+        assert_eq!(view.scope_count(Scope::Backlog, &view.tag), 2);
+        assert_eq!(view.filtered(today), [4, 5]);
+        view.reset_filters();
+        assert_eq!(view.scope(), Scope::Active);
+        assert!(view.tag.is_empty());
+    }
+
+    #[test]
+    fn compact_task_filters_fit_the_smallest_panel() {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut view = TaskView::default();
+        let width = 520.;
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 180.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    filters(&mut view, ui, palette(ctx), true);
+                });
+            },
+        );
+        let labels = out
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                Shape::Text(t) => {
+                    assert!(t.pos.x + t.galley.size().x <= width);
+                    Some(t.galley.text())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(labels.iter().any(|s| s.contains("Приоритет")));
+        for title in ["Активные", "Сегодня", "Беклог", "Предстоит", "Завершённые"]
+        {
+            assert!(labels.contains(&title), "{title}");
+        }
+    }
 
     #[test]
     fn scope_priority_search_and_nested_tags_combine_on_each_checkbox() {

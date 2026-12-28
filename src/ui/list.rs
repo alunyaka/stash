@@ -98,6 +98,7 @@ pub(super) fn rail_highlight(
 
 const NOTES: u8 = 1;
 const TAGS: u8 = 2;
+const TASKS: u8 = 4;
 pub(super) const SECTION_HEIGHT: f32 = 24.;
 
 fn disclosure(app: &mut App, ui: &Ui, mask: u8, response: Response, center: Pos2) -> f32 {
@@ -122,6 +123,8 @@ fn disclosure(app: &mut App, ui: &Ui, mask: u8, response: Response, center: Pos2
     let hint = match (mask, expanded) {
         (NOTES, true) => "Свернуть раздел «Заметки»",
         (NOTES, false) => "Развернуть раздел «Заметки»",
+        (TASKS, true) => "Свернуть раздел «Задачи»",
+        (TASKS, false) => "Развернуть раздел «Задачи»",
         (_, true) => "Свернуть теги. Перетащите вложенный тег сюда, чтобы вернуть его в корень",
         (_, false) => "Развернуть теги",
     };
@@ -150,7 +153,7 @@ pub(super) fn tags_header(app: &mut App, ui: &mut Ui, c: Palette) -> f32 {
 #[derive(Clone, Copy, PartialEq)]
 enum Level {
     Rail,
-    Notes,
+    Section,
     Main,
     Child,
 }
@@ -167,7 +170,7 @@ fn nav(
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ui.spacing().interact_size.y));
     let id = ui.make_persistent_id(("navigation", title));
     let mut hit = rect;
-    if level == Level::Notes {
+    if level == Level::Section {
         hit.min.x += 18.;
     }
     let response = ui
@@ -245,92 +248,130 @@ fn note_filters(app: &mut App, ui: &mut Ui, level: Level) {
             app.select_filter(filter);
         }
     }
-    if nav(
-        ui,
-        icon::CHECK_SQUARE,
-        "Задачи",
-        app.tasks.open_count(),
-        app.page == Page::Tasks,
-        level,
-    )
-    .clicked()
-        && !app.edit_tags
-    {
-        app.end_selection();
-        app.tasks.reset_filters();
-        app.navigate(Page::Tasks);
+}
+
+fn task_scope(app: &mut App, scope: tasks::Scope) {
+    if app.editing() || app.edit_tags || app.tasks.editing() {
+        return;
+    }
+    app.end_selection();
+    app.tasks.tag = app.shared_tag().unwrap_or_default().to_owned();
+    app.tasks.set_scope(scope);
+    app.navigate(Page::Tasks);
+}
+
+fn children(app: &mut App, ui: &mut Ui, row: Rect, mask: u8, id: &'static str) {
+    let arrow = Rect::from_min_max(row.min - vec2(18., 0.), row.left_bottom());
+    let response = ui.interact(arrow, Id::new(id), Sense::click());
+    let openness = disclosure(app, ui, mask, response, arrow.center());
+    if openness <= 0. {
+        return;
+    }
+    let h = ui.spacing().interact_size.y - 2.;
+    let height = 2. * h + ui.spacing().item_spacing.y;
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height * openness));
+    let mut body = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
+    body.spacing_mut().interact_size.y = h;
+    body.shrink_clip_rect(rect);
+    body.multiply_opacity(openness);
+    if mask == NOTES {
+        note_filters(app, &mut body, Level::Child);
+    } else {
+        for (scope, glyph, title) in [
+            (tasks::Scope::Today, icon::CALENDAR_BLANK, "Сегодня"),
+            (tasks::Scope::Backlog, icon::STACK, "Беклог"),
+        ] {
+            if app.page != Page::Tasks && app.shared_tag().unwrap_or_default() != app.tasks.tag {
+                app.tasks.tag = app.shared_tag().unwrap_or_default().to_owned();
+            }
+            let active = app.page == Page::Tasks && app.tasks.scope() == scope;
+            if nav(
+                &mut body,
+                glyph,
+                title,
+                app.tasks
+                    .scope_count(scope, app.shared_tag().unwrap_or_default()),
+                active,
+                Level::Child,
+            )
+            .clicked()
+            {
+                task_scope(app, scope);
+            }
+        }
     }
 }
 
 fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
-    let colors = palette(ui.ctx());
-    let gap = 1.;
-    ui.spacing_mut().item_spacing.y = gap;
+    ui.spacing_mut().item_spacing.y = 1.;
     ui.spacing_mut().interact_size.y = if narrow && ui.available_height() >= 395. {
         34.
+    } else if !narrow && ui.available_height() < 490. {
+        23.
     } else {
         27.
     };
     sidebar_header(app, ui, narrow, can_expand);
     ui.add_space(4.);
-    let active = !matches!(app.page, Page::Tasks | Page::Gallery | Page::Files)
-        && app.filter == Filter::All
-        && !app.query.starts_with('#');
+    let level = if narrow { Level::Rail } else { Level::Section };
+    let list_page = !matches!(app.page, Page::Tasks | Page::Gallery | Page::Files);
     let notes = nav(
         ui,
         icon::NOTE,
         "Заметки",
-        app.catalog.count,
-        active,
-        if narrow { Level::Rail } else { Level::Notes },
+        app.catalog.notes,
+        list_page && app.filter == Filter::Notes,
+        level,
     );
-    if notes.clicked() {
-        app.select_filter(Filter::All);
+    if notes.clicked() && !app.edit_tags {
+        app.open_notes();
     }
-    // All filters remain accessible on the icon-only rail.
     if narrow {
         note_filters(app, ui, Level::Rail);
+    } else {
+        children(app, ui, notes.rect, NOTES, "fold-notes");
+    }
+    let active = app.page == Page::Tasks
+        && (narrow
+            || app.folded & TASKS != 0
+            || !matches!(
+                app.tasks.scope(),
+                tasks::Scope::Today | tasks::Scope::Backlog
+            ));
+    let tasks = nav(
+        ui,
+        icon::CHECK_SQUARE,
+        "Задачи",
+        app.tasks.open_count(),
+        active,
+        level,
+    );
+    if tasks.clicked() {
+        task_scope(app, tasks::Scope::Active);
+    }
+    if narrow {
         if nav(
             ui,
             icon::CODE_BLOCK,
-            "Snippets",
-            0,
-            !matches!(app.page, Page::Gallery | Page::Files | Page::Tasks)
-                && app.snippet_scope().is_some(),
+            "Сниппеты",
+            app.catalog.snippets,
+            list_page && app.snippet_scope().is_some(),
             Level::Rail,
         )
         .clicked()
-            && !app.edit_tags
         {
             app.toggle_tag(format!("#{}", snippets::ROOT));
         }
+        library_links(app, ui, true);
+        app.tag_menu.take();
     } else {
-        let arrow = Rect::from_min_max(notes.rect.min - vec2(18., 0.), notes.rect.left_bottom());
-        let response = ui.interact(arrow, Id::new("fold-notes"), Sense::click());
-        let openness = disclosure(app, ui, NOTES, response, arrow.center());
-        if openness > 0. {
-            let height = 3. * (25. + gap) - gap;
-            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height * openness));
-            let mut body = ui.new_child(UiBuilder::new().id_salt("note-filters").max_rect(rect));
-            body.spacing_mut().interact_size.y = 25.;
-            body.shrink_clip_rect(rect);
-            body.multiply_opacity(openness);
-            note_filters(app, &mut body, Level::Child);
-        }
+        children(app, ui, tasks.rect, TASKS, "fold-tasks");
+        tag_tree::show(app, ui, palette(ui.ctx()));
     }
+}
+
+pub(super) fn library_links(app: &mut App, ui: &mut Ui, narrow: bool) {
     let level = if narrow { Level::Rail } else { Level::Main };
-    if nav(
-        ui,
-        icon::IMAGES,
-        "Галерея",
-        app.catalog.images,
-        app.page == Page::Gallery,
-        level,
-    )
-    .clicked()
-    {
-        app.open_gallery();
-    }
     if nav(
         ui,
         icon::FILES,
@@ -342,6 +383,18 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     .clicked()
     {
         app.open_files();
+    }
+    if nav(
+        ui,
+        icon::IMAGES,
+        "Галерея",
+        app.catalog.images,
+        app.page == Page::Gallery,
+        level,
+    )
+    .clicked()
+    {
+        app.open_gallery();
     }
     for (filter, glyph, title, count) in [
         (
@@ -357,12 +410,6 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         if nav(ui, glyph, title, count, active, level).clicked() {
             app.select_filter(filter);
         }
-    }
-    if !narrow && ui.available_height() > SECTION_HEIGHT + 12. {
-        ui.add_space(12.);
-        tag_tree::show(app, ui, colors);
-    } else {
-        app.tag_menu.take();
     }
 }
 
@@ -414,6 +461,9 @@ fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
             .vertical_align(Align::Center)
             .hint_text(
                 RichText::new(match app.filter {
+                    Filter::All => "Поиск по всем записям",
+                    Filter::Notes => "Поиск в заметках",
+                    Filter::Snippets => "Поиск в сниппетах",
                     Filter::Archive => "Поиск в архиве",
                     Filter::Trash => "Поиск в корзине",
                     _ => "Поиск",

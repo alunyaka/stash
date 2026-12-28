@@ -591,10 +591,6 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
     assert_eq!(s.app.draft.body, "Неотправленная запись #планы");
 }
 
-// Sidebar coordinates shared by the drag and context-menu scenarios.
-const FIRST_TAG_Y: f32 = 340.;
-const SECOND_TAG_Y: f32 = FIRST_TAG_Y + 28.;
-
 fn insert_note(s: &mut Session, body: &str, tags: Vec<String>) {
     let draft = Draft {
         body: body.into(),
@@ -654,6 +650,22 @@ fn widget_pos(s: &Session, id: impl std::hash::Hash) -> egui::Pos2 {
         .center()
 }
 
+// Resolve positions from the rendered tree. Disclosures, pinned rows and
+// the available window height can all change a tag's position.
+fn tag_pos(s: &Session, name: &str) -> egui::Pos2 {
+    widget_pos(s, ("filter-tag", name))
+}
+
+fn drag_to_tag(s: &mut Session, source: egui::Pos2, name: &str) {
+    let target = tag_pos(s, name);
+    drag_to(s, source, target, false);
+}
+
+fn right_click_tag(s: &mut Session, name: &str) {
+    let pos = tag_pos(s, name);
+    click(s, pos, egui::PointerButton::Secondary);
+}
+
 fn card_pos(s: &Session, index: usize, part: &str) -> egui::Pos2 {
     widget_pos(s, (part, s.app.rows[index].id))
 }
@@ -669,21 +681,23 @@ fn note_drop_sorts_untagged_results_without_resetting_search() {
     let selected = s.app.rows[s.app.selected].id;
     let second = card_pos(&s, 1, "open");
     press_at(&mut s, second);
-    s.event(Event::PointerMoved(egui::pos2(68., FIRST_TAG_Y)));
+    s.event(Event::PointerMoved(tag_pos(&s, "блог")));
     s.frame(RawInput {
         time: Some(s.ctx.input(|i| i.time) + 1.0),
         ..Default::default()
     });
     assert!(s.app.expanded_tags.contains("блог"));
     assert_eq!(s.app.catalog.untagged, 2);
-    move_and_release(&mut s, egui::pos2(68., SECOND_TAG_Y));
+    s.frame(RawInput::default());
+    let child = tag_pos(&s, "блог/макеты");
+    move_and_release(&mut s, child);
     assert_eq!(s.app.catalog.untagged, 1);
     assert_eq!(s.app.rows.len(), 1);
     assert_eq!(s.app.rows[s.app.selected].id, selected);
     assert!(s.app.catalog.tags.contains(&("блог/макеты".into(), 2)));
 
     let last = card_pos(&s, 0, "open");
-    drag_to(&mut s, last, egui::pos2(68., FIRST_TAG_Y), false);
+    drag_to_tag(&mut s, last, "блог");
     assert_eq!(s.app.catalog.untagged, 0);
     assert!(s.app.rows.is_empty() && s.app.filter == Filter::Untagged);
     assert_eq!(s.app.query, "Кадр");
@@ -695,7 +709,7 @@ fn note_drop_sorts_untagged_results_without_resetting_search() {
 }
 
 #[test]
-fn note_drop_in_all_keeps_open_note_and_respects_inline_tags() {
+fn note_drop_in_notes_keeps_open_note_and_respects_inline_tags() {
     let mut s = tag_session();
     let selected = s.app.rows[0].id;
     let body = "Новая #блог/макеты";
@@ -704,14 +718,14 @@ fn note_drop_in_all_keeps_open_note_and_respects_inline_tags() {
     s.app.navigate(Page::Detail);
     s.frame(RawInput::default());
     let card = card_pos(&s, 0, "open");
-    drag_to(&mut s, card, egui::pos2(68., SECOND_TAG_Y), false);
+    drag_to_tag(&mut s, card, "блог/макеты");
     assert_eq!(s.app.rows[0].manual_tags(), ["работа"]);
-    drag_to(&mut s, card, egui::pos2(68., FIRST_TAG_Y), false);
+    drag_to_tag(&mut s, card, "блог");
     assert_eq!(s.app.rows[0].manual_tags(), ["работа", "блог"]);
     assert_eq!(s.app.rows[0].tags, ["работа", "блог", "блог/макеты"]);
     assert_eq!(s.app.rows[0].body, body);
     assert_eq!(s.app.rows[s.app.selected].id, selected);
-    assert!(s.app.page == Page::Detail && s.app.filter == Filter::All);
+    assert!(s.app.page == Page::Detail && s.app.filter == Filter::Notes);
     assert!(s.app.errors.is_empty());
 }
 
@@ -720,10 +734,11 @@ fn note_drop_cancellation_and_star_drag_leave_the_note_untouched() {
     let mut s = tag_session();
     let card = card_pos(&s, 0, "open");
     let star = card_pos(&s, 0, "star");
-    let target = egui::pos2(68., FIRST_TAG_Y);
+    let target = tag_pos(&s, "блог");
     click(&mut s, card, egui::PointerButton::Primary);
     assert!(s.app.page == Page::Detail);
-    drag_to(&mut s, card, egui::pos2(68., FIRST_TAG_Y - 58.), false);
+    let header = label_pos(&mut s, "ТЕГИ", 0.);
+    drag_to(&mut s, card, header, false);
     drag_to(&mut s, star, target, false);
     drag_to(&mut s, card, target, true);
     assert!(s.app.page == Page::Detail && s.app.confirm.is_none());
@@ -739,7 +754,8 @@ fn note_drop_works_when_the_only_move_and_release_share_a_frame() {
     let mut s = tag_session();
     let card = card_pos(&s, 0, "open");
     press_at(&mut s, card);
-    move_and_release(&mut s, egui::pos2(68., FIRST_TAG_Y));
+    let target = tag_pos(&s, "блог");
+    move_and_release(&mut s, target);
     assert_eq!(s.app.rows[0].manual_tags(), ["блог"]);
     assert!(s.app.page == Page::List && s.app.query.is_empty());
 }
@@ -869,18 +885,36 @@ fn sidebar_disclosure_only_folds_nested_filters_and_notes_remains_selectable() {
     click(&mut s, disclosure, egui::PointerButton::Primary);
     finish_sidebar_animation(&mut s);
     assert_eq!(s.app.filter, Filter::Untagged);
+    let in_sidebar = |output: &FullOutput, label: &str| {
+        output.shapes.iter().any(|sh| {
+            matches!(&sh.shape, egui::Shape::Text(t)
+            if t.pos.x < 195. && t.galley.text() == label)
+        })
+    };
     let output = s.frame(RawInput::default());
-    for label in ["Важные", "Без тегов", "Задачи"] {
-        assert!(!output
-            .shapes
-            .iter()
-            .any(|sh| matches!(&sh.shape, egui::Shape::Text(t)
-            if t.pos.x < 195. && t.galley.text() == label)));
+    for label in ["Важные", "Без тегов"] {
+        assert!(!in_sidebar(&output, label));
     }
+    for label in ["Задачи", "Сегодня", "Беклог"] {
+        assert!(in_sidebar(&output, label));
+    }
+    let tasks = widget_pos(&s, "fold-tasks");
+    click(&mut s, tasks, egui::PointerButton::Primary);
+    finish_sidebar_animation(&mut s);
+    let output = s.frame(RawInput::default());
+    for label in ["Важные", "Без тегов", "Сегодня", "Беклог"] {
+        assert!(!in_sidebar(&output, label));
+    }
+    assert!(in_sidebar(&output, "Задачи"));
+    assert_eq!(s.app.location.sidebar_sections(), s.app.folded);
+    click_label(&mut s, "Задачи");
+    assert!(s.app.page == Page::Tasks);
+    click(&mut s, tasks, egui::PointerButton::Primary);
+    finish_sidebar_animation(&mut s);
     click_label(&mut s, "Галерея");
     assert!(s.app.page == Page::Gallery);
     click_label(&mut s, "Заметки");
-    assert_eq!(s.app.filter, Filter::All);
+    assert_eq!(s.app.filter, Filter::Notes);
     assert!(s.app.page == Page::List);
     assert_eq!(s.app.folded, 1);
 }
@@ -910,10 +944,11 @@ fn note_drop_reveals_a_collapsed_sidebar_only_during_the_drag() {
     assert!(s.ctx.read_response(tag).is_none());
     let card = card_pos(&s, 0, "open");
     press_at(&mut s, card);
-    s.event(Event::PointerMoved(egui::pos2(28., FIRST_TAG_Y)));
+    s.event(Event::PointerMoved(egui::pos2(28., card.y)));
     s.frame(RawInput::default());
     assert!(s.ctx.read_response(tag).is_some());
-    move_and_release(&mut s, egui::pos2(68., FIRST_TAG_Y));
+    let target = tag_pos(&s, "блог");
+    move_and_release(&mut s, target);
     s.frame(RawInput::default());
     assert_eq!(s.app.rows[0].manual_tags(), ["блог"]);
     assert!(s.app.collapsed && s.ctx.read_response(tag).is_none());
@@ -923,7 +958,7 @@ fn note_drop_reveals_a_collapsed_sidebar_only_during_the_drag() {
 fn note_drop_tracks_the_source_id_across_a_refresh() {
     let mut s = tag_session();
     let card = card_pos(&s, 0, "open");
-    let target = egui::pos2(68., FIRST_TAG_Y);
+    let target = tag_pos(&s, "блог");
     press_at(&mut s, card);
     s.event(Event::PointerMoved(card.lerp(target, 0.5)));
     insert_note(&mut s, "Из быстрой записи", vec![]);
@@ -945,7 +980,7 @@ fn batch_checkboxes_sort_nonadjacent_untagged_notes_and_keep_the_search() {
     click_card(&mut s, 0, "check-note", Modifiers::NONE);
     click_card(&mut s, 2, "check-note", Modifiers::NONE);
     let source = card_pos(&s, 2, "open");
-    let target = egui::pos2(68., FIRST_TAG_Y);
+    let target = tag_pos(&s, "блог");
     drag_to(&mut s, source, target, false);
     assert_eq!(s.app.catalog.untagged, 1);
     assert_eq!(s.app.rows[0].body, "Кадр 2");
@@ -973,7 +1008,8 @@ fn batch_ctrl_click_tracks_ids_across_refresh_and_skips_inline_duplicates() {
     let source = card_pos(&s, 2, "open");
     press_at(&mut s, source);
     insert_note(&mut s, "Новая запись", vec![]);
-    move_and_release(&mut s, egui::pos2(68., SECOND_TAG_Y));
+    let child = tag_pos(&s, "блог/макеты");
+    move_and_release(&mut s, child);
     assert_eq!(s.app.selection.as_ref(), Some(&ids));
     assert!(s.app.rows[0].tags.is_empty() && s.app.rows[2].tags.is_empty());
     assert_eq!(s.app.rows[1].manual_tags(), ["работа", "блог/макеты"]);
@@ -1005,7 +1041,7 @@ fn batch_ctrl_on_mouse_down_is_enough_and_sorting_skips_no_notes() {
     assert_eq!(s.app.selection, Some(HashSet::from([s.app.rows[0].id])));
     click_card(&mut s, 1, "open", Modifiers::NONE);
     let source = card_pos(&s, 0, "open");
-    drag_to(&mut s, source, egui::pos2(68., FIRST_TAG_Y), false);
+    drag_to_tag(&mut s, source, "блог");
     assert_eq!(s.app.rows.len(), 2);
     assert_eq!(s.app.rows[s.app.selected].body, "Третья");
     click_label(&mut s, "Выбрать все");
@@ -1024,7 +1060,7 @@ fn batch_escape_cancels_only_the_drag_and_unchecked_cards_move_alone() {
     click_card(&mut s, 1, "star", Modifiers::NONE);
     assert!(s.app.rows[1].starred);
     let source = card_pos(&s, 0, "open");
-    let target = egui::pos2(68., FIRST_TAG_Y);
+    let target = tag_pos(&s, "блог");
     drag_to(&mut s, source, target, true);
     assert_eq!(s.app.selection.as_ref(), Some(&ids));
     assert_eq!(s.app.catalog.untagged, 2);
@@ -1115,7 +1151,7 @@ fn range_drag_from_the_middle_tags_only_the_selected_rows() {
     let expected: HashSet<_> = s.app.rows[1..=3].iter().map(|row| row.id).collect();
     assert_eq!(s.app.selection.as_ref(), Some(&expected));
     let middle = card_pos(&s, 2, "open");
-    drag_to(&mut s, middle, egui::pos2(68., FIRST_TAG_Y), false);
+    drag_to_tag(&mut s, middle, "блог");
     assert_eq!(s.app.catalog.untagged, 2);
     assert_checked(&s, &[]);
     assert!(s.app.filter == Filter::Untagged && s.app.errors.is_empty());
@@ -1163,10 +1199,9 @@ fn range_anchor_follows_ids_on_load_more_and_refresh_but_resets_on_filter_change
 
 #[test]
 fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
-    use egui::pos2;
     let mut s = tag_session();
-    let source = pos2(68., FIRST_TAG_Y);
-    let parent = pos2(68., SECOND_TAG_Y);
+    let source = tag_pos(&s, "блог");
+    let parent = tag_pos(&s, "работа");
     drag_to(&mut s, source, parent, true);
     assert!(s.app.confirm.is_none());
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
@@ -1185,7 +1220,9 @@ fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
     assert_eq!(s.app.rows[0].body, "Пример #работа/блог/макеты #работа");
     assert!(s.app.expanded_tags.contains("работа"));
     s.frame(RawInput::default());
-    drag_to(&mut s, parent, pos2(65., FIRST_TAG_Y - 58.), false);
+    let moved = tag_pos(&s, "работа/блог");
+    let header = label_pos(&mut s, "ТЕГИ", 0.);
+    drag_to(&mut s, moved, header, false);
     assert!(matches!(&s.app.confirm, Some(Confirm::MoveOrMergeTag(plan)) if plan.to()=="блог"));
     s.key(Modifiers::NONE, Key::Enter);
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
@@ -1193,14 +1230,13 @@ fn dragging_a_branch_previews_then_moves_only_after_confirmation() {
 
 #[test]
 fn invalid_drop_and_ordinary_click_never_change_the_tree() {
-    use egui::pos2;
     let mut s = tag_session();
-    let source = pos2(68., FIRST_TAG_Y);
+    let source = tag_pos(&s, "блог");
     s.app.expanded_tags.insert("блог".to_owned());
     s.frame(RawInput::default());
-    drag_to(&mut s, source, pos2(70., SECOND_TAG_Y), false);
+    drag_to_tag(&mut s, source, "блог/макеты");
     assert!(s.app.confirm.is_none());
-    drag_to(&mut s, source, pos2(400., 200.), false);
+    drag_to(&mut s, source, egui::pos2(400., 200.), false);
     assert!(s.app.confirm.is_none());
     drag_to(&mut s, source, source, false);
     assert_eq!(s.app.query, "#блог");
@@ -1226,25 +1262,33 @@ fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
             ..Default::default()
         });
     }
-    let first = pos2(70., FIRST_TAG_Y);
+    let first = tag_pos(&s, "tag00");
+    let second = tag_pos(&s, "tag01");
+    let bottom = s.ctx.screen_rect().bottom() - 15.;
+    assert!(s
+        .ctx
+        .read_response(egui::Id::new(("filter-tag", "tag35")))
+        .is_none());
     press_at(&mut s, first);
-    s.event(Event::PointerMoved(pos2(70., SECOND_TAG_Y + 17.)));
-    s.event(Event::PointerMoved(pos2(70., 675.)));
-    for _ in 0..110 {
+    s.event(Event::PointerMoved(second));
+    s.event(Event::PointerMoved(pos2(first.x, bottom)));
+    for _ in 0..300 {
         s.frame(RawInput::default());
+        if s.ctx
+            .read_response(egui::Id::new(("filter-tag", "tag35")))
+            .is_some_and(|r| r.interact_rect.contains_rect(r.rect))
+        {
+            break;
+        }
     }
-    let target = pos2(70., FIRST_TAG_Y + 50.);
+    let target = tag_pos(&s, "tag35");
     s.event(Event::PointerMoved(target));
     s.event(primary_button(target, false));
     let Some(Confirm::MoveOrMergeTag(plan)) = s.app.confirm else {
         panic!("No drop target")
     };
     assert_eq!(plan.from(), "tag00");
-    let (parent, _) = plan.to().split_once('/').unwrap();
-    assert!(
-        parent > "tag10",
-        "Target {parent} should have scrolled into view"
-    );
+    assert_eq!(plan.to(), "tag35/tag00");
 }
 
 fn click(s: &mut Session, pos: egui::Pos2, button: egui::PointerButton) {
@@ -1295,19 +1339,19 @@ fn click_label(s: &mut Session, label: &str) {
 
 #[test]
 fn context_menu_renames_a_branch_in_place_without_selecting_or_expanding_it() {
-    use egui::{pos2, PointerButton::Secondary};
     let mut s = tag_session();
     s.app.toggle_tag("#работа".into());
     s.app.navigate(Page::Detail);
     s.frame(RawInput::default());
-    click(&mut s, pos2(28., FIRST_TAG_Y), Secondary);
+    let arrow = widget_pos(&s, ("expand-tag", "блог"));
+    click(&mut s, arrow, egui::PointerButton::Secondary);
     assert!(s.app.tag_menu.is_some());
     assert!(s.app.expanded_tags.is_empty());
     s.key(Modifiers::NONE, Key::Escape);
     assert!(s.app.tag_menu.is_none() && s.app.page == Page::Detail);
     assert_eq!(s.app.query, "#работа");
 
-    click(&mut s, pos2(68., FIRST_TAG_Y), Secondary);
+    right_click_tag(&mut s, "блог");
     click_label(&mut s, "Переименовать");
     assert!(s.app.tag_menu.is_none());
     assert!(matches!(&s.app.confirm, Some(Confirm::RenameTag {name, ..}) if name == "блог"));
@@ -1318,7 +1362,7 @@ fn context_menu_renames_a_branch_in_place_without_selecting_or_expanding_it() {
     s.key(Modifiers::NONE, Key::Escape);
     s.frame(RawInput::default());
 
-    click(&mut s, pos2(68., FIRST_TAG_Y), Secondary);
+    right_click_tag(&mut s, "блог");
     click_label(&mut s, "Переименовать");
     s.event(Event::Paste("статьи".into()));
     s.key(Modifiers::NONE, Key::Enter);
@@ -1330,20 +1374,19 @@ fn context_menu_renames_a_branch_in_place_without_selecting_or_expanding_it() {
 
 #[test]
 fn context_menu_deletes_only_after_confirmation_and_keeps_the_search_usable() {
-    use egui::{pos2, PointerButton::Secondary};
     let mut s = tag_session();
     let id = s.app.rows[0].id;
     s.app.query = "Пример #блог #блог/макеты #работа".into();
     s.app.filter_changed();
     s.frame(RawInput::default());
-    click(&mut s, pos2(68., FIRST_TAG_Y), Secondary);
+    right_click_tag(&mut s, "блог");
     click_label(&mut s, "Удалить");
     s.key(Modifiers::NONE, Key::Enter);
     assert!(matches!(&s.app.confirm, Some(Confirm::DeleteTag(plan)) if plan.from() == "блог"));
     click_label(&mut s, "Отмена");
     assert!(s.app.confirm.is_none());
     assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
-    click(&mut s, pos2(68., FIRST_TAG_Y), Secondary);
+    right_click_tag(&mut s, "блог");
     click_label(&mut s, "Удалить");
     click_label(&mut s, "Удалить тег");
     assert!(s.app.errors.is_empty() && s.app.confirm.is_none());
@@ -1364,11 +1407,10 @@ fn context_menu_deletes_only_after_confirmation_and_keeps_the_search_usable() {
 
 #[test]
 fn renaming_then_removing_the_only_subtag_keeps_the_note_visible() {
-    use egui::{pos2, PointerButton::Secondary};
     let mut s = tag_session();
     s.app.toggle_tag("#блог/макеты".into());
     s.frame(RawInput::default());
-    click(&mut s, pos2(78., SECOND_TAG_Y), Secondary);
+    right_click_tag(&mut s, "блог/макеты");
     click_label(&mut s, "Переименовать");
     assert!(matches!(&s.app.confirm, Some(Confirm::RenameTag {name, ..}) if name == "макеты"));
     s.event(Event::Text("эскизы".into()));
@@ -1386,7 +1428,6 @@ fn renaming_then_removing_the_only_subtag_keeps_the_note_visible() {
 
 #[test]
 fn rename_collision_waits_for_a_separate_confirmation_and_coalesces_filters() {
-    use egui::{pos2, PointerButton::Secondary};
     let mut s = Session::new();
     let body = "Пример #блог #Журнал #блог/макеты #Журнал/макеты";
     let mut db = s.app.db.lock().unwrap();
@@ -1413,7 +1454,7 @@ fn rename_collision_waits_for_a_separate_confirmation_and_coalesces_filters() {
     s.app.navigate(Page::Detail);
     s.frame(RawInput::default());
     let propose = |s: &mut Session| {
-        click(s, pos2(68., FIRST_TAG_Y), Secondary);
+        right_click_tag(s, "блог");
         click_label(s, "Переименовать");
         s.event(Event::Text("ЖУРНАЛ".into()));
     };
@@ -1448,7 +1489,6 @@ fn rename_collision_waits_for_a_separate_confirmation_and_coalesces_filters() {
 
 #[test]
 fn dragging_into_a_matching_branch_can_be_cancelled_or_merged_once() {
-    use egui::pos2;
     let mut s = Session::new();
     let body = "Пример #блог/тексты #работа/блог/тексты #блог/идеи";
     s.app
@@ -1464,8 +1504,8 @@ fn dragging_into_a_matching_branch_can_be_cancelled_or_merged_once() {
     s.app.changed();
     s.app.toggle_tag("#блог".into());
     s.frame(RawInput::default());
-    let source = pos2(68., FIRST_TAG_Y);
-    let target = pos2(68., SECOND_TAG_Y);
+    let source = tag_pos(&s, "блог");
+    let target = tag_pos(&s, "работа");
     drag_to(&mut s, source, target, false);
     let Some(Confirm::MoveOrMergeTag(plan)) = &s.app.confirm else {
         panic!("Expected a merge prompt");
@@ -1507,9 +1547,8 @@ fn dragging_into_a_matching_branch_can_be_cancelled_or_merged_once() {
 
 #[test]
 fn changing_only_the_case_does_not_ask_to_merge() {
-    use egui::{pos2, PointerButton::Secondary};
     let mut s = tag_session();
-    click(&mut s, pos2(68., FIRST_TAG_Y), Secondary);
+    right_click_tag(&mut s, "блог");
     click_label(&mut s, "Переименовать");
     s.event(Event::Text("Блог".into()));
     s.key(Modifiers::NONE, Key::Enter);
@@ -1519,11 +1558,7 @@ fn changing_only_the_case_does_not_ask_to_merge() {
 
 fn open_blog_icons(s: &mut Session) {
     s.frame(RawInput::default());
-    click(
-        s,
-        egui::pos2(68., FIRST_TAG_Y),
-        egui::PointerButton::Secondary,
-    );
+    right_click_tag(s, "блог");
     click_label(s, "Выбрать значок…");
     assert!(matches!(s.app.confirm, Some(Confirm::Icon(_))));
 }
@@ -1623,7 +1658,7 @@ fn untagged_sidebar_search_and_switches_are_scoped_to_the_active_filter() {
     assert_eq!(s.app.rows.len(), 2);
     click_label(&mut s, "Без тегов");
     click_label(&mut s, "работа");
-    assert_eq!(s.app.filter, Filter::All);
+    assert_eq!(s.app.filter, Filter::Notes);
     assert_eq!(s.app.rows.len(), 1);
     assert_eq!(s.app.query, "#работа");
     click_label(&mut s, "Заметки");
@@ -1721,7 +1756,10 @@ fn note_and_task_list_share_completion_and_cancel_pending_alarms() {
     click(&mut s, pos, egui::PointerButton::Primary);
     assert_eq!(s.app.tasks.open_count(), 0);
     assert!(s.app.next_reminder.is_none());
-    assert!(s.app.rows[0].body.starts_with("- [x] сохранить макет"));
+    assert!(s.app.page == Page::Tasks && s.app.rows.is_empty());
+    assert!(s.app.db.lock().unwrap().search("", false, 1).unwrap()[0]
+        .body
+        .starts_with("- [x] сохранить макет"));
     click_label(&mut s, "Завершённые");
     click_label(&mut s, "Отдельная задача");
     assert!(s.app.page == Page::Detail);
@@ -2153,6 +2191,7 @@ fn snippet_tag_preserves_code_on_copy_edit_and_reopening() {
     click_label(&mut s, BRACKETS_CURLY);
     click_label(&mut s, "#snippets/cpp");
     click_label(&mut s, "Применить");
+    assert_eq!(s.app.filter, Filter::Snippets);
     assert_eq!(s.app.rows[0].syntax.as_deref(), Some("cpp"));
     assert_eq!(s.app.rows[0].tags, ["код", "snippets/cpp"]);
     assert!(s.app.db.lock().unwrap().tasks().unwrap().is_empty());
@@ -2177,6 +2216,7 @@ fn snippet_tag_preserves_code_on_copy_edit_and_reopening() {
     click_label(&mut s, BRACKETS_CURLY);
     click_label(&mut s, "Убрать тег");
     click_label(&mut s, "Применить");
+    assert_eq!(s.app.filter, Filter::Notes);
     assert_eq!(s.app.rows[0].syntax, None);
     assert_eq!(s.app.rows[0].body, edited);
     assert_eq!(s.app.rows[0].tags, ["код", "пример", "строка"]);
@@ -2364,9 +2404,29 @@ fn fonts_preview_reset_cancel_and_persist_without_modifying_notes() {
     assert_eq!(s.app.rows[0].body, text);
 }
 
+fn scroll_to_python(s: &mut Session) -> egui::Pos2 {
+    // Languages have an independent viewport. Scroll from its first
+    // visible language, keeping common tags and the note list stationary.
+    assert!(s
+        .ctx
+        .read_response(egui::Id::new(("filter-tag", "snippets/python")))
+        .is_none());
+    s.event(Event::PointerMoved(tag_pos(s, "snippets/bash")));
+    s.event(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0., -240.),
+        modifiers: Modifiers::NONE,
+    });
+    for _ in 0..36 {
+        s.frame(RawInput::default());
+    }
+    tag_pos(s, "snippets/python")
+}
+
 #[test]
 fn builtin_snippets_can_create_the_first_note_in_an_empty_language() {
     let mut s = Session::new();
+    resize_main_window(&mut s, 1110., 690.);
     finish_sidebar_animation(&mut s);
     let root = widget_pos(&s, ("filter-tag", "snippets"));
     click(&mut s, root, egui::PointerButton::Secondary);
@@ -2374,7 +2434,8 @@ fn builtin_snippets_can_create_the_first_note_in_an_empty_language() {
     click(&mut s, root, egui::PointerButton::Primary);
     finish_sidebar_animation(&mut s);
     assert_eq!(s.app.query, "#snippets");
-    let python = widget_pos(&s, ("filter-tag", "snippets/python"));
+    assert_eq!(s.app.filter, Filter::Snippets);
+    let python = scroll_to_python(&mut s);
     click(&mut s, python, egui::PointerButton::Primary);
     assert_eq!(s.app.query, "#snippets/python");
     s.key(CTRL, Key::N);
@@ -2400,11 +2461,15 @@ fn builtin_snippets_can_create_the_first_note_in_an_empty_language() {
 #[test]
 fn snippet_language_drop_replaces_language_and_keeps_the_open_draft() {
     let mut s = Session::new();
+    resize_main_window(&mut s, 1110., 690.);
     insert_note(
         &mut s,
         "rule Hello { condition: true }",
         vec!["lab".into(), "snippets/yara".into()],
     );
+    assert!(s.app.rows.is_empty());
+    s.app.select_filter(Filter::Snippets);
+    assert_eq!(s.app.rows[0].syntax.as_deref(), Some("yara"));
     s.app.draft.body = "текст черновика".into();
     s.app.draft_tags = "другое".into();
     finish_sidebar_animation(&mut s);
@@ -2412,7 +2477,7 @@ fn snippet_language_drop_replaces_language_and_keeps_the_open_draft() {
     click(&mut s, arrow, egui::PointerButton::Primary);
     finish_sidebar_animation(&mut s);
     let card = card_pos(&s, 0, "open");
-    let target = widget_pos(&s, ("filter-tag", "snippets/python"));
+    let target = scroll_to_python(&mut s);
     drag_to(&mut s, card, target, false);
     assert_eq!(s.app.rows[0].syntax.as_deref(), Some("python"));
     assert_eq!(s.app.rows[0].manual_tags(), ["lab", "snippets/python"]);
@@ -2666,10 +2731,24 @@ fn file_page_rename_uses_name_without_extension_and_refreshes_library() {
     assert_eq!(std::fs::read_to_string(log).unwrap(), "INFO server started");
     assert!(painted_text(&mut s, "INFO server started").is_some());
     assert_eq!(s.app.catalog.images, 1);
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.page == Page::Files && s.app.file_browser.preview.is_none());
     s.key(CTRL, Key::F);
+    assert!(s.ctx.memory(|m| m.has_focus(egui::Id::new("files-search"))));
     s.event(Event::Text("тестовый".into()));
     assert!(s.app.file_browser.items.is_empty());
     assert!(painted_text(&mut s, "INFO server started").is_none());
+    s.key(CTRL, Key::A);
+    s.event(Event::Text("сводка".into()));
+    assert_eq!(s.app.file_browser.items.len(), 1);
+    open_highlighted_file(&mut s, id, 1, "INFO server started");
+    // A direct click can still filter the library with the preview open.
+    let search = widget_pos(&s, "files-search");
+    click(&mut s, search, egui::PointerButton::Primary);
+    s.key(CTRL, Key::A);
+    s.event(Event::Text("тестовый".into()));
+    assert!(s.app.file_browser.items.is_empty());
+    assert!(s.app.file_browser.preview.is_none());
     s.key(CTRL, Key::A);
     s.event(Event::Text("сводка".into()));
     assert_eq!(s.app.file_browser.items.len(), 1);
@@ -2680,3 +2759,5 @@ fn file_page_rename_uses_name_without_extension_and_refreshes_library() {
     assert!(s.app.page == Page::Detail);
     assert_eq!(s.app.rows[s.app.selected].id, id);
 }
+
+mod sections;

@@ -1,8 +1,11 @@
 //! Read-only view of one saved attachment. Each request owns its result slot,
 //! so closing the pane or switching files also discards any late reply.
+mod find;
+mod search;
 use super::*;
 use crate::store::{read_text_page, Attachment, TextPage, TextRequest};
 use eframe::egui::text::LayoutJob;
+use find::Find;
 use markdown::syntax;
 use std::{
     path::PathBuf,
@@ -71,6 +74,7 @@ pub(crate) struct Preview {
     layout: Option<RenderedPage>,
     reset_scroll: Option<Align>,
     copied: Option<Instant>,
+    find: Option<Find>,
 }
 
 impl Preview {
@@ -117,6 +121,7 @@ impl Preview {
     ) -> bool {
         let page = self.result.get().and_then(|r| r.as_ref().ok());
         let mut close = false;
+        let mut toggle_find = false;
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), 32.),
             Layout::right_to_left(Align::Center),
@@ -160,6 +165,17 @@ impl Preview {
                         *wrap = !*wrap;
                     }
                 }
+                toggle_find = tool(
+                    ui,
+                    icon::MAGNIFYING_GLASS,
+                    "Найти в файле  (Ctrl+F)",
+                    if self.find.is_some() {
+                        c.accent
+                    } else {
+                        c.muted
+                    },
+                )
+                .clicked();
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(Label::new(bold(&file.name, 17.).color(c.ink)).truncate())
                         .on_hover_text(&file.name);
@@ -169,6 +185,13 @@ impl Preview {
         if close {
             return true;
         }
+        if toggle_find && !self.close_find(ui.ctx()) {
+            self.find(ui.ctx());
+        }
+        if self.find.as_mut().is_some_and(|find| find.bar(ui, file, c)) {
+            self.close_find(ui.ctx());
+        }
+        let page = self.result.get().and_then(|r| r.as_ref().ok());
         let Some(page) = page else {
             ui.add_space(14.);
             if let Some(Err(err)) = self.result.get() {
@@ -179,6 +202,11 @@ impl Preview {
             return false;
         };
 
+        if let Some(request) = self.find.as_ref().and_then(|find| find.jump(page.start)) {
+            self.load(ui.ctx(), file, request);
+            ui.ctx().request_repaint();
+            return false;
+        }
         let font = fonts::code(ui.ctx(), 14.);
         let language = syntax::file_language(&file.name, &page.text);
         let info = format!(
@@ -207,7 +235,7 @@ impl Preview {
         }
         let rendered = self.layout.get_or_insert_with(|| {
             // Only the display copy needs normalised newlines.
-            let text = page.text.replace("\r\n", "\n").replace('\r', "\n");
+            let text = search::display_text(&page.text);
             let job = syntax::highlight_file(language, &text, &c, font.clone());
             RenderedPage {
                 colors: c,
@@ -221,10 +249,11 @@ impl Preview {
         } else {
             ScrollArea::both()
         }
-        .auto_shrink([false, false]);
+        .auto_shrink([false, false])
+        .animated(false);
         let align = self.reset_scroll.take();
         if align.is_some() {
-            scroll = scroll.scroll_offset(Vec2::ZERO).animated(false);
+            scroll = scroll.scroll_offset(Vec2::ZERO);
         }
         let bounds = ui.available_rect_before_wrap();
         ui.painter().rect_filled(bounds, 9, c.pale);
@@ -232,8 +261,17 @@ impl Preview {
         let mut body = ui.new_child(UiBuilder::new().id_salt("contents").max_rect(inner));
         body.shrink_clip_rect(inner);
         scroll.show(&mut body, |ui| {
-            let text = Label::new(rendered.job.clone()).selectable(true);
-            let response = ui.add(if *wrap { text.wrap() } else { text.extend() });
+            let mut job = rendered.job.clone();
+            job.wrap.max_width = if *wrap {
+                ui.available_width()
+            } else {
+                f32::INFINITY
+            };
+            let galley = ui.painter().layout_job(job);
+            if let Some(find) = &mut self.find {
+                find.paint(ui, page.start, &galley, c);
+            }
+            let response = ui.add(Label::new(galley).selectable(true));
             if align == Some(Align::BOTTOM) {
                 let end = Rect::from_min_size(response.rect.left_bottom(), Vec2::ZERO);
                 ui.scroll_to_rect(end, Some(Align::BOTTOM));

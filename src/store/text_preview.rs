@@ -39,75 +39,103 @@ impl TextPage {
 }
 
 pub fn read_text_page(file: &Attachment, request: TextRequest) -> Result<TextPage> {
-    let dir = file.path.parent().context("Файл недоступен")?;
-    ensure!(
-        relocation::real_dir(dir).unwrap_or(false)
-            && dir
-                .parent()
-                .is_some_and(|p| relocation::real_dir(p).unwrap_or(false))
-            && relocation::regular_file(&file.path).unwrap_or(false),
-        "Файл недоступен или является ссылкой"
-    );
-    let mut source = File::open(&file.path).context("Не удалось открыть файл")?;
-    let size = source.metadata()?.len();
-    ensure!(size == file.size, "Размер вложения изменился");
-    let mut prefix = vec![0; size.min(LOOKBACK) as usize];
-    source.read_exact(&mut prefix)?;
-    let encoding = Encoding::detect(&prefix)?;
-    let (cursor, backwards) = match request {
-        TextRequest::First => (0, false),
-        TextRequest::Next(offset) => (offset, false),
-        TextRequest::Previous(offset) => (offset, true),
-        TextRequest::Last => (size, true),
-    };
-    ensure!(cursor <= size, "Недопустимое смещение в файле");
+    TextReader::open(file)?.read(request)
+}
 
-    // Snap the same nominal boundary to the same nearby newline in either
-    // direction. Going back to a page doesn't require scanning from the start.
-    let page = cursor.div_ceil(PAGE).saturating_sub(u64::from(backwards));
-    let boundary = if backwards {
-        page * PAGE
-    } else {
-        ((page + 1) * PAGE).min(size)
-    };
-    let (base, limit) = if backwards {
-        (boundary.saturating_sub(LOOKBACK), cursor)
-    } else {
-        (cursor, size.min(boundary + 4))
-    };
-    let mut bytes = vec![0; (limit - base) as usize];
-    source.seek(SeekFrom::Start(base))?;
-    source
-        .read_exact(&mut bytes)
-        .context("Не удалось прочитать файл")?;
-    let offset = (boundary - base) as usize;
-    let split = if boundary == 0 || boundary == size {
-        offset
-    } else {
-        encoding.split(&bytes, offset)
-    };
-    let (from, to) = if backwards {
-        (split, bytes.len())
-    } else {
-        (0, split)
-    };
-    let start = base + from as u64;
-    let end = base + to as u64;
-    let skip = if start == 0 { encoding.bom_size() } else { 0 };
-    let chunk = bytes.get(from + skip..to).context(INVALID)?;
-    let (text, encoding) = encoding.decode(chunk)?;
-    ensure!(
-        !text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\x0c' | '\x1b')),
-        NOT_TEXT
-    );
-    Ok(TextPage {
-        text,
-        start,
-        end,
-        encoding,
-    })
+/// Reuse the validated handle and encoding while searching many pages. One-off
+/// preview reads can still use `read_text_page` without retaining an open file.
+pub struct TextReader {
+    source: File,
+    buffer: Vec<u8>,
+    encoding: Encoding,
+    size: u64,
+}
+
+impl TextReader {
+    pub fn open(file: &Attachment) -> Result<Self> {
+        let dir = file.path.parent().context("Файл недоступен")?;
+        ensure!(
+            relocation::real_dir(dir).unwrap_or(false)
+                && dir
+                    .parent()
+                    .is_some_and(|p| relocation::real_dir(p).unwrap_or(false))
+                && relocation::regular_file(&file.path).unwrap_or(false),
+            "Файл недоступен или является ссылкой"
+        );
+        let mut source = File::open(&file.path).context("Не удалось открыть файл")?;
+        let size = source.metadata()?.len();
+        ensure!(size == file.size, "Размер вложения изменился");
+        let mut prefix = vec![0; size.min(LOOKBACK) as usize];
+        source.read_exact(&mut prefix)?;
+        let encoding = Encoding::detect(&prefix)?;
+        Ok(Self {
+            source,
+            buffer: prefix,
+            encoding,
+            size,
+        })
+    }
+
+    pub fn read(&mut self, request: TextRequest) -> Result<TextPage> {
+        let source = &mut self.source;
+        let encoding = self.encoding;
+        let size = self.size;
+        let (cursor, backwards) = match request {
+            TextRequest::First => (0, false),
+            TextRequest::Next(offset) => (offset, false),
+            TextRequest::Previous(offset) => (offset, true),
+            TextRequest::Last => (size, true),
+        };
+        ensure!(cursor <= size, "Недопустимое смещение в файле");
+
+        // Snap the same nominal boundary to the same nearby newline in either
+        // direction. Going back to a page doesn't require scanning from the start.
+        let page = cursor.div_ceil(PAGE).saturating_sub(u64::from(backwards));
+        let boundary = if backwards {
+            page * PAGE
+        } else {
+            ((page + 1) * PAGE).min(size)
+        };
+        let (base, limit) = if backwards {
+            (boundary.saturating_sub(LOOKBACK), cursor)
+        } else {
+            (cursor, size.min(boundary + 4))
+        };
+        let bytes = &mut self.buffer;
+        bytes.resize((limit - base) as usize, 0);
+        source.seek(SeekFrom::Start(base))?;
+        source
+            .read_exact(bytes)
+            .context("Не удалось прочитать файл")?;
+        let offset = (boundary - base) as usize;
+        let split = if boundary == 0 || boundary == size {
+            offset
+        } else {
+            encoding.split(bytes, offset)
+        };
+        let (from, to) = if backwards {
+            (split, bytes.len())
+        } else {
+            (0, split)
+        };
+        let start = base + from as u64;
+        let end = base + to as u64;
+        let skip = if start == 0 { encoding.bom_size() } else { 0 };
+        let chunk = bytes.get(from + skip..to).context(INVALID)?;
+        let (text, encoding) = encoding.decode(chunk)?;
+        ensure!(
+            !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t' | '\x0c' | '\x1b')),
+            NOT_TEXT
+        );
+        Ok(TextPage {
+            text,
+            start,
+            end,
+            encoding,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]

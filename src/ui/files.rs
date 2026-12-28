@@ -19,6 +19,7 @@ pub(crate) struct Files {
     pub(crate) preview: Option<Preview>,
     list_width: Option<f32>,
     wrap: bool,
+    reset_query: bool,
 }
 
 impl Default for Files {
@@ -35,11 +36,17 @@ impl Default for Files {
             preview: None,
             list_width: None,
             wrap: true,
+            reset_query: false,
         }
     }
 }
 
 impl Files {
+    pub(crate) fn set_query(&mut self, query: String) {
+        self.query = query;
+        self.reset_query = true;
+    }
+
     fn refresh_formats(&mut self, db: &crate::store::Store) -> anyhow::Result<()> {
         self.formats = db.file_formats(self.archive)?;
         // A change of shelf, or removal of the last file of a kind, must not
@@ -78,7 +85,7 @@ impl Files {
     }
 
     fn header(&mut self, ui: &mut Ui, focus: &mut bool, c: Palette) -> bool {
-        let mut reset = *focus && self.items.is_empty();
+        let mut reset = std::mem::take(&mut self.reset_query) || *focus && self.items.is_empty();
         ui.horizontal(|ui| {
             ui.label(bold("Файлы", 24.).color(c.ink));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

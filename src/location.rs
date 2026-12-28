@@ -8,6 +8,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub const DEFAULT_QUICK_MINUTES: u32 = 30;
+pub const MAX_QUICK_MINUTES: u32 = 24 * 60;
+
 const MAX_POINTER_BYTES: usize = 128 * 1024;
 
 fn valid_path(line: &str) -> bool {
@@ -133,6 +136,34 @@ impl Location {
         self.write_setting(&self.default_dir.join("fonts.txt"), &fonts.encode()?)
     }
 
+    pub fn quick_minutes(&self) -> u32 {
+        let read = || {
+            let mut value = String::new();
+            fs::File::open(self.default_dir.join("quick-minutes.txt"))
+                .ok()?
+                .take(17)
+                .read_to_string(&mut value)
+                .ok()?;
+            (value.len() <= 16)
+                .then(|| value.trim().parse().ok())
+                .flatten()
+        };
+        read()
+            .filter(|&v| v <= MAX_QUICK_MINUTES)
+            .unwrap_or(DEFAULT_QUICK_MINUTES)
+    }
+
+    pub fn save_quick_minutes(&self, minutes: u32) -> Result<()> {
+        ensure!(
+            minutes <= MAX_QUICK_MINUTES,
+            "Укажите время от 0 до 1440 минут"
+        );
+        self.write_setting(
+            &self.default_dir.join("quick-minutes.txt"),
+            &minutes.to_string(),
+        )
+    }
+
     pub fn sidebar_sections(&self) -> u8 {
         fs::read_to_string(self.default_dir.join("sidebar.txt"))
             .ok()
@@ -221,6 +252,23 @@ mod tests {
     fn populate(dir: &Path) -> Result<()> {
         fs::create_dir_all(dir.join("attachments"))?;
         fs::write(dir.join("stash.sqlite3"), b"test data")?;
+        Ok(())
+    }
+
+    #[test]
+    fn quick_note_timeout_defaults_to_half_an_hour_and_can_be_disabled() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let profile = Location::new(root.path())?;
+        assert_eq!(profile.quick_minutes(), 30);
+        for minutes in [0, 45, 1440] {
+            profile.save_quick_minutes(minutes)?;
+            assert_eq!(Location::new(root.path())?.quick_minutes(), minutes);
+        }
+        assert!(profile.save_quick_minutes(1441).is_err());
+        for bad in ["", "-1", "1441", "invalid", "1                  2"] {
+            fs::write(root.path().join("quick-minutes.txt"), bad)?;
+            assert_eq!(profile.quick_minutes(), 30);
+        }
         Ok(())
     }
 

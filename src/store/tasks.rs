@@ -169,6 +169,26 @@ fn distinct(names: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
+/// Attachment-only entries live in Files. A single task or a list made
+/// entirely of tasks lives in Tasks. Retain any surrounding prose in Notes.
+pub fn is_note(body: &str) -> bool {
+    let text = body.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if !text.starts_with(['-', '*', '+']) || !text.contains('[') {
+        return true;
+    }
+    let mut end = 0;
+    for (range, _) in lines(body) {
+        if !matches!(body[end..range.start].trim(), "-" | "*" | "+") {
+            return true;
+        }
+        end = range.end;
+    }
+    !body[end..].trim().is_empty()
+}
+
 /// Extract tasks in source order. Keep note-level tags separate from a
 /// task's own editable tags; in particular, siblings do not share labels.
 pub fn parse(entry_id: i64, body: &str, manual: &[String]) -> Vec<Task> {

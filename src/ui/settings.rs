@@ -11,6 +11,7 @@ pub enum Section {
     Appearance,
     Fonts,
     Keys,
+    Quick,
     Storage,
 }
 
@@ -19,6 +20,7 @@ pub struct Settings {
     pub open: bool,
     pub section: Section,
     pub keys: Bindings,
+    pub quick_minutes: u32,
     pub themes: appearance::Browser,
     pub fonts: stash::typography::Fonts,
     pub faces: typefaces::Picker,
@@ -163,6 +165,38 @@ fn key_actions(ui: &mut Ui, app: &mut App) -> bool {
     close
 }
 
+fn quick_settings(ui: &mut Ui, minutes: &mut u32, c: Palette) {
+    ui.add_space(15.);
+    ui.label(bold("Куда сохранять быструю запись", 17.).color(c.ink));
+    ui.add_space(4.);
+    ui.label("По умолчанию Stash создаёт новую заметку. Выберите существующую в окне быстрой записи, чтобы добавлять в неё текст и вложения.");
+    ui.add_space(12.);
+    ui.horizontal(|ui| {
+        ui.label("Запоминать выбор на");
+        ui.add(
+            DragValue::new(minutes)
+                .range(0..=stash::location::MAX_QUICK_MINUTES)
+                .suffix(" мин"),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (n, label) in [
+            (0, "Не запоминать"),
+            (15, "15 мин"),
+            (30, "30 мин"),
+            (60, "1 час"),
+            (120, "2 часа"),
+        ] {
+            if tab_button(ui, label, *minutes == n).clicked() {
+                *minutes = n;
+            }
+        }
+    });
+    ui.add_space(6.);
+    ui.label(small("После перезапуска Stash или по истечении выбранного времени следующая запись создаст новую заметку.").color(c.muted));
+    ui.add_space(12.);
+}
+
 pub fn settings_window(app: &mut App, ctx: &Context) {
     let moving = app.moving();
     if !app.settings.open && !moving {
@@ -177,7 +211,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
         .show(ctx, |ui| {
             let appearance = !moving && !app.applying_keys && !confirming && app.settings.section == Section::Appearance;
             let width = (ctx.screen_rect().width()-84.).clamp(500.,800.);
-            ui.set_width(if appearance {width} else {width.min(620.)});
+            ui.set_width(if appearance {width} else {width.min(738.)});
             if moving || app.applying_keys {
                 ui.horizontal(|ui| {
                     ui.add(Spinner::new().color(colors.accent));
@@ -193,18 +227,24 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                 });
             });
             if !confirming {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.;
+                    let compact = ui.available_width() < 710.;
+                    ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
                     for (section, glyph, name) in [
                         (Section::Appearance, icon::PALETTE, "Оформление"),
                         (Section::Fonts, icon::TEXT_AA, "Шрифты"),
                         (Section::Keys, icon::KEYBOARD, "Клавиши"),
+                        (Section::Quick, icon::NOTE_PENCIL, "Быстрая запись"),
                         (Section::Storage, icon::FOLDER, "Хранилище"),
                     ] {
                         let active = app.settings.section == section;
-                        if tab_button(ui, &format!("{glyph}  {name}"), active).clicked() && !active {
+                        let text = if compact { name.to_owned() } else { format!("{glyph}  {name}") };
+                        if tab_button(ui, &text, active).clicked() && !active {
                             app.settings.section = section;
                             app.settings.preview = None;
                             app.settings.keys = app.hotkeys;
+                            app.settings.quick_minutes = app.quick_minutes;
                             app.settings.fonts = app.fonts.clone();
                             app.settings.error = None;
                         }
@@ -220,7 +260,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                             Grid::new("local_keys").spacing([18.,6.]).show(ui,|ui|{
                                 for (keys,label) in [
                                     ("Ctrl + N", "Новая запись или задача"),
-                                    ("Ctrl + F", "Поиск в текущем разделе"),
+                                    ("Ctrl + F", "Поиск в открытом файле или разделе"),
+                                    ("Enter / Shift + Enter", "Следующее / предыдущее совпадение в файле"),
                                     ("Ctrl + E", "Редактировать запись"),
                                     ("Ctrl + 0", "Настройки"),
                                     ("Ctrl + Enter", "Сохранить"),
@@ -234,6 +275,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                             });
                         });
                     });
+            } else if !confirming && app.settings.section == Section::Quick {
+                quick_settings(ui, &mut app.settings.quick_minutes, colors);
             } else if !confirming && app.settings.section == Section::Appearance {
                 appearance::show(ui, app, colors);
             } else if !confirming && app.settings.section==Section::Fonts {
@@ -265,6 +308,19 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                 });
             } else if app.settings.section == Section::Keys {
                 close |= key_actions(ui, app);
+            } else if app.settings.section == Section::Quick {
+                ui.separator();
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 35.), Layout::right_to_left(Align::Center), |ui| {
+                    if primary(ui, "Применить").clicked() {
+                        close = app.save_quick_minutes();
+                    }
+                    close |= button(ui, "Отмена").clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if compact_button(ui,"По умолчанию").clicked() {
+                            app.settings.quick_minutes = stash::location::DEFAULT_QUICK_MINUTES;
+                        }
+                    });
+                });
             } else if app.settings.section == Section::Storage {
                 actions(ui, app);
             } else if app.settings.section==Section::Fonts {
