@@ -2,7 +2,11 @@
 //! selectable text, including when a long line wraps or spans several pages.
 use super::*;
 use crate::store::TextReader;
-use std::sync::mpsc;
+use crate::store::{links::Target, Store};
+use std::{
+    collections::BTreeSet,
+    sync::{mpsc, Mutex},
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Lines {
@@ -40,6 +44,10 @@ pub(in crate::ui::files) struct Index {
     pub selected: Option<usize>,
     pub reveal: bool,
     input: Option<String>,
+    marks: BTreeSet<usize>,
+    loaded: bool,
+    toggle: Option<usize>,
+    mark_error: Option<String>,
 }
 
 impl Index {
@@ -127,7 +135,67 @@ impl Index {
         (lines, None)
     }
 
+    pub fn bookmarks(&mut self, db: &Mutex<Store>, target: Target, file: &Attachment) {
+        if !self.loaded {
+            self.loaded = true;
+            match db.lock().unwrap().file_bookmarks(target) {
+                Ok(marks) => self.marks = marks,
+                Err(err) => self.mark_error = Some(err.to_string()),
+            }
+        }
+        if let Some(line) = self.toggle.take() {
+            let enabled = !self.marks.contains(&line);
+            match db
+                .lock()
+                .unwrap()
+                .set_file_bookmark(target, &file.path, line, enabled)
+            {
+                Ok(()) => {
+                    self.mark_error = None;
+                    if enabled {
+                        self.marks.insert(line);
+                    } else {
+                        self.marks.remove(&line);
+                    }
+                }
+                Err(err) => self.mark_error = Some(err.to_string()),
+            }
+        }
+    }
+
     pub fn go_to(&mut self, ui: &mut Ui, c: Palette) {
+        if self.input.is_none() {
+            let label = if self.marks.is_empty() {
+                icon::BOOKMARK_SIMPLE.into()
+            } else {
+                format!("{} {}", icon::BOOKMARK_SIMPLE, self.marks.len())
+            };
+            ui.menu_button(label, |ui| {
+                ui.label(small("Закладки в файле").color(c.muted));
+                if self.marks.is_empty() {
+                    ui.label("Нажмите номер строки, чтобы добавить закладку.");
+                } else {
+                    ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                        for &line in &self.marks {
+                            ui.horizontal(|ui| {
+                                if ui.button(format!("Строка {line}")).clicked() {
+                                    self.request = Some(line);
+                                    ui.close_menu();
+                                    ui.ctx().request_repaint();
+                                }
+                                if small_tool(ui, icon::X, "Убрать закладку", c.muted).clicked()
+                                {
+                                    self.toggle = Some(line);
+                                    ui.ctx().request_repaint();
+                                }
+                            });
+                        }
+                    });
+                }
+            })
+            .response
+            .on_hover_text("Закладки в файле");
+        }
         if ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::G)) {
             self.input = Some(String::new());
         }
@@ -160,7 +228,7 @@ impl Index {
     }
 
     pub fn status(&self, ui: &mut Ui, c: Palette) {
-        if let Some(e) = &self.error {
+        if let Some(e) = self.mark_error.as_ref().or(self.error.as_ref()) {
             ui.label(small(e).color(c.red));
         } else if let Some(n) = self.request {
             if self.worker.is_some() {
@@ -171,11 +239,19 @@ impl Index {
         }
     }
 
-    pub(super) fn paint(&mut self, ui: &mut Ui, lines: Lines, galley: &Galley, c: Palette) {
+    pub(super) fn paint(
+        &mut self,
+        ui: &mut Ui,
+        lines: Lines,
+        galley: &Galley,
+        c: Palette,
+        target: Target,
+    ) {
         let origin = ui.next_widget_position().to_vec2();
         let mut line = lines.first;
         let mut first = true;
         let clip = ui.clip_rect();
+        let width = gutter_width(lines.last);
         for row in &galley.rows {
             if line > lines.last {
                 break;
@@ -203,12 +279,53 @@ impl Index {
                     } else {
                         line.to_string()
                     };
+                    let gutter =
+                        Rect::from_x_y_ranges(origin.x - width..=origin.x - 3., rect.y_range());
+                    let marked = self.marks.contains(&line);
+                    let hint = if marked {
+                        "Убрать закладку"
+                    } else {
+                        "Добавить закладку"
+                    };
+                    let response = ui
+                        .interact(gutter, ui.id().with(("line", line)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(hint);
+                    if response.clicked() {
+                        self.toggle = Some(line);
+                        ui.ctx().request_repaint();
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button(hint).clicked() {
+                            self.toggle = Some(line);
+                            ui.close_menu();
+                            ui.ctx().request_repaint();
+                        }
+                        if let Some(item) = links::catalog(ui.ctx()).get(target) {
+                            if ui.button("Скопировать ссылку на строку").clicked()
+                            {
+                                ui.ctx().copy_text(format!("[[{}:{line}]]", item.label));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if marked || response.hovered() {
+                        ui.painter().circle_filled(
+                            pos2(gutter.left() + 4., gutter.center().y),
+                            3.,
+                            if marked { c.accent } else { c.muted },
+                        );
+                    }
                     ui.painter().text(
                         pos2(origin.x - 10., rect.center().y),
                         Align2::RIGHT_CENTER,
                         text,
                         FontId::monospace(12.),
-                        if active { c.accent } else { c.muted },
+                        if marked || active || response.hovered() {
+                            c.accent
+                        } else {
+                            c.muted
+                        },
                     );
                 }
             }
@@ -216,6 +333,10 @@ impl Index {
             line += usize::from(first);
         }
     }
+}
+
+pub(super) fn gutter_width(last: usize) -> f32 {
+    last.to_string().len().max(2) as f32 * 8. + 24.
 }
 
 #[cfg(test)]

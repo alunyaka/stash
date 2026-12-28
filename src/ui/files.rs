@@ -532,9 +532,14 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                 let mut pane = preview::split(ui, &mut bounds, &mut files.list_width, c);
                 let item = &files.items[preview.index];
                 let target = crate::store::links::Target::File(item.entry_id, item.position);
+                if !preview.binary {
+                    preview.lines.bookmarks(&app.db, target, &item.file);
+                }
                 if preview.show(&mut pane, &item.file, &mut files.wrap, c, target) {
                     files.preview = None;
                     ctx.request_repaint();
+                } else if !preview.binary {
+                    preview.lines.bookmarks(&app.db, target, &item.file);
                 }
             }
             let mut list = ui.new_child(UiBuilder::new().id_salt("files-list").max_rect(bounds));

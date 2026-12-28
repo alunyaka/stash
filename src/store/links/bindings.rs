@@ -15,6 +15,11 @@ pub(in crate::store) fn init(db: &Connection) -> Result<()> {
              kind TEXT NOT NULL, slot INTEGER NOT NULL,
              UNIQUE(entry_id, kind, slot)
          );
+         CREATE TABLE IF NOT EXISTS file_bookmarks (
+             node INTEGER NOT NULL REFERENCES wiki_nodes ON DELETE CASCADE,
+             line INTEGER NOT NULL CHECK (line > 0),
+             PRIMARY KEY (node, line)
+         );
          CREATE TABLE IF NOT EXISTS wiki_names (
              source INTEGER NOT NULL REFERENCES entries ON DELETE CASCADE,
              name TEXT NOT NULL,

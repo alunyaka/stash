@@ -326,7 +326,7 @@ impl Preview {
         scroll.show(&mut body, |ui| {
             let mut rect = ui.available_rect_before_wrap();
             if let Some(lines) = lines {
-                rect.min.x += lines.last.to_string().len().max(2) as f32 * 8. + 12.;
+                rect.min.x += lines::gutter_width(lines.last);
             }
             ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
                 let mut job = rendered.job.clone();
@@ -337,7 +337,7 @@ impl Preview {
                 };
                 let galley = ui.painter().layout_job(job);
                 if let Some(lines) = lines {
-                    self.lines.paint(ui, lines, &galley, c);
+                    self.lines.paint(ui, lines, &galley, c, target);
                 }
                 if let Some(find) = &mut self.find {
                     find.paint(ui, page.start, &galley, c);
