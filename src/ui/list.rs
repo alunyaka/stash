@@ -1142,7 +1142,7 @@ pub(super) fn pin_label(pinned: bool, query: &str) -> String {
 }
 
 fn summary(p: &Painter, item: &Entry, area: Rect, colors: Palette) {
-    let (mut title, mut preview) = markdown::entry_summary(item);
+    let (mut title, mut preview) = markdown::cached_summary(p.ctx(), item);
     let heading = Rect::from_min_size(area.min, vec2(area.width() - 23., 22.));
     let font = bold_font(15.5);
     if title.is_empty() {

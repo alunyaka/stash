@@ -563,7 +563,7 @@ impl Finder {
             starred = entry.starred;
             let photo = entry.files.iter().find(|file| editor::is_image(&file.name));
             image = photo.and_then(|f| thumbs.texture(ui.ctx(), &f.path));
-            let (mut title, _) = markdown::entry_summary(entry);
+            let (mut title, _) = markdown::cached_summary(p.ctx(), entry);
             if title.is_empty() {
                 title = entry
                     .files

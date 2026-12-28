@@ -35,19 +35,59 @@ fn preview_source(text: &str) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
+#[derive(Clone, Copy, Hash)]
+struct SummaryInput<'a> {
+    prefix: &'a str,
+    snippet_title: Option<&'a str>,
+    tags: &'a [String],
+}
+
+impl<'a> From<&'a crate::store::Entry> for SummaryInput<'a> {
+    fn from(entry: &'a crate::store::Entry) -> Self {
+        let body = entry.body.trim_end();
+        Self {
+            prefix: &body[..body.floor_char_boundary(4096)],
+            snippet_title: entry.syntax.as_ref().map(|_| entry.snippet_title.as_str()),
+            // Hide trailing tags only if the preview covers the entire note.
+            tags: if entry.syntax.is_none() && body.len() <= 4096 {
+                &entry.tags
+            } else {
+                &[]
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct Summaries;
+
+impl cache::ComputerMut<SummaryInput<'_>, (String, String)> for Summaries {
+    fn compute(&mut self, input: SummaryInput<'_>) -> (String, String) {
+        summarize(input)
+    }
+}
+
+/// Keep only the visible rows across frames. The title, tags and content can
+/// all change without the entry ID changing.
+pub(super) fn cached_summary(ctx: &Context, entry: &crate::store::Entry) -> (String, String) {
+    type Cache = cache::FrameCache<(String, String), Summaries>;
+    let input = SummaryInput::from(entry);
+    ctx.memory_mut(|m| m.caches.cache::<Cache>().get(input))
+}
+
+pub(super) fn entry_summary(entry: &crate::store::Entry) -> (String, String) {
+    summarize(entry.into())
+}
+
 /// The list and the finder already show tags on their own line. Suppress a
 /// trailing group of hashtags there without touching the editor or raw text.
-pub(super) fn entry_summary(entry: &crate::store::Entry) -> (String, String) {
-    let body = entry.body.trim_end();
-    if entry.syntax.is_some() {
-        return summary_lines(
-            &body[..body.floor_char_boundary(4096)],
-            Some(&entry.snippet_title),
-        );
+fn summarize(input: SummaryInput<'_>) -> (String, String) {
+    if input.snippet_title.is_some() {
+        return summary_lines(input.prefix, input.snippet_title);
     }
-    let preview = preview_source(&body[..body.floor_char_boundary(4096)]);
+    let preview = preview_source(input.prefix);
     let text = preview.as_ref();
-    if entry.tags.is_empty() || body.len() > 4096 {
+    if input.tags.is_empty() {
         return summary(text);
     }
     let mut body = text;
@@ -55,7 +95,7 @@ pub(super) fn entry_summary(entry: &crate::store::Entry) -> (String, String) {
         let Some(tag) = token.strip_prefix('#') else {
             break;
         };
-        if !entry.tags.iter().any(|name| name == tag) {
+        if !input.tags.iter().any(|name| name == tag) {
             break;
         }
         body = body[..body.len() - token.len()].trim_end();
@@ -945,6 +985,26 @@ mod tests {
         assert!(pos("готово").x > pos("Rust").x);
         assert!(pos("ссылка").x > pos("готово").x);
         assert!(pos("После таблицы").y > pos("Б").y);
+    }
+
+    #[test]
+    fn summary_cache_distinguishes_changed_tags_text_and_snippet_titles() {
+        let mut cache = cache::FrameCache::<_, Summaries>::default();
+        let mut input = SummaryInput {
+            prefix: "**Заголовок** #тег",
+            snippet_title: None,
+            tags: &[],
+        };
+        assert_eq!(cache.get(input).0, "Заголовок #тег");
+        let tags = ["тег".to_owned()];
+        input.tags = &tags;
+        assert_eq!(cache.get(input).0, "Заголовок");
+        input.prefix = "**Правка** #тег";
+        assert_eq!(cache.get(input).0, "Правка");
+        input.snippet_title = Some("Пример");
+        assert_eq!(cache.get(input), ("Пример".into(), input.prefix.into()));
+        input.snippet_title = Some("Другое");
+        assert_eq!(cache.get(input).0, "Другое");
     }
 
     #[test]
