@@ -33,7 +33,7 @@ pub(super) fn title_field(
     title: &mut String,
     width: f32,
     compact: bool,
-) -> bool {
+) -> Response {
     let c = palette(ui.ctx());
     let font = if compact {
         bold_font(17.)
@@ -56,10 +56,7 @@ pub(super) fn title_field(
             .join(" ")
             .replace('\r', " ");
     }
-    response
-        .on_hover_text("Необязательно. При копировании в буфер попадёт только код.")
-        .lost_focus()
-        && ui.input(|i| i.key_pressed(Key::Enter))
+    response.on_hover_text("Необязательно. При копировании в буфер попадёт только код.")
 }
 
 pub(super) fn heading(ui: &mut Ui, title: &str) {

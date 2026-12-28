@@ -51,21 +51,23 @@ impl App {
         }
     }
 
+    // Keep the first deadline during continuous typing. A quiet editor
+    // has no timer and never needs to hash the same body every second.
+    pub(crate) fn draft_changed(&mut self) {
+        self.autosave
+            .pending
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+    }
+
     pub(super) fn autosave(&mut self, ctx: &Context, now: Instant) {
-        let active = self.page == Page::Compose;
-        if !active && self.autosave.pending.is_none() {
+        let Some(deadline) = self.autosave.pending else {
+            return;
+        };
+        if !self.hidden && self.page == Page::Compose && now < deadline {
+            ctx.request_repaint_after(deadline - now);
             return;
         }
-        let period = Duration::from_secs(1);
-        if active {
-            let time = *self.autosave.pending.get_or_insert(now + period);
-            ctx.request_repaint_after(time.saturating_duration_since(now));
-            if now < time {
-                return;
-            }
-            ctx.request_repaint_after(period);
-        }
-        self.autosave.pending = active.then_some(now + period);
+        self.autosave.pending = None;
         let (slot, draft, tags, changed) = if let Some(edit) = &self.edit {
             (edit.original.id, &edit.draft, &edit.tags, edit.dirty())
         } else {
@@ -96,7 +98,21 @@ impl App {
         };
         match result {
             Ok(()) => self.autosave.fingerprint = Some(fingerprint),
-            Err(err) => self.error(format!("Не удалось сохранить черновик. {err}")),
+            Err(err) => {
+                if !self.hidden && self.page == Page::Compose {
+                    let retry = Duration::from_secs(5);
+                    self.autosave.pending = Some(now + retry);
+                    ctx.request_repaint_after(retry);
+                }
+                self.error(format!("Не удалось сохранить черновик. {err}"));
+            }
         }
+    }
+}
+
+#[cfg(test)]
+impl App {
+    pub(super) fn autosave_pending(&self) -> bool {
+        self.autosave.pending.is_some()
     }
 }

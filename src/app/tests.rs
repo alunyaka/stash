@@ -3187,3 +3187,60 @@ fn stale_editor_keeps_unsaved_text_and_newer_attachment() {
     assert_eq!(entry.body, "Исходная\nИз другого окна");
     assert_eq!(std::fs::read(&entry.files[0].path).unwrap(), [5]);
 }
+
+#[test]
+fn idle_editor_disarms_autosave_and_hiding_flushes_new_input() {
+    let mut s = Session::new();
+    s.app.navigate(Page::Compose);
+    s.frame(RawInput::default());
+    s.event(Event::Text("Один".into()));
+    assert!(s.app.autosave_pending());
+    s.app
+        .autosave(&s.ctx, Instant::now() + Duration::from_secs(2));
+    s.frame(RawInput::default());
+    assert!(!s.app.autosave_pending());
+    s.event(Event::Text(" два".into()));
+    assert!(s.app.autosave_pending());
+    s.app.hide(&s.ctx);
+    assert!(!s.app.autosave_pending());
+    let saved = s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .checkpoint_text(0)
+        .unwrap()
+        .unwrap()
+        .0;
+    assert_eq!(saved.body, "Один два");
+    s.key(CTRL, Key::Enter);
+    assert_eq!(s.app.catalog.count, 0);
+    assert!(s.frame(RawInput::default()).shapes.is_empty());
+    assert_eq!(s.app.draft.body, "Один два");
+}
+
+#[test]
+fn tray_wakes_for_reminders_and_popups_without_drawing_the_library() {
+    let mut s = Session::new();
+    s.app.hide(&s.ctx);
+    s.app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: "- [ ] Напомнить @due(2020-01-02T10:00)".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    s.app.changed();
+    let output = s.frame(RawInput::default());
+    assert!(output.shapes.is_empty());
+    assert_eq!(s.app.reminders.len(), 1);
+    s.app.quick.open();
+    let output = s.frame(RawInput::default());
+    assert!(!output.shapes.is_empty());
+    assert!(s.app.hidden && s.app.quick.visible());
+    s.app.quick.dismiss(&s.ctx);
+    assert!(s.frame(RawInput::default()).shapes.is_empty());
+    assert_eq!(s.app.reminders.len(), 1);
+}

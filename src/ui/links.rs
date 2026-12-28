@@ -4,7 +4,7 @@ use super::*;
 use stash::store::links::{Anchor, Item, Links, Target};
 use std::sync::Arc;
 
-pub(super) fn install(ctx: &Context, value: Arc<Links>) {
+pub(crate) fn install(ctx: &Context, value: Arc<Links>) {
     ctx.data_mut(|d| d.insert_temp(Id::new("library-links"), value));
 }
 

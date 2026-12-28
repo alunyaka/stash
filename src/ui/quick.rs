@@ -74,6 +74,10 @@ impl QuickDraft {
 }
 
 impl Quick {
+    pub(crate) fn visible(&self) -> bool {
+        self.visible
+    }
+
     pub(crate) fn set_remember_minutes(&mut self, minutes: u32) {
         self.destination.set_minutes(minutes);
     }
@@ -306,13 +310,15 @@ impl Quick {
                     if snippet.is_some() && !as_task && !current.confirm_clear {
                         // Reuse the header so even with attachments the small
                         // popup keeps the same amount of room for the source.
-                        focus_code = note_syntax::title_field(
+                        let response = note_syntax::title_field(
                             ui,
                             body_id.with("title"),
                             &mut current.draft.snippet_title,
                             ui.available_width() - 140.,
                             true,
                         );
+                        focus_code =
+                            response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     } else if !as_task && !current.confirm_clear {
                         let now = chrono::Local::now().naive_local();
                         let suggestion = task_input::suggest(&current.draft.body, now);

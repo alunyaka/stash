@@ -44,6 +44,7 @@ pub(super) fn insert_task(ctx: &Context, id: Id, text: &mut String) {
 }
 
 pub fn compose(app: &mut App, ctx: &Context) {
+    let mut changed = false;
     let colors = palette(ctx);
     let editing = app.editing();
     let snippet = match &app.edit {
@@ -83,11 +84,13 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     let draft = app.active_draft();
                     if star(ui, draft.starred).clicked() {
                         draft.starred = !draft.starred;
+                        changed = true;
                     }
                     if snippet.is_none()
                         && tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted).clicked()
                     {
                         insert_task(ctx, body_id, &mut draft.body);
+                        changed = true;
                     }
                     if editing {
                         cancel = button(ui, "Отмена")
@@ -183,13 +186,15 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 };
                 let reserve = if snippet.is_some() {
                     let top = ui.cursor().top();
-                    app.focus |= note_syntax::title_field(
+                    let title = note_syntax::title_field(
                         ui,
                         Id::new(if editing { "edit-title" } else { "draft_title" }),
                         &mut draft.snippet_title,
                         ui.available_width(),
                         false,
                     );
+                    changed |= title.changed();
+                    app.focus |= title.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     ui.separator();
                     ui.cursor().top() - top
                 } else if suggestion.is_some() {
@@ -227,6 +232,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                                 },
                             )
                         };
+                        changed |= response.changed();
                         if response.changed() && draft.body.is_empty() && !editing {
                             app.disable_schedule = false;
                         }
@@ -239,6 +245,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     task_input::badge(ui, &parsed, &mut app.disable_schedule, now.date());
                 }
                 if files_height > 0. {
+                    let count = draft.files.len();
                     incoming(
                         ui,
                         &mut draft.files,
@@ -247,13 +254,15 @@ pub fn compose(app: &mut App, ctx: &Context) {
                         files_height,
                         colors,
                     );
+                    changed |= draft.files.len() != count;
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
                     if note_syntax::tag_menu(ui, tags) {
+                        changed = true;
                         app.focus = true;
                     }
-                    tag_field(
+                    changed |= tag_field(
                         ui,
                         Id::new(if editing { "edit-tags" } else { "draft_tags" }),
                         tags,
@@ -261,10 +270,13 @@ pub fn compose(app: &mut App, ctx: &Context) {
                         colors,
                         &app.catalog.tags,
                         false,
-                    );
+                    ).changed();
                 });
             });
         });
+    if changed {
+        app.draft_changed();
+    }
     if cancel {
         app.back(ctx);
     } else if save && app.page == Page::Compose {

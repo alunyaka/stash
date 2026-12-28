@@ -171,6 +171,7 @@ pub struct App {
     pub(crate) folded: u8,
     pub(crate) panel_widths: [f32; 2],
     tray: bool,
+    hidden: bool,
     #[cfg(windows)]
     hwnd: isize,
     #[cfg(windows)]
@@ -273,6 +274,7 @@ impl App {
             raw_view: false,
             collapsed: false,
             tray: false,
+            hidden: false,
             #[cfg(windows)]
             hwnd,
             #[cfg(windows)]
@@ -767,6 +769,7 @@ impl App {
         self.edit_tags = false;
         self.raw_view = false;
         if page == Page::Compose {
+            self.draft_changed();
             self.end_selection();
         }
         self.page = page;
@@ -1507,10 +1510,16 @@ impl App {
                 self.navigate(Page::Compose);
             }
             self.active_draft().files.extend(files);
+            self.draft_changed();
         }
     }
 
     fn hide(&mut self, ctx: &Context) {
+        self.hidden = true;
+        self.autosave(ctx, Instant::now());
+        // A settings preview may have been dismissed by the close button.
+        self.theme.apply(ctx);
+        let _ = ui::fonts::apply(ctx, &self.fonts);
         self.notice = None;
         self.tag_menu.take();
         self.note_menu.take();
@@ -1655,6 +1664,7 @@ impl App {
 
     #[cfg(windows)]
     fn show(&mut self, ctx: &Context, page: Page) {
+        self.hidden = false;
         self.settings = ui::Settings::default();
         self.navigate(page);
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -2240,40 +2250,48 @@ impl eframe::App for App {
         if self.next_reminder.is_some() {
             self.poll_reminders(ctx, chrono::Local::now().naive_local());
         }
-        if !self.modal_open() {
+        // A tray wake-up or child viewport still needs workers, timers,
+        // hotkeys and links, but never the hidden library's input/layout.
+        if self.hidden {
+            if self.quick.visible() || self.finder.visible() {
+                ui::links::install(ctx, self.links.clone());
+            }
+        } else {
+            if !self.modal_open() {
+                #[cfg(windows)]
+                let own_drag = ui::recent_drag(ctx);
+                #[cfg(not(windows))]
+                let own_drag: Option<PathBuf> = None;
+                let files = ctx.input(|i| {
+                    i.raw
+                        .dropped_files
+                        .iter()
+                        .filter_map(|f| f.path.as_ref())
+                        .filter(|path| Some(*path) != own_drag.as_ref())
+                        .cloned()
+                        .map(Incoming::File)
+                        .collect()
+                });
+                self.attach(files);
+            }
+            self.keyboard(ctx);
+            if self.importing() {
+                self.poll_import(ctx);
+                return;
+            }
+            ui::render(self, ctx);
+            if self.importing() {
+                return;
+            }
+            self.autosave(ctx, Instant::now());
+            ui::settings_window(self, ctx);
             #[cfg(windows)]
-            let own_drag = ui::recent_drag(ctx);
-            #[cfg(not(windows))]
-            let own_drag: Option<PathBuf> = None;
-            let files = ctx.input(|i| {
-                i.raw
-                    .dropped_files
-                    .iter()
-                    .filter_map(|f| f.path.as_ref())
-                    .filter(|path| Some(*path) != own_drag.as_ref())
-                    .cloned()
-                    .map(Incoming::File)
-                    .collect()
-            });
-            self.attach(files);
-        }
-        self.keyboard(ctx);
-        if self.importing() {
-            self.poll_import(ctx);
-            return;
-        }
-        ui::render(self, ctx);
-        if self.importing() {
-            return;
-        }
-        self.autosave(ctx, Instant::now());
-        ui::settings_window(self, ctx);
-        #[cfg(windows)]
-        ui::finish_drag(self, ctx);
-        // Closing the modal, including via Esc or the tray, drops the preview.
-        self.settings.preview.unwrap_or(self.theme).apply(ctx);
-        if !self.settings.previewing_fonts() {
-            let _ = ui::fonts::apply(ctx, &self.fonts);
+            ui::finish_drag(self, ctx);
+            // Closing the modal, including via Esc or the tray, drops the preview.
+            self.settings.preview.unwrap_or(self.theme).apply(ctx);
+            if !self.settings.previewing_fonts() {
+                let _ = ui::fonts::apply(ctx, &self.fonts);
+            }
         }
         if self.moving() {
             self.finder.dismiss(ctx);
@@ -2298,18 +2316,20 @@ impl eframe::App for App {
                 }
                 None => {}
             }
-        } else if ui::quick_window(
-            &mut self.quick,
-            &mut self.db.lock().unwrap(),
-            ctx,
-            &self.catalog.tags,
-            self.edit.as_ref().map(|edit| edit.original.id).or_else(|| {
-                self.rows
-                    .get(self.selected)
-                    .filter(|_| self.edit_tags)
-                    .map(|e| e.id)
-            }),
-        ) {
+        } else if self.quick.visible()
+            && ui::quick_window(
+                &mut self.quick,
+                &mut self.db.lock().unwrap(),
+                ctx,
+                &self.catalog.tags,
+                self.edit.as_ref().map(|edit| edit.original.id).or_else(|| {
+                    self.rows
+                        .get(self.selected)
+                        .filter(|_| self.edit_tags)
+                        .map(|e| e.id)
+                }),
+            )
+        {
             self.changed();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
@@ -2323,11 +2343,13 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.start_ocr(ctx);
         #[cfg(windows)]
-        crate::desktop::editor_window(if self.page == Page::Compose && !self.modal_open() {
-            self.hwnd
-        } else {
-            0
-        });
+        crate::desktop::editor_window(
+            if !self.hidden && self.page == Page::Compose && !self.modal_open() {
+                self.hwnd
+            } else {
+                0
+            },
+        );
     }
 }
 

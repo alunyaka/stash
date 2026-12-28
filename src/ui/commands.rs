@@ -401,6 +401,7 @@ impl App {
                 };
                 let id = Id::new(if self.editing() { "edit-body" } else { "draft" });
                 suggest::insert_at(ctx, id, &mut self.active_draft().body, &text);
+                self.draft_changed();
             }
         }
         ctx.request_repaint();
