@@ -15,6 +15,14 @@ pub(in crate::store) fn init(db: &Connection) -> Result<()> {
              kind TEXT NOT NULL, slot INTEGER NOT NULL,
              UNIQUE(entry_id, kind, slot)
          );
+         CREATE TABLE IF NOT EXISTS recent_items (
+             id INTEGER PRIMARY KEY,
+             node INTEGER NOT NULL UNIQUE REFERENCES wiki_nodes ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS visit_settings (
+             id INTEGER PRIMARY KEY CHECK(id=1),enabled INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO visit_settings VALUES(1,1);
          CREATE TABLE IF NOT EXISTS file_bookmarks (
              node INTEGER NOT NULL REFERENCES wiki_nodes ON DELETE CASCADE,
              line INTEGER NOT NULL CHECK (line > 0),
@@ -50,7 +58,7 @@ impl Target {
         self.address().0
     }
 
-    fn check(self, tx: &Transaction<'_>) -> Result<()> {
+    pub(super) fn check(self, tx: &Transaction<'_>) -> Result<()> {
         let (entry, _, slot) = self.address();
         let valid = tx.query_row(
             "SELECT e.syntax IS NOT NULL,c.body,

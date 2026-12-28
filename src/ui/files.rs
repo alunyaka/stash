@@ -257,6 +257,11 @@ enum Action {
 impl Action {
     fn apply(self, app: &mut App, ctx: &Context, index: usize) {
         let item = &app.file_browser.items[index];
+        let target = crate::store::links::Target::File(item.entry_id, item.position);
+        if matches!(self, Self::Preview | Self::Image) && !app.file_browser.archive {
+            app.visit(target);
+        }
+        let item = &app.file_browser.items[index];
         match self {
             Self::Links if app.file_browser.archive => {
                 app.say("Для работы со ссылками верните запись из архива")

@@ -719,7 +719,9 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
         Some(Action::Edit(i)) => {
             let t = view.items[i].clone();
             let draft = TaskDraft::from(&t);
+            let target = stash::store::links::Target::Task(t.entry_id, t.marker);
             view.form = Some(Form::new(ctx, Some(t), draft));
+            app.visit(target);
         }
         Some(Action::Open(id)) => app.open_task_note(id),
         Some(Action::Tag(query)) => app.tag_clicked(ctx, query),

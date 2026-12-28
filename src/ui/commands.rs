@@ -5,6 +5,7 @@ use stash::store::{links::Target, Filter, ShelfAction};
 
 #[derive(Clone)]
 enum Action {
+    Recent,
     New,
     Task,
     Settings,
@@ -41,6 +42,7 @@ pub(crate) struct Menu {
     selected: usize,
     fresh: bool,
     focus: Option<Id>,
+    recent: Option<bool>,
 }
 
 impl Menu {
@@ -82,6 +84,31 @@ impl Menu {
     }
 }
 impl App {
+    pub(crate) fn recent(&mut self, ctx: &Context) {
+        let result = self.db.lock().unwrap().recent_items();
+        let (items, enabled) = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.error(e);
+                return;
+            }
+        };
+        let mut menu = Menu {
+            fresh: true,
+            focus: ctx.memory(|m| m.focused()),
+            recent: Some(enabled),
+            ..Default::default()
+        };
+        for t in items {
+            if let Some(item) = self.links.get(t) {
+                let (glyph, kind) = links::kind(t);
+                menu.add(glyph, &item.label, kind, Action::Open(t));
+            }
+        }
+        menu.filter();
+        self.commands = Some(menu);
+        ctx.request_repaint();
+    }
     pub(crate) fn commands(&mut self, ctx: &Context) {
         if self.moving() || self.confirm.is_some() || self.tasks.editing() || self.edit_tags {
             return;
@@ -109,6 +136,12 @@ impl App {
                 "Поиск по библиотеке",
                 "Ctrl+Shift+F",
                 Action::Search(String::new()),
+            );
+            menu.add(
+                icon::CLOCK_COUNTER_CLOCKWISE,
+                "Недавние",
+                "Ctrl+H",
+                Action::Recent,
             );
             if self.can_undo() {
                 menu.add(
@@ -286,6 +319,7 @@ impl App {
             Action::Archive => self.shelf_action(ShelfAction::Archive),
             Action::Star => self.star(self.selected),
             Action::Pin => self.toggle_note_pin(self.selected),
+            Action::Recent => self.recent(ctx),
             Action::Undo => self.undo_action(),
             Action::Theme(preset) => {
                 self.settings.preview = Some(preset);
@@ -361,7 +395,11 @@ pub(super) fn show(app: &mut App, ctx: &Context) {
                         .desired_width(w)
                         .frame(false)
                         .font(FontId::proportional(18.))
-                        .hint_text("Команда, тег или название…"),
+                        .hint_text(if menu.recent.is_some() {
+                            "Недавние · поиск по названию"
+                        } else {
+                            "Команда, тег или название…"
+                        }),
                 );
                 if menu.fresh {
                     edit.request_focus();
@@ -373,6 +411,24 @@ pub(super) fn show(app: &mut App, ctx: &Context) {
                 cancel = small_tool(ui, icon::X, "Закрыть", c.muted).clicked();
             });
             ui.separator();
+            if let Some(mut enabled) = menu.recent {
+                ui.horizontal_wrapped(|ui| {
+                    let changed = ui
+                        .checkbox(&mut enabled, "Запоминать открытые записи")
+                        .changed();
+                    if changed || compact_button(ui, "Очистить список").clicked() {
+                        let result = app.db.lock().unwrap().clear_visits(enabled);
+                        match result {
+                            Ok(()) => {
+                                menu.recent = Some(enabled);
+                                menu.options.clear();
+                                menu.filter();
+                            }
+                            Err(err) => app.error(err),
+                        }
+                    }
+                });
+            }
             let n = menu.hits.len();
             if n > 0 {
                 if up {

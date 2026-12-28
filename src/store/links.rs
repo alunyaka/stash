@@ -3,6 +3,7 @@
 mod bindings;
 mod bookmarks;
 pub mod source;
+mod visits;
 pub(super) use bindings::{init, move_files, move_tasks};
 
 use super::{tasks, Store};

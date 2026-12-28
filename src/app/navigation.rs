@@ -142,6 +142,16 @@ impl App {
         }
         self.focus = false;
         self.destination = Some(target);
+        self.visit(target);
+    }
+
+    pub(crate) fn visit(&mut self, target: Target) {
+        if self.links.get(target).is_some() {
+            let result = self.db.lock().unwrap().record_visit(target);
+            if let Err(e) = result {
+                self.error(e);
+            }
+        }
     }
 
     pub(crate) fn previous_link(&mut self) {

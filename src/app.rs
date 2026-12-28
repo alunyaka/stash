@@ -980,6 +980,9 @@ impl App {
         if !modifiers.shift && !additive && self.selection.is_none() {
             self.selected = index;
             self.navigate(Page::Detail);
+            if let Some(t) = self.current_target() {
+                self.visit(t);
+            }
             return;
         }
         if self.edit_tags {
@@ -1317,6 +1320,9 @@ impl App {
         if let Some(index) = self.rows.iter().position(|row| row.id == id) {
             self.selected = index;
             self.navigate(Page::Detail);
+            if let Some(t) = self.current_target() {
+                self.visit(t);
+            }
             ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("query")));
         } else {
             self.error("Запись больше не найдена");
@@ -1787,6 +1793,10 @@ impl App {
         }
         if self.confirm.is_none() && ctrl(Key::K) {
             self.commands(ctx);
+            return;
+        }
+        if self.page != Page::Compose && self.confirm.is_none() && !self.edit_tags && ctrl(Key::H) {
+            self.recent(ctx);
             return;
         }
         if key(Key::Escape) {
