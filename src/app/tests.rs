@@ -2808,3 +2808,24 @@ fn crash_recovery_restores_both_editors_and_forgets_cancelled_changes() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn ctrl_z_undoes_bulk_tag_and_archive_but_does_not_intercept_text_edits() {
+    let mut s = Session::new();
+    insert_note(&mut s, "Первая #цель", vec![]);
+    insert_note(&mut s, "Вторая", vec![]);
+    insert_note(&mut s, "Третья", vec![]);
+    let ids = s.app.rows.iter().map(|r| r.id).collect::<Vec<_>>();
+    s.app.add_tag_to_entries(&ids, "цель");
+    assert!(s.app.rows.iter().all(|r| !r.tags.is_empty()));
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.app.rows.iter().filter(|r| r.tags.is_empty()).count(), 2);
+    s.app.apply_shelf(&ids, ShelfAction::Archive);
+    assert!(s.app.rows.is_empty());
+    s.app.navigate(Page::Compose);
+    s.key(CTRL, Key::Z);
+    assert!(s.app.rows.is_empty());
+    s.app.navigate(Page::List);
+    s.app.undo_action();
+    assert_eq!(s.app.rows.len(), 3);
+}

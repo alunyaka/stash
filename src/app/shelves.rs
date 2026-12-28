@@ -64,6 +64,14 @@ impl App {
                 self.thumbnails.clear();
                 self.reader_images.clear();
                 self.changed();
+                self.undo = match action {
+                    ShelfAction::Archive => Some(ShelfAction::Unarchive),
+                    ShelfAction::Unarchive => Some(ShelfAction::Archive),
+                    ShelfAction::Trash => Some(ShelfAction::Restore),
+                    ShelfAction::Restore => Some(ShelfAction::Trash),
+                    ShelfAction::Purge => None,
+                }
+                .map(|inverse| Undo::Shelf(ids.to_vec(), inverse));
                 self.say(match action {
                     ShelfAction::Archive => "Перемещено в архив",
                     ShelfAction::Unarchive => "Возвращено в записи",

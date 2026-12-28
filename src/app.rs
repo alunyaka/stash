@@ -1,4 +1,6 @@
 mod autosave;
+mod undo;
+use undo::Undo;
 mod navigation;
 #[cfg(windows)]
 mod recognition;
@@ -81,6 +83,7 @@ impl Edit {
 
 pub struct App {
     autosave: autosave::Autosave,
+    undo: Option<Undo>,
     pub(crate) db: Arc<Mutex<Store>>,
     location: Location,
     root: PathBuf,
@@ -172,6 +175,7 @@ impl App {
         quick.set_remember_minutes(quick_minutes);
         let mut app = Self {
             autosave: Default::default(),
+            undo: None,
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
             folded: location.sidebar_sections(),
@@ -289,6 +293,7 @@ impl App {
     }
 
     fn changed(&mut self) {
+        self.undo = None;
         #[cfg(windows)]
         self.recognition.invalidate();
         self.reload_catalog();
@@ -875,10 +880,11 @@ impl App {
             .db
             .lock()
             .unwrap()
-            .set_note_pin(id, scope, !note.pinned);
+            .reversible(|db| db.set_note_pin(id, scope, !note.pinned));
         match result {
-            Ok(()) => {
+            Ok(((), point)) => {
                 self.finder.invalidate();
+                self.undo = point.map(Undo::Library);
                 let selected = self.selected == index;
                 self.refresh();
                 if selected {
@@ -895,10 +901,11 @@ impl App {
             .db
             .lock()
             .unwrap()
-            .reorder_note_pin(id, target, scope, after);
+            .reversible(|db| db.reorder_note_pin(id, target, scope, after));
         match result {
-            Ok(()) => {
+            Ok(((), point)) => {
                 self.finder.invalidate();
+                self.undo = point.map(Undo::Library);
                 self.refresh();
             }
             Err(e) => self.error(e),
@@ -906,19 +913,31 @@ impl App {
     }
 
     pub(crate) fn reorder_tag_pin(&mut self, name: &str, target: &str, after: bool) {
-        let result = self.db.lock().unwrap().reorder_tag_pin(name, target, after);
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .reversible(|db| db.reorder_tag_pin(name, target, after));
         match result {
-            Ok(()) => self.reload_catalog(),
+            Ok(((), point)) => {
+                self.reload_catalog();
+                self.undo = point.map(Undo::Library);
+            }
             Err(e) => self.error(e),
         }
     }
 
     pub(crate) fn toggle_tag_pin(&mut self, path: &str) {
         let pinned = self.catalog.pinned_tags.iter().any(|t| t == path);
-        let result = self.db.lock().unwrap().set_tag_pin(path, !pinned);
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .reversible(|db| db.set_tag_pin(path, !pinned));
         match result {
-            Ok(()) => {
+            Ok(((), point)) => {
                 self.reload_catalog();
+                self.undo = point.map(Undo::Library);
                 if pinned {
                     expand_ancestors(&mut self.expanded_tags, path);
                 }
@@ -937,7 +956,11 @@ impl App {
         };
         let result = self.db.lock().unwrap().set_starred(item.id, !item.starred);
         match result {
-            Ok(()) => self.changed(),
+            Ok(()) => {
+                let action = Undo::Star(item.id, item.starred);
+                self.changed();
+                self.undo = Some(action);
+            }
             Err(err) => self.error(err),
         }
     }
@@ -992,12 +1015,17 @@ impl App {
         if self.editing() || self.edit_tags || self.moving() || ids.is_empty() {
             return;
         }
-        let result = self.db.lock().unwrap().add_tag_to_entries(ids, path);
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .reversible(|db| db.add_tag_to_entries(ids, path));
         match result {
-            Ok(0) if ids.len() == 1 => self.say(&format!("У записи уже есть тег #{path}")),
-            Ok(0) => self.say(&format!("У всех выбранных записей уже есть тег #{path}")),
-            Ok(count) => {
+            Ok((0, _)) if ids.len() == 1 => self.say(&format!("У записи уже есть тег #{path}")),
+            Ok((0, _)) => self.say(&format!("У всех выбранных записей уже есть тег #{path}")),
+            Ok((count, point)) => {
                 self.changed();
+                self.undo = point.map(Undo::Library);
                 if ids.len() == 1 {
                     self.say(&format!("Добавлен тег #{path}"));
                 } else {
@@ -1082,10 +1110,11 @@ impl App {
             .db
             .lock()
             .unwrap()
-            .set_task_done_on(task, !task.done, today);
+            .reversible(|db| db.set_task_done_on(task, !task.done, today));
         match result {
-            Ok(next) => {
+            Ok((next, point)) => {
                 self.changed();
+                self.undo = point.map(Undo::Library);
                 if let Some(date) = next {
                     let time = task
                         .time
@@ -1109,17 +1138,18 @@ impl App {
             !self.editing() && !self.edit_tags && !self.moving(),
             "Завершите текущую операцию."
         );
-        let id = {
+        let (id, point) = {
             let mut db = self.db.lock().unwrap();
             match original {
                 Some(task) => {
-                    db.edit_task(task, draft)?;
-                    task.entry_id
+                    let (_, point) = db.reversible(|db| db.edit_task(task, draft))?;
+                    (task.entry_id, point)
                 }
-                None => db.create_task(draft)?,
+                None => (db.create_task(draft)?, None),
             }
         };
         self.changed();
+        self.undo = point.map(Undo::Library);
         Ok(id)
     }
 
@@ -1178,12 +1208,17 @@ impl App {
         };
         let tags = parse_tags(&self.detail_tags);
         let section = entry_section(&self.rows[self.selected].body, &tags);
-        let result = self.db.lock().unwrap().set_tags(id, &tags);
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .reversible(|db| db.set_tags(id, &tags));
         match result {
-            Ok(()) => {
+            Ok(((), point)) => {
                 self.edit_tags = false;
                 self.follow_conversion(section);
                 self.changed();
+                self.undo = point.map(Undo::Library);
                 self.say("Теги обновлены");
             }
             Err(err) => self.error(err),
@@ -1352,9 +1387,13 @@ impl App {
         if self.editing() || self.edit_tags || self.moving() {
             return;
         }
-        let result = self.db.lock().unwrap().apply_tag_change(&plan);
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .reversible(|db| db.apply_tag_change(&plan));
         match result {
-            Ok(count) => {
+            Ok((count, point)) => {
                 // Keep unrelated filters, the selected record and draft fields intact.
                 self.reload_catalog();
                 self.query = remap_query(&self.query, &plan, &self.catalog);
@@ -1391,6 +1430,7 @@ impl App {
                     self.include_nested = true;
                 }
                 self.refresh();
+                self.undo = point.map(Undo::Library);
                 self.say(&format!("{message}. Обновлено записей — {count}"));
             }
             Err(err) => self.error(format!("Не удалось изменить тег. {err:#}")),
@@ -1754,6 +1794,9 @@ impl App {
             return;
         }
         if self.confirm.is_some() || self.editing() {
+            return;
+        }
+        if self.undo_shortcut(ctx) {
             return;
         }
         if !self.trail.is_empty()
