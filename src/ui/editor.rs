@@ -1,9 +1,6 @@
-use super::thumbnails::preview;
+pub use super::thumbnails::Previews;
 use super::*;
 use crate::store::{Attachment, Filter, Incoming, ShelfAction, TRASH_LIFETIME};
-use std::collections::HashMap;
-
-pub type Previews = HashMap<usize, Option<TextureHandle>>;
 
 pub use crate::store::is_image;
 
@@ -284,12 +281,18 @@ pub(super) fn incoming(
     files_height: f32,
     colors: Palette,
 ) {
+    // Keep every row the same height while thumbnails load, including the
+    // shorter rows in the quick popup. Avoid touching offscreen files.
+    let row_height = files_height.clamp(44., 54.);
+    let side = row_height - 12.;
     ScrollArea::vertical()
         .id_salt("incoming")
+        .min_scrolled_height(row_height)
         .max_height(files_height)
-        .show(ui, |ui| {
+        .show_rows(ui, row_height, files.len(), |ui, range| {
             let mut remove = None;
-            for (i, file) in files.iter().enumerate() {
+            for i in range {
+                let file = &files[i];
                 let name = match file {
                     Incoming::File(p) => original_files
                         .iter()
@@ -309,21 +312,30 @@ pub(super) fn incoming(
                     .inner_margin(6)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let img = if is_image(&name) && i < 12 {
-                                previews
-                                    .entry(i)
-                                    .or_insert_with(|| preview(ui.ctx(), file, 96))
-                                    .as_ref()
-                            } else {
-                                None
-                            };
-                            if let Some(texture) = img {
-                                ui.image((
-                                    texture.id(),
-                                    texture.size_vec2() * (42. / texture.size_vec2().max_elem()),
-                                ));
-                            } else {
-                                ui.label(RichText::new(icon::FILE).size(20.).color(colors.accent));
+                            let (area, _) =
+                                ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+                            if ui.is_rect_visible(area) {
+                                let img = is_image(&name)
+                                    .then(|| previews.texture(ui.ctx(), i, file))
+                                    .flatten();
+                                if let Some(texture) = img {
+                                    let size = texture.size_vec2()
+                                        * (side / texture.size_vec2().max_elem());
+                                    ui.painter().image(
+                                        texture.id(),
+                                        Rect::from_center_size(area.center(), size),
+                                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    ui.painter().text(
+                                        area.center(),
+                                        Align2::CENTER_CENTER,
+                                        icon::FILE,
+                                        FontId::proportional(20.),
+                                        colors.accent,
+                                    );
+                                }
                             }
                             file_label(ui, &name, 62.);
                             if tool(ui, icon::X, "Убрать вложение", colors.muted).clicked()
@@ -335,7 +347,7 @@ pub(super) fn incoming(
             }
             if let Some(index) = remove {
                 files.remove(index);
-                previews.clear();
+                previews.remove(index);
             }
         });
 }

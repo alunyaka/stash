@@ -1,6 +1,6 @@
 //! Bounded, lazy thumbnail cache for visible rows. The UI never waits on I/O.
 use crate::store::Incoming;
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions, ViewportId};
 use image::{ImageFormat, ImageReader, Limits};
 use std::{
     collections::VecDeque,
@@ -27,7 +27,7 @@ pub(super) struct Loaded {
 }
 
 type Slot = OnceLock<Option<Loaded>>;
-type Job = (PathBuf, Weak<Slot>);
+type Job = (Incoming, Weak<Slot>, ViewportId);
 
 pub(crate) struct Thumbnails {
     side: u32,
@@ -73,12 +73,18 @@ impl Thumbnails {
             return handle;
         }
 
-        let jobs = self.worker.get_or_init(|| worker(ctx.clone(), self.side));
+        let jobs = self
+            .worker
+            .get_or_init(|| worker(ctx.clone(), self.side, 4));
         let Some(jobs) = jobs else { return Some(None) };
         let slot = Arc::new(Slot::new());
         // A full queue is fine. Each completion repaints the still-visible rows.
-        jobs.try_send((path.to_owned(), Arc::downgrade(&slot)))
-            .ok()?;
+        jobs.try_send((
+            Incoming::File(path.to_owned()),
+            Arc::downgrade(&slot),
+            ctx.viewport_id(),
+        ))
+        .ok()?;
         self.recent.push_front((path.to_owned(), slot));
         self.recent.truncate(self.capacity);
         None
@@ -117,27 +123,84 @@ impl<'a> ReaderImages<'a> {
     }
 }
 
-fn worker(ctx: Context, side: u32) -> Option<SyncSender<Job>> {
-    let (tx, rx) = sync_channel::<Job>(4);
+fn worker(ctx: Context, side: u32, capacity: usize) -> Option<SyncSender<Job>> {
+    let (tx, rx) = sync_channel::<Job>(capacity);
     thread::Builder::new()
         .name("stash-thumbnails".into())
         .spawn(move || {
-            for (path, slot) in rx {
+            for (source, slot, viewport) in rx {
                 if slot.strong_count() > 0 {
-                    let pixels = decode(&Incoming::File(path), side);
+                    let pixels = decode(&source, side);
                     if let Some(slot) = slot.upgrade() {
                         let _ = slot.set(pixels.map(|image| upload(&ctx, image)));
                     }
                 }
-                ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+                ctx.request_repaint_of(viewport);
             }
         })
         .ok()?;
     Some(tx)
 }
 
-pub(super) fn preview(ctx: &Context, source: &Incoming, size: u32) -> Option<TextureHandle> {
-    Some(upload(ctx, decode(source, size)?).texture)
+/// One cache per draft. Inputs are appended in order or removed via
+/// `remove`. Dropping the draft invalidates its outstanding weak slots.
+#[derive(Default)]
+pub struct Previews {
+    recent: VecDeque<(usize, Arc<Slot>)>,
+    worker: OnceLock<Option<SyncSender<Job>>>,
+}
+
+impl Previews {
+    pub(super) fn texture(
+        &mut self,
+        ctx: &Context,
+        index: usize,
+        source: &Incoming,
+    ) -> Option<TextureHandle> {
+        if let Some(at) = self.recent.iter().position(|(key, _)| *key == index) {
+            let entry = self.recent.remove(at)?;
+            let texture = entry
+                .1
+                .get()
+                .and_then(|v| v.as_ref())
+                .map(|v| v.texture.clone());
+            self.recent.push_front(entry);
+            return texture;
+        }
+        // Do not clone a PNG on every frame while another one is being
+        // decoded. Completion schedules a new pass over the visible rows.
+        if self.recent.iter().any(|(_, slot)| slot.get().is_none())
+            || matches!(source, Incoming::Png(bytes) if bytes.len() as u64 > MAX_FILE_BYTES)
+        {
+            return None;
+        }
+        let jobs = self
+            .worker
+            .get_or_init(|| worker(ctx.clone(), 96, 1))
+            .as_ref()?;
+        let slot = Arc::new(Slot::new());
+        jobs.try_send((source.clone(), Arc::downgrade(&slot), ctx.viewport_id()))
+            .ok()?;
+        self.recent.push_front((index, slot));
+        self.recent.truncate(12);
+        None
+    }
+
+    pub(super) fn remove(&mut self, index: usize) {
+        self.recent.retain_mut(|(key, _)| {
+            if *key == index {
+                return false;
+            }
+            if *key > index {
+                *key -= 1;
+            }
+            true
+        });
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.recent.clear();
+    }
 }
 
 fn upload(ctx: &Context, (image, pixels): (ColorImage, [u32; 2])) -> Loaded {
@@ -205,6 +268,63 @@ fn resize(input: impl BufRead + Seek, size: u32) -> Option<(ColorImage, [u32; 2]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn draft_jobs_follow_removals_and_never_fill_the_next_draft() {
+        let ctx = Context::default();
+        let mut previews = Previews::default();
+        let (tx, rx) = sync_channel(2);
+        assert!(previews.worker.set(Some(tx)).is_ok());
+        let file = Incoming::Png(vec![1, 2, 3]);
+        assert!(previews.texture(&ctx, 14, &file).is_none());
+        let (_, slot, _) = rx.try_recv().unwrap();
+        // One in-flight PNG even if the UI repaints or scrolls rapidly.
+        assert!(previews.texture(&ctx, 15, &file).is_none());
+        assert!(rx.try_recv().is_err());
+        previews.remove(4);
+        let image = ColorImage::new([2, 1], eframe::egui::Color32::RED);
+        let loaded = upload(&ctx, (image, [2, 1]));
+        let expected = loaded.texture.id();
+        assert!(slot.upgrade().unwrap().set(Some(loaded)).is_ok());
+        assert_eq!(previews.texture(&ctx, 13, &file).unwrap().id(), expected);
+        assert!(previews.texture(&ctx, 14, &file).is_none());
+        let (_, removed, _) = rx.try_recv().unwrap();
+        previews.remove(14);
+        assert!(removed.upgrade().is_none());
+        assert_eq!(previews.texture(&ctx, 13, &file).unwrap().id(), expected);
+        previews.clear();
+        assert!(slot.upgrade().is_none());
+    }
+
+    #[test]
+    fn quick_draft_only_schedules_the_visible_row() {
+        use eframe::egui::{CentralPanel, RawInput};
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut previews = Previews::default();
+        let (tx, rx) = sync_channel(2);
+        assert!(previews.worker.set(Some(tx)).is_ok());
+        let mut files: Vec<_> = (0..100).map(|i| Incoming::Png(vec![i])).collect();
+        for _ in 0..4 {
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    crate::ui::editor::incoming(
+                        ui,
+                        &mut files,
+                        &[],
+                        &mut previews,
+                        44.,
+                        crate::ui::palette(ctx),
+                    );
+                });
+            });
+            while let Ok((source, slot, _)) = rx.try_recv() {
+                assert!(matches!(source, Incoming::Png(v) if v == [0]));
+                assert!(slot.upgrade().unwrap().set(None).is_ok());
+            }
+        }
+        assert_eq!(previews.recent.len(), 1);
+    }
 
     #[test]
     fn decode_respects_dimensions_and_rejects_bad_files() {
