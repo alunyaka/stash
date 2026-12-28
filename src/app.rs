@@ -94,6 +94,8 @@ pub struct App {
     pub(crate) overview: ui::tag_overview::Overview,
     pub(crate) links: Arc<crate::store::links::Links>,
     pub(crate) trail: Vec<Origin>,
+    pub(crate) future: Vec<Origin>,
+    destination: Option<stash::store::links::Target>,
     pub(crate) link_dialog: Option<ui::links::Dialog>,
     pub(crate) reminders: Vec<String>,
     next_reminder: Option<chrono::NaiveDateTime>,
@@ -186,6 +188,8 @@ impl App {
             overview: Default::default(),
             links: Arc::default(),
             trail: vec![],
+            future: vec![],
+            destination: None,
             link_dialog: None,
             reminders: Vec::new(),
             next_reminder: None,
@@ -683,6 +687,8 @@ impl App {
         }
         if page != Page::Compose {
             self.trail.clear();
+            self.future.clear();
+            self.destination = None;
         }
         self.show_page(page);
     }
@@ -1334,6 +1340,8 @@ impl App {
                 self.reload_catalog();
                 self.query = remap_query(&self.query, &plan, &self.catalog);
                 self.trail.clear();
+                self.future.clear();
+                self.destination = None;
                 if self.page == Page::Tag && self.query.is_empty() {
                     self.navigate(Page::List);
                 }
@@ -1728,6 +1736,11 @@ impl App {
             && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowLeft))
         {
             self.previous_link();
+        } else if !self.future.is_empty()
+            && self.page != Page::Compose
+            && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowRight))
+        {
+            self.next_link();
         } else if ctrl(Key::Num0) {
             self.open_settings();
         } else if self.page == Page::Tasks {

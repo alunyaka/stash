@@ -74,8 +74,8 @@ impl App {
         }
     }
 
-    pub(crate) fn open_target(&mut self, target: Target) {
-        let source = if matches!(self.page, Page::List | Page::Detail) {
+    pub(crate) fn current_target(&self) -> Option<Target> {
+        if matches!(self.page, Page::List | Page::Detail) {
             self.rows.get(self.selected).map(|row| {
                 if row.syntax.is_some() {
                     Target::Snippet(row.id)
@@ -84,9 +84,12 @@ impl App {
                 }
             })
         } else {
-            None
-        };
-        self.follow_link(source, target);
+            self.destination
+        }
+    }
+
+    pub(crate) fn open_target(&mut self, target: Target) {
+        self.follow_link(self.current_target(), target);
     }
 
     pub(crate) fn follow_link(&mut self, source: Option<Target>, target: Target) {
@@ -135,11 +138,36 @@ impl App {
             }
         }
         self.focus = false;
+        self.destination = Some(target);
     }
 
     pub(crate) fn previous_link(&mut self) {
+        self.move_in_history(false);
+    }
+
+    pub(crate) fn next_link(&mut self) {
+        self.move_in_history(true);
+    }
+
+    fn move_in_history(&mut self, forward: bool) {
+        if self.editing() || self.edit_tags || self.moving() || self.tasks.editing() {
+            return;
+        }
+        let current = if self.page == Page::Tag {
+            Some(Origin::Tag(self.query.clone(), self.include_nested))
+        } else {
+            self.current_target()
+                .and_then(|t| self.links.get(t))
+                .map(|item| Origin::Item(item.target, item.label.clone()))
+        };
         let mut trail = std::mem::take(&mut self.trail);
-        while let Some(previous) = trail.pop() {
+        let mut future = std::mem::take(&mut self.future);
+        let (from, to) = if forward {
+            (&mut future, &mut trail)
+        } else {
+            (&mut trail, &mut future)
+        };
+        while let Some(previous) = from.pop() {
             match previous {
                 Origin::Tag(query, nested) => self.show_tag(query, nested),
                 Origin::Item(target, label) => {
@@ -152,8 +180,12 @@ impl App {
                     self.go_to(target);
                 }
             }
+            if let Some(origin) = current {
+                to.push(origin);
+            }
             break;
         }
         self.trail = trail;
+        self.future = future;
     }
 }

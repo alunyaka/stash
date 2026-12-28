@@ -72,6 +72,10 @@ fn clickable_alias_and_backlinks_between_note_file_task_and_snippet() {
     assert_eq!(s.app.rows[s.app.selected].id, snippet);
     s.key(Modifiers::ALT, Key::ArrowLeft);
     s.frame(RawInput::default());
+    s.key(Modifiers::ALT, Key::ArrowRight);
+    assert_eq!(s.app.rows[s.app.selected].id, snippet);
+    s.key(Modifiers::ALT, Key::ArrowLeft);
+    s.frame(RawInput::default());
     hit_text(&mut s, "Проверить «Данные»", "Проверить", 515.);
     assert!(s.app.page == Page::Tasks);
     assert!(s.app.tasks.for_entry(parent)[0]

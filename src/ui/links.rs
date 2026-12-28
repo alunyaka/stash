@@ -29,6 +29,7 @@ enum Request {
     Show(Target),
     Create(Option<Target>, String),
     Back,
+    Forward,
 }
 
 fn request(ctx: &Context, value: Request) {
@@ -107,7 +108,12 @@ fn tooltip(item: &Item) -> String {
 
 pub(super) fn trail(app: &App, ctx: &Context) {
     use crate::app::Origin;
-    let Some(last) = app.trail.last().filter(|_| app.page != Page::Compose) else {
+    let Some(last) = app
+        .trail
+        .last()
+        .or_else(|| app.future.last())
+        .filter(|_| app.page != Page::Compose)
+    else {
         return;
     };
     let label = match last {
@@ -122,8 +128,18 @@ pub(super) fn trail(app: &App, ctx: &Context) {
         )
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                let back = compact_button(ui, format!("{}  Назад", icon::ARROW_LEFT))
-                    .on_hover_text("Alt+←");
+                let can_back = !app.trail.is_empty();
+                let back = can_back
+                    && compact_button(ui, format!("{}  Назад", icon::ARROW_LEFT))
+                        .on_hover_text("Alt+←")
+                        .clicked();
+                if !app.future.is_empty()
+                    && compact_button(ui, "Вперёд  →")
+                        .on_hover_text("Alt+→")
+                        .clicked()
+                {
+                    request(ctx, Request::Forward);
+                }
                 let title = ui
                     .add(
                         Label::new(small(label).color(c.muted))
@@ -132,8 +148,15 @@ pub(super) fn trail(app: &App, ctx: &Context) {
                     )
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_text(label);
-                if back.clicked() || title.clicked() {
-                    request(ctx, Request::Back);
+                if back || title.clicked() {
+                    request(
+                        ctx,
+                        if can_back {
+                            Request::Back
+                        } else {
+                            Request::Forward
+                        },
+                    );
                 }
             });
         });
@@ -411,6 +434,7 @@ pub(super) fn process(app: &mut App, ctx: &Context) {
             app.create_linked_note(source, &label);
         }
         Some(Request::Back) => app.previous_link(),
+        Some(Request::Forward) => app.next_link(),
         Some(Request::Tag(query)) => app.tag_clicked(ctx, query),
         Some(Request::Follow(source, t, anchor)) => {
             app.link_dialog = None;
