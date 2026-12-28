@@ -11,6 +11,10 @@ pub(super) enum Projection {
 }
 
 impl Entry {
+    pub fn preview_body(&self) -> &str {
+        &self.body[..self.body.floor_char_boundary(PREVIEW_BYTES)]
+    }
+
     pub fn compact_body(&mut self) {
         if self.body.len() > PREVIEW_BYTES {
             let end = self.body.floor_char_boundary(PREVIEW_BYTES);

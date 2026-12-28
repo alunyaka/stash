@@ -24,6 +24,7 @@ mod icon_catalog;
 mod icon_picker;
 pub(crate) mod links;
 mod list;
+pub(crate) use list::RowLayout;
 mod markdown;
 mod note_syntax;
 mod quick;

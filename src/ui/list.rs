@@ -953,7 +953,15 @@ pub fn show(app: &mut App, ctx: &Context) {
                         tag_tree::scroll_at_edge(ui);
                     }
                     let mut indicator = None;
-                    for (i, item) in app.rows.iter().enumerate() {
+                    let reveal = selected.filter(|_| app.scroll);
+                    let (range, below) =
+                        app.row_layout
+                            .visible(ui, &app.rows, app.compact_list, reveal);
+                    if reveal.is_some() {
+                        app.scroll = false;
+                    }
+                    for i in range {
+                        let item = &app.rows[i];
                         let chosen = selected == Some(i);
                         let state = RowState {
                             dense: app.compact_list,
@@ -1042,16 +1050,13 @@ pub fn show(app: &mut App, ctx: &Context) {
                         {
                             tag_tree::note_source(app, item, &response, &star);
                         }
-                        if chosen && app.scroll {
-                            response.scroll_to_me(None);
-                            app.scroll = false;
-                        }
                         if star.clicked() {
                             star_index = Some(i);
                         } else if response.clicked() || check.is_some_and(|c| c.clicked()) {
                             open = Some(i);
                         }
                     }
+                    ui.add_space(below);
                     if let Some((rect, y)) = indicator {
                         tag_tree::insertion_line(ui, rect, y, colors.accent);
                     }
@@ -1181,17 +1186,63 @@ struct RowState {
     divider: bool,
 }
 
-fn row(
-    ui: &mut Ui,
-    item: &Entry,
-    state: RowState,
-    cache: &mut Thumbnails,
-) -> (Response, Response, Option<Response>) {
+/// Heights vary with images, density and text wrapping. Rebuild offsets only
+/// when results or geometry change. Offscreen rows need no egui widgets.
+#[derive(Default)]
+pub(crate) struct RowLayout {
+    width: f32,
+    dense: bool,
+    offsets: Vec<f32>,
+}
+
+impl RowLayout {
+    fn visible(
+        &mut self,
+        ui: &mut Ui,
+        items: &[Entry],
+        dense: bool,
+        reveal: Option<usize>,
+    ) -> (std::ops::Range<usize>, f32) {
+        let width = ui.available_width();
+        if self.width != width || self.dense != dense || self.offsets.len() != items.len() + 1 {
+            self.width = width;
+            self.dense = dense;
+            self.offsets.clear();
+            let mut y = 0.;
+            self.offsets.push(y);
+            for item in items {
+                let (_, text, image) = metrics(item, width, dense);
+                y += 46. + text + image;
+                self.offsets.push(y);
+            }
+        }
+        let top = ui.cursor().top();
+        let clip = ui.clip_rect();
+        let ys = &self.offsets;
+        if let Some(i) = reveal.filter(|i| *i < items.len()) {
+            ui.scroll_to_rect(
+                Rect::from_min_size(
+                    pos2(ui.cursor().left(), top + ys[i] + 2.),
+                    vec2(width, ys[i + 1] - ys[i] - 4.),
+                ),
+                None,
+            );
+        }
+        // Keep a spare row at either edge for drag targets and rounding.
+        let start = ys
+            .partition_point(|y| top + y < clip.top())
+            .saturating_sub(2);
+        let end = (ys.partition_point(|y| top + y < clip.bottom()) + 1).min(items.len());
+        ui.add_space(ys[start]);
+        (start..end, ys[items.len()] - ys[end])
+    }
+}
+
+fn metrics(item: &Entry, width: f32, dense: bool) -> (Option<&crate::store::Attachment>, f32, f32) {
     let photo = item.files.iter().find(|f| is_image(&f.name));
-    let body = item.body.trim();
-    let width = ui.available_width();
+    let body = item.preview_body().trim();
     // Size rows without parsing offscreen Markdown or waiting for thumbnail decoding.
-    let compact = state.dense
+    let compact = dense
         || body.is_empty()
         || (item.snippet_title.is_empty()
             && body.chars().nth(((width - 66.) / 8.) as usize).is_none()
@@ -1199,13 +1250,24 @@ fn row(
     let text_height = if compact { 22. } else { 62. };
     let image_height = if photo.is_none() {
         0.
-    } else if state.dense {
+    } else if dense {
         44.
     } else if body.is_empty() {
         96.
     } else {
         70.
     };
+    (photo, text_height, image_height)
+}
+
+fn row(
+    ui: &mut Ui,
+    item: &Entry,
+    state: RowState,
+    cache: &mut Thumbnails,
+) -> (Response, Response, Option<Response>) {
+    let width = ui.available_width();
+    let (photo, text_height, image_height) = metrics(item, width, state.dense);
     let (_, rect) = ui.allocate_space(vec2(width, 46. + text_height + image_height));
     let card = rect.shrink2(vec2(9., 2.));
     let star_area = Rect::from_center_size(card.right_top() + vec2(-19., 20.), Vec2::splat(28.));
@@ -1288,7 +1350,11 @@ fn row(
         Rect::from_min_size(pos2(left, card.top() + 9.), vec2(right - left, text_height));
     summary(p, item, text_area, colors);
     if let Some(file) = photo {
-        let max_width = if body.is_empty() { 204. } else { 180. };
+        let max_width = if item.preview_body().trim().is_empty() {
+            204.
+        } else {
+            180.
+        };
         let area = Rect::from_min_size(
             text_area.left_bottom() + vec2(0., 5.),
             vec2(text_area.width().min(max_width), image_height - 8.),

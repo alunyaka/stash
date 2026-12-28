@@ -120,6 +120,7 @@ pub struct App {
     pub(crate) reminders: Vec<String>,
     next_reminder: Option<chrono::NaiveDateTime>,
     pub rows: Vec<Entry>,
+    pub(crate) row_layout: ui::RowLayout,
     pub selected: usize,
     // The reader has one current row. Checkmarks follow entry IDs independently.
     pub selection: Option<HashSet<i64>>,
@@ -234,6 +235,7 @@ impl App {
             reminders: Vec::new(),
             next_reminder: None,
             rows: vec![],
+            row_layout: Default::default(),
             selected: 0,
             selection: None,
             range_anchor: None,
@@ -442,6 +444,7 @@ impl App {
                 self.range_anchor = self
                     .range_anchor
                     .filter(|id| rows.iter().any(|e| e.id == *id));
+                self.row_layout = Default::default();
                 self.rows = rows;
             }
             Err(e) => self.error(e),
