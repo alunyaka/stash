@@ -22,12 +22,24 @@ pub(super) fn compile(query: &str, regex: bool) -> Result<Regex, String> {
         .map_err(|e| format!("Проверьте выражение. {e}"))
 }
 
-// The reader normally ends each page on a line break. When forced to split a
-// long line, keep reading until a complete page group can be searched.
+#[derive(Clone, Copy)]
+pub(super) struct Segment {
+    offset: u64,
+    origin: usize, // position in the visible page, in characters
+    end: usize,    // cumulative position in the merged group
+    complete: bool,
+}
+
+// Flush through the last complete line of every page. Only the unfinished
+// line is kept across pages: repeated long records need not align with the
+// reader's lookback window and should not exhaust a per-line memory bound.
 pub(super) fn groups(
     file: &Attachment,
-    mut visit: impl FnMut(&str, &[(u64, usize)]) -> bool,
+    mut visit: impl FnMut(&str, &[Segment]) -> bool,
 ) -> anyhow::Result<()> {
+    const MAX_LINE: usize = 2 * 1024 * 1024;
+    const TOO_LONG: &str =
+        "Строка длиннее 2 МБ. Попробуйте обычный поиск без фильтра и регулярных выражений.";
     let mut source = TextReader::open(file)?;
     let mut offset = 0;
     let mut text = String::new();
@@ -36,21 +48,48 @@ pub(super) fn groups(
     loop {
         let page = source.read(TextRequest::Next(offset))?;
         let decoded = display_text(&page.text);
-        chars += decoded.chars().count();
-        pages.push((offset, chars));
-        text.push_str(&decoded);
-        offset = page.end;
-        if offset == file.size || text.ends_with('\n') {
-            if !visit(&text, &pages) || offset == file.size {
+        let last = page.end == file.size;
+        let cut = if last {
+            decoded.len()
+        } else {
+            decoded.rfind('\n').map_or(0, |i| i + 1)
+        };
+        let (prefix, tail) = decoded.split_at(cut);
+        let prefix_chars = prefix.chars().count();
+        if !prefix.is_empty() {
+            ensure!(
+                text.len() + prefix.find('\n').unwrap_or(prefix.len()) <= MAX_LINE,
+                TOO_LONG
+            );
+            text.push_str(prefix);
+            pages.push(Segment {
+                offset,
+                origin: 0,
+                end: chars + prefix_chars,
+                complete: tail.is_empty(),
+            });
+            if !visit(&text, &pages) {
                 break;
             }
             text.clear();
             pages.clear();
             chars = 0;
-        } else {
-            ensure!(text.len() < 2 * 1024 * 1024,
-                "Слишком длинные строки для построчного поиска (предел 2 МБ). Попробуйте обычный поиск.");
         }
+        if !tail.is_empty() {
+            ensure!(text.len() + tail.len() <= MAX_LINE, TOO_LONG);
+            text.push_str(tail);
+            chars += tail.chars().count();
+            pages.push(Segment {
+                offset,
+                origin: prefix_chars,
+                end: chars,
+                complete: true,
+            });
+        }
+        if last {
+            break;
+        }
+        offset = page.end;
     }
     Ok(())
 }
@@ -62,11 +101,12 @@ pub(super) fn scan(
 ) -> anyhow::Result<()> {
     let mut total = 0;
     let mut truncated = false;
+    let mut pending: Option<Block> = None;
     groups(file, |text, pages| {
         let mut blocks: Vec<_> = pages
             .iter()
-            .map(|(offset, _)| Block {
-                offset: *offset,
+            .map(|segment| Block {
+                offset: segment.offset,
                 ..Block::default()
             })
             .collect();
@@ -84,12 +124,14 @@ pub(super) fn scan(
                 let end = start + found.as_str().chars().count();
                 last_char = end;
                 last_byte = line_start + found.end();
-                let first = pages.partition_point(|(_, limit)| *limit <= start);
+                let first = pages.partition_point(|segment| segment.end <= start);
                 for i in first..pages.len() {
-                    let base = if i == 0 { 0 } else { pages[i - 1].1 };
-                    let limit = pages[i].1;
+                    let base = if i == 0 { 0 } else { pages[i - 1].end };
+                    let limit = pages[i].end;
+                    let origin = pages[i].origin;
                     let block = &mut blocks[i];
-                    let local: Range<usize> = start.saturating_sub(base)..end.min(limit) - base;
+                    let local: Range<usize> =
+                        origin + start.saturating_sub(base)..origin + end.min(limit) - base;
                     if i == first {
                         block.count += 1;
                     } else {
@@ -105,10 +147,18 @@ pub(super) fn scan(
             line_start += line.len() + 1;
         }
         let mut first = total - blocks.iter().map(|b| b.count).sum::<u64>();
-        for mut block in blocks {
+        for (mut block, segment) in blocks.into_iter().zip(pages) {
             block.first = first;
             first += block.count;
-            if !send(block) {
+            if let Some(mut prefix) = pending.take() {
+                debug_assert_eq!(prefix.offset, block.offset);
+                prefix.count += block.count;
+                prefix.exact.append(&mut block.exact);
+                block = prefix;
+            }
+            if !segment.complete && !truncated {
+                pending = Some(block);
+            } else if !send(block) {
                 return false;
             }
         }
@@ -125,6 +175,43 @@ mod tests {
     use super::*;
     use crate::ui::files::preview::search::Search;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn long_records_that_split_every_page_do_not_exhaust_the_line_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("batch.log");
+        let record = "WARN ".to_owned() + &"x".repeat(8192 - 6) + "\n";
+        // Every newline nearest a 48 KiB page boundary comes five bytes
+        // after it. The reader must force a split on every page.
+        let text = "head\n".to_owned() + &record.repeat(400);
+        std::fs::write(&path, &text).unwrap();
+        let file = Attachment {
+            path,
+            name: "batch.log".into(),
+            size: text.len() as u64,
+            width_pct: None,
+        };
+        let re = compile("^WARN", true).unwrap();
+        let mut pages = Vec::new();
+        scan(&file, &re, |p| {
+            pages.push(p);
+            true
+        })
+        .unwrap();
+        assert_eq!(pages.iter().map(|p| p.count).sum::<u64>(), 400);
+        assert!(pages
+            .windows(2)
+            .all(|p| p[0].offset < p[1].offset && p[0].first + p[0].count == p[1].first));
+        assert_eq!(pages[0].exact[5], 40965..40969);
+        assert_eq!(pages[1].exact[0], 5..9);
+        let mut lines = 0;
+        groups(&file, |group, _| {
+            lines += group.lines().count();
+            true
+        })
+        .unwrap();
+        assert_eq!(lines, 401);
+    }
 
     #[test]
     fn regex_handles_unicode_lengths_anchors_and_split_lines() {
