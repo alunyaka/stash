@@ -2766,6 +2766,7 @@ fn file_page_rename_uses_name_without_extension_and_refreshes_library() {
 
 mod export;
 mod links;
+mod log_tools;
 mod search;
 mod sections;
 mod tag_overview;

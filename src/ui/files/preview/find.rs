@@ -43,6 +43,7 @@ fn field_id() -> Id {
 
 impl Preview {
     pub(crate) fn find(&mut self, ctx: &Context) {
+        self.lines.cancel_go_to(ctx);
         let field = self.find.get_or_insert_with(Find::default);
         let id = field_id();
         let mut state = text_edit::TextEditState::default();
@@ -55,7 +56,11 @@ impl Preview {
         ctx.request_repaint();
     }
 
-    pub(crate) fn close_find(&mut self, ctx: &Context) -> bool {
+    pub(crate) fn dismiss_controls(&mut self, ctx: &Context) -> bool {
+        self.lines.cancel_go_to(ctx) || self.close_find(ctx)
+    }
+
+    pub(super) fn close_find(&mut self, ctx: &Context) -> bool {
         if self.find.take().is_none() {
             return false;
         }

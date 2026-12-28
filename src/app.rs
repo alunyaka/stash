@@ -1429,7 +1429,7 @@ impl App {
                 .file_browser
                 .preview
                 .as_mut()
-                .is_some_and(|p| p.close_find(ctx))
+                .is_some_and(|p| p.dismiss_controls(ctx))
             {
                 self.file_browser.preview = None;
             }

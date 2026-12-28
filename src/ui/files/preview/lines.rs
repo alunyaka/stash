@@ -163,6 +163,15 @@ impl Index {
         }
     }
 
+    pub fn cancel_go_to(&mut self, ctx: &Context) -> bool {
+        if self.input.take().is_none() {
+            return false;
+        }
+        ctx.memory_mut(|m| m.surrender_focus(Id::new("go-to-file-line")));
+        ctx.request_repaint();
+        true
+    }
+
     pub fn go_to(&mut self, ui: &mut Ui, c: Palette) {
         if self.input.is_none() {
             let label = if self.marks.is_empty() {
@@ -196,22 +205,23 @@ impl Index {
             .response
             .on_hover_text("Закладки в файле");
         }
-        if ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::G)) {
-            self.input = Some(String::new());
-        }
-        if self.input.is_none()
-            && small_tool(ui, icon::HASH, "Перейти к строке  (Ctrl+G)", c.muted).clicked()
-        {
+        let open = ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::G))
+            || self.input.is_none()
+                && small_tool(ui, icon::HASH, "Перейти к строке  (Ctrl+G)", c.muted).clicked();
+        if open {
             self.input = Some(String::new());
         }
         if let Some(s) = &mut self.input {
             let r = ui.add(
                 TextEdit::singleline(s)
+                    // The bookmark menu and # button disappear on the next
+                    // frame. Keep keyboard focus despite that layout change.
+                    .id(Id::new("go-to-file-line"))
                     .hint_text("Строка")
                     .char_limit(16)
                     .desired_width(88.),
             );
-            if s.is_empty() && !r.lost_focus() {
+            if open {
                 r.request_focus();
             }
             let number = s.trim().parse::<usize>().ok().filter(|n| *n > 0);
@@ -227,14 +237,18 @@ impl Index {
         }
     }
 
-    pub fn status(&self, ui: &mut Ui, c: Palette) {
+    pub fn status(&self, ui: &mut Ui, c: Palette, size: u64) {
         if let Some(e) = self.mark_error.as_ref().or(self.error.as_ref()) {
             ui.label(small(e).color(c.red));
         } else if let Some(n) = self.request {
-            if self.worker.is_some() {
-                ui.label(small(format!("Ищем строку {n}…")).color(c.muted));
-            } else {
+            if self
+                .pages
+                .last()
+                .is_some_and(|page| page.end == size && page.last < n)
+            {
                 ui.label(small(format!("Строки {n} нет в файле")).color(c.red));
+            } else {
+                ui.label(small(format!("Ищем строку {n}…")).color(c.muted));
             }
         }
     }

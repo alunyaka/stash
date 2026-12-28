@@ -278,7 +278,7 @@ impl Preview {
             tools::buttons(ui, target);
             ui.add(Label::new(small(info).color(c.muted)).truncate());
         });
-        self.lines.status(ui, c);
+        self.lines.status(ui, c, file.size);
         ui.add_space(6.);
         if page.text.is_empty() {
             ui.label(RichText::new("Пустой файл").color(c.muted));
