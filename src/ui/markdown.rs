@@ -1,6 +1,7 @@
 //! Markdown preview. Only task checkboxes can request a change to the source.
 mod mark;
 pub(super) mod syntax;
+mod table;
 use super::{fonts, palette, Palette};
 use eframe::egui::{text::LayoutJob, *};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -10,7 +11,10 @@ use std::{borrow::Cow, ops::Range, sync::Arc};
 fn parse(body: &str) -> Parser<'_> {
     Parser::new_ext(
         body,
-        Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_WIKILINKS,
+        Options::ENABLE_TASKLISTS
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_WIKILINKS
+            | Options::ENABLE_TABLES,
     )
 }
 
@@ -132,6 +136,10 @@ fn summary(body: &str) -> (String, String) {
         match event {
             Event::Start(Tag::CodeBlock(_) | Tag::Link { .. }) => literal = true,
             Event::End(TagEnd::Link) => literal = false,
+            Event::End(TagEnd::TableCell) if !plain.ends_with(char::is_whitespace) => {
+                plain.push(' ')
+            }
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => plain.push('\n'),
             Event::End(TagEnd::CodeBlock) => {
                 literal = false;
                 plain.push('\n');
@@ -657,6 +665,7 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
         ..Block::default()
     };
     let mut hidden = 0..0;
+    let mut table = table::Table::default();
     for (mut event, mut span) in parse(body).into_offset_iter() {
         // Clip the task suffix in the event stream. Parsing the original
         // source keeps byte offsets valid for nested tasks, tags and links.
@@ -672,6 +681,22 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
         let depth = lists.len();
         let quote = quotes > 0;
         match event {
+            Event::Start(Tag::Table(columns)) => {
+                block.flush(ui, depth, quotes, &colors);
+                ui.add_space(Kind::Paragraph.gap(block.previous));
+                table = table::Table::new(columns);
+            }
+            Event::Start(Tag::TableHead) => {
+                block.strong += 1;
+                table.row();
+            }
+            Event::End(TagEnd::TableHead) => block.strong -= 1,
+            Event::Start(Tag::TableRow) => table.row(),
+            Event::End(TagEnd::TableCell) => table.cell(&mut block),
+            Event::End(TagEnd::Table) => {
+                std::mem::take(&mut table).show(ui, &colors);
+                block.previous = Some(Kind::Paragraph);
+            }
             Event::Start(Tag::List(start)) => {
                 block.flush(ui, depth, quotes, &colors);
                 lists.push(start);
@@ -882,6 +907,68 @@ mod tests {
                 if parts.iter().filter(|p| matches!(p, Shape::Rect(r) if r.fill == fill)).count() == 2)));
             assert!(text.job.sections.last().unwrap().format.underline.width > 0.);
         }
+    }
+
+    #[test]
+    fn wide_tables_do_not_expand_the_reading_column() {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.scope(|ui| {
+                    ui.set_width(245.);
+                    render(
+                        ui,
+                        "| А | Б | В | Г | Д |\n|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 |",
+                        &[],
+                    );
+                    assert!(ui.min_rect().width() <= 246., "{:?}", ui.min_rect());
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn tables_keep_cells_selectable_and_formatted_and_summarize_by_row() {
+        let body = concat!(
+            "| Язык | Статус | Сайт |\n",
+            "| :--- | :----: | ---: |\n",
+            "| `Rust` | ==готово== | [ссылка](https://example.org) |\n",
+            "| А | | Б |\n\n",
+            "После таблицы",
+        );
+        assert_eq!(
+            summary(body),
+            (
+                "Язык Статус Сайт".into(),
+                "Rust готово ссылка А Б После таблицы".into()
+            )
+        );
+        let output = paint(body, "paper");
+        let style = |label| &galley(&output, label).job.sections[0].format;
+        assert_eq!(style("Язык").font_id, crate::ui::bold_font(16.));
+        assert_eq!(style("Rust").font_id.family, FontFamily::Monospace);
+        assert!(style("ссылка").underline.width > 0.);
+        assert_eq!(
+            style("После таблицы").font_id.family,
+            FontFamily::Proportional
+        );
+        galley(&output, "готово");
+        galley(&output, "Б");
+        let pos = |text| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(label) if label.galley.text() == text => Some(label.pos),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(pos("Язык").x, pos("Rust").x);
+        assert!(pos("готово").x > pos("Rust").x);
+        assert!(pos("ссылка").x > pos("готово").x);
+        assert!(pos("После таблицы").y > pos("Б").y);
     }
 
     #[test]
