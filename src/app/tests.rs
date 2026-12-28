@@ -1273,18 +1273,23 @@ fn click_with(s: &mut Session, pos: egui::Pos2, button: egui::PointerButton, mod
     s.frame(RawInput::default());
 }
 
-fn click_label(s: &mut Session, label: &str) {
-    let output = s.frame(RawInput::default());
-    let pos = output
+fn label_pos(s: &mut Session, label: &str, min_x: f32) -> egui::Pos2 {
+    s.frame(RawInput::default())
         .shapes
         .iter()
         .find_map(|item| match &item.shape {
-            egui::Shape::Text(text) if text.galley.text().ends_with(label) => {
+            egui::Shape::Text(text)
+                if text.pos.x >= min_x && text.galley.text().ends_with(label) =>
+            {
                 Some(text.pos + text.galley.size() * 0.5)
             }
             _ => None,
         })
-        .unwrap_or_else(|| panic!("Missing button {label}"));
+        .unwrap_or_else(|| panic!("Missing button {label}"))
+}
+
+fn click_label(s: &mut Session, label: &str) {
+    let pos = label_pos(s, label, 0.);
     click(s, pos, egui::PointerButton::Primary);
 }
 
@@ -2462,29 +2467,184 @@ fn title_input_edits_searches_and_copies_only_the_original_snippet() {
     assert!(s.app.rows[0].snippet_title.is_empty());
 }
 
-#[test]
-fn file_page_rename_uses_name_without_extension_and_refreshes_library() {
-    let mut s = Session::new();
-    let log = s.dir.path().join("тестовый.LOG");
-    std::fs::write(&log, "server started").unwrap();
+fn open_file_library(s: &mut Session, files: Vec<Incoming>) -> i64 {
     let id = s
         .app
         .db
         .lock()
         .unwrap()
         .insert(&Draft {
-            body: "Отчёт по сайту".into(),
-            files: vec![Incoming::Png(vec![0]), Incoming::File(log.clone())],
+            body: "Вложения".into(),
+            files,
             ..Default::default()
         })
         .unwrap();
     s.app.changed();
-    finish_sidebar_animation(&mut s);
-    click_label(&mut s, "Файлы");
+    s.frame(RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1110., 690.),
+        )),
+        ..Default::default()
+    });
+    finish_sidebar_animation(s);
+    click_label(s, "Файлы");
     assert!(s.app.page == Page::Files);
+    id
+}
+
+fn painted_text(s: &mut Session, line: &str) -> Option<egui::epaint::TextShape> {
+    s.frame(RawInput::default())
+        .shapes
+        .into_iter()
+        .find_map(|item| match item.shape {
+            egui::Shape::Text(text) if text.galley.text().contains(line) => Some(text),
+            _ => None,
+        })
+}
+
+fn wait_for_file_text(s: &mut Session, line: &str) -> egui::epaint::TextShape {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(s.app.page == Page::Files);
+        if let Some(text) = painted_text(s, line) {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "Missing file text: {line}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn open_highlighted_file(s: &mut Session, id: i64, index: usize, line: &str) {
+    let row = ("file-row", id, index);
+    let pos = widget_pos(s, row);
+    click(s, pos, egui::PointerButton::Primary);
+    let text = wait_for_file_text(s, line);
+    let row = s.ctx.read_response(egui::Id::new(row)).unwrap();
+    assert!(text.pos.x > row.rect.right());
+    assert!(text
+        .galley
+        .job
+        .sections
+        .windows(2)
+        .any(|w| w[0].format.color != w[1].format.color));
+}
+
+#[test]
+fn file_preview_handles_plain_empty_and_binary_attachments_in_place() {
+    let mut s = Session::new();
+    let mut files = Vec::new();
+    for (name, bytes) in [
+        ("README", "Текст без расширения"),
+        ("empty.txt", ""),
+        ("binary.py", "binary-data\0hidden"),
+    ] {
+        let path = s.dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        files.push(Incoming::File(path));
+    }
+    let id = open_file_library(&mut s, files);
+    for (position, expected) in [
+        "Текст без расширения",
+        "Пустой файл",
+        "Двоичный файл или неподдерживаемая кодировка",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pos = widget_pos(&s, ("file-row", id, position));
+        click(&mut s, pos, egui::PointerButton::Primary);
+        wait_for_file_text(&mut s, expected);
+    }
+    assert!(painted_text(&mut s, "binary-data").is_none());
+    assert!(painted_text(&mut s, "Текст без расширения").is_none());
+}
+
+#[test]
+fn file_preview_navigates_a_large_log_and_closes_from_the_toolbar() {
+    use egui_phosphor::regular as icon;
+    let mut s = Session::new();
+    let path = s.dir.path().join("archive.log");
+    let filler = "0123456789abcdef\n".repeat(3200);
+    std::fs::write(
+        &path,
+        format!("INFO start\n{filler}WARN idle\n{filler}ERROR end"),
+    )
+    .unwrap();
+    let id = open_file_library(&mut s, vec![Incoming::File(path)]);
+    open_highlighted_file(&mut s, id, 0, "INFO start");
+    for (button, line) in [
+        (icon::CARET_RIGHT, "WARN idle"),
+        (icon::CARET_LEFT, "INFO start"),
+        (icon::CARET_DOUBLE_RIGHT, "ERROR end"),
+        (icon::CARET_DOUBLE_LEFT, "INFO start"),
+    ] {
+        // The sidebar also contains a right-pointing caret.
+        let row = widget_pos(&s, ("file-row", id, 0usize));
+        let pos = label_pos(&mut s, button, row.x);
+        click(&mut s, pos, egui::PointerButton::Primary);
+        wait_for_file_text(&mut s, line);
+    }
+    click_label(&mut s, icon::X);
+    assert!(s.app.page == Page::Files);
+    assert!(painted_text(&mut s, "INFO start").is_none());
+}
+
+#[test]
+fn file_preview_switches_attachments_copies_saved_code_and_closes_in_place() {
+    let mut s = Session::new();
+    let script = s.dir.path().join("example.py");
+    let log = s.dir.path().join("service.log");
+    let photo = s.dir.path().join("image.bmp");
+    let code = "def greet():\r\n    return 'Привет'\r\n";
+    std::fs::write(&script, code).unwrap();
+    std::fs::write(&log, "ERROR Сервис недоступен").unwrap();
+    image::RgbImage::new(20, 30).save(&photo).unwrap();
+    let id = open_file_library(
+        &mut s,
+        vec![
+            Incoming::File(script.clone()),
+            Incoming::File(log),
+            Incoming::File(photo),
+        ],
+    );
+    std::fs::write(script, "changed after import").unwrap();
+    open_highlighted_file(&mut s, id, 0, "def greet():");
+    let copy = label_pos(&mut s, egui_phosphor::regular::COPY, 0.);
+    press_at(&mut s, copy);
+    let output = s.event(primary_button(copy, false));
+    assert!(output
+        .platform_output
+        .commands
+        .contains(&egui::OutputCommand::CopyText(code.into())));
+    open_highlighted_file(&mut s, id, 1, "ERROR Сервис недоступен");
+    assert!(painted_text(&mut s, "def greet():").is_none());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.page == Page::Files);
+    assert!(painted_text(&mut s, "ERROR Сервис недоступен").is_none());
+    let image = widget_pos(&s, ("file-row", id, 2usize));
+    click(&mut s, image, egui::PointerButton::Primary);
+    assert!(s.app.viewer.is_some());
+    assert_eq!(s.app.rows[0].body, "Вложения");
+    assert_eq!(
+        std::fs::read_to_string(&s.app.rows[0].files[0].path).unwrap(),
+        code
+    );
+}
+
+#[test]
+fn file_page_rename_uses_name_without_extension_and_refreshes_library() {
+    let mut s = Session::new();
+    let log = s.dir.path().join("тестовый.LOG");
+    std::fs::write(&log, "INFO server started").unwrap();
+    let id = open_file_library(
+        &mut s,
+        vec![Incoming::Png(vec![0]), Incoming::File(log.clone())],
+    );
     assert_eq!(s.app.catalog.files, 2);
     click_label(&mut s, "LOG  1");
     assert_eq!(s.app.file_browser.items.len(), 1);
+    open_highlighted_file(&mut s, id, 1, "INFO server started");
     let row = widget_pos(&s, ("file-row", id, 1usize));
     click(&mut s, row, egui::PointerButton::Secondary);
     click_label(&mut s, "Переименовать");
@@ -2503,16 +2663,20 @@ fn file_page_rename_uses_name_without_extension_and_refreshes_library() {
     assert!(s.app.confirm.is_none());
     assert_eq!(s.app.file_browser.items[0].file.name, "сводка.LOG");
     assert_eq!(s.app.rows[0].files[1].name, "сводка.LOG");
-    assert_eq!(std::fs::read_to_string(log).unwrap(), "server started");
+    assert_eq!(std::fs::read_to_string(log).unwrap(), "INFO server started");
+    assert!(painted_text(&mut s, "INFO server started").is_some());
     assert_eq!(s.app.catalog.images, 1);
     s.key(CTRL, Key::F);
     s.event(Event::Text("тестовый".into()));
     assert!(s.app.file_browser.items.is_empty());
+    assert!(painted_text(&mut s, "INFO server started").is_none());
     s.key(CTRL, Key::A);
     s.event(Event::Text("сводка".into()));
     assert_eq!(s.app.file_browser.items.len(), 1);
+    open_highlighted_file(&mut s, id, 1, "INFO server started");
     let row = widget_pos(&s, ("file-row", id, 1usize));
-    click(&mut s, row, egui::PointerButton::Primary);
+    click(&mut s, row, egui::PointerButton::Secondary);
+    click_label(&mut s, "Открыть запись");
     assert!(s.app.page == Page::Detail);
     assert_eq!(s.app.rows[s.app.selected].id, id);
 }

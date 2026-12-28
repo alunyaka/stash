@@ -1144,6 +1144,8 @@ impl App {
             self.edit_tags = false;
         } else if self.selection.is_some() {
             self.end_selection();
+        } else if self.page == Page::Files && self.file_browser.preview.take().is_some() {
+            ctx.request_repaint();
         } else if self.page != Page::List {
             self.navigate(Page::List);
         } else if self.tray {

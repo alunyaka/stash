@@ -1,6 +1,9 @@
 //! Attachment browser. A single note can contribute several independently named files.
+mod preview;
+
 use super::*;
 use crate::store::GalleryItem;
+use preview::Preview;
 
 const PAGE: usize = 100;
 
@@ -13,6 +16,9 @@ pub(crate) struct Files {
     pub dirty: bool,
     pub limit: usize,
     pub more: bool,
+    pub(crate) preview: Option<Preview>,
+    list_width: Option<f32>,
+    wrap: bool,
 }
 
 impl Default for Files {
@@ -26,6 +32,9 @@ impl Default for Files {
             dirty: true,
             limit: PAGE,
             more: false,
+            preview: None,
+            list_width: None,
+            wrap: true,
         }
     }
 }
@@ -52,6 +61,19 @@ impl Files {
         )?;
         self.more = self.items.len() > self.limit;
         self.items.truncate(self.limit);
+        // The internal path stays stable across display-name edits. Resolve it
+        // only on a query refresh, never scan the whole library on a repaint.
+        if let Some(preview) = &mut self.preview {
+            if let Some(index) = self
+                .items
+                .iter()
+                .position(|item| item.file.path == preview.path)
+            {
+                preview.index = index;
+            } else {
+                self.preview = None;
+            }
+        }
         Ok(())
     }
 
@@ -194,6 +216,7 @@ enum Action {
     Parent,
     Reveal,
     Image,
+    Preview,
     #[cfg(windows)]
     Save,
 }
@@ -208,6 +231,10 @@ impl Action {
             }
             Self::Parent => app.open_parent_note(item.entry_id, app.file_browser.archive),
             Self::Image => app.viewer = Some(Viewer::new(ctx, vec![item.clone()].into(), 0, false)),
+            Self::Preview => {
+                app.file_browser.preview = Some(Preview::open(ctx, index, &item.file));
+                ctx.request_repaint();
+            }
             Self::Reveal => {
                 if let Err(err) = attachment::reveal(&item.file.path) {
                     app.error(err);
@@ -260,14 +287,25 @@ fn row(
     ui: &mut Ui,
     item: &GalleryItem,
     thumbs: &mut Thumbnails,
+    selected: bool,
     c: Palette,
 ) -> (Response, Option<Action>) {
     let mut action = None;
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
     let file = &item.file;
     let image = crate::store::is_image(&file.name);
+    let format = crate::store::file_format(&file.name);
+    // Keep the shortcut to the parent even in the narrowest column. The
+    // context menu always has all the actions.
+    let actions = if area.width() < 268. {
+        &ACTIONS[1..2]
+    } else if area.width() < 480. {
+        &ACTIONS[..2]
+    } else {
+        ACTIONS
+    };
     let buttons = Rect::from_min_max(
-        pos2(area.right() - 36. * ACTIONS.len() as f32 - 8., area.top()),
+        pos2(area.right() - 36. * actions.len() as f32 - 8., area.top()),
         area.right_bottom() - vec2(8., 0.),
     );
     let id = Id::new(("file-row", item.entry_id, item.position));
@@ -275,7 +313,13 @@ fn row(
     let response = ui.interact(body, id, attachment::file_sense());
     attachment::drag(&response, file);
     if response.clicked() {
-        action = Some(if image { Action::Image } else { Action::Parent });
+        action = Some(if image {
+            Action::Image
+        } else if preview::is_binary_format(&format) {
+            Action::Parent
+        } else {
+            Action::Preview
+        });
     }
     let hover = hover_amount(
         ui,
@@ -286,10 +330,13 @@ fn row(
     p.rect_filled(
         area.shrink2(vec2(0., 2.)),
         10,
-        theme::mix(c.panel, c.hover, (100. * hover) as u32),
+        if selected {
+            c.selected
+        } else {
+            theme::mix(c.panel, c.hover, (100. * hover) as u32)
+        },
     );
     let badge = Rect::from_center_size(area.left_center() + vec2(30., 0.), Vec2::splat(40.));
-    let format = crate::store::file_format(&file.name);
     if image {
         list::thumbnail(ui, badge, thumbs.texture(ui.ctx(), &file.path), c);
     } else {
@@ -311,14 +358,17 @@ fn row(
     } else {
         &format
     };
-    let mut meta = format!(
-        "{}   ·   {}   ·   {}",
-        kind,
-        attachment::size(file.size),
-        list::date(item.created_at)
-    );
-    if !item.title.is_empty() {
-        meta.push_str(&format!("     {}  {}", icon::NOTE, item.title));
+    let size = attachment::size(file.size);
+    let mut meta = if line.width() < 122. || (format.is_empty() && line.width() < 192.) {
+        size
+    } else {
+        format!("{kind}   ·   {size}")
+    };
+    if line.width() >= 260. {
+        meta.push_str(&format!("   ·   {}", list::date(item.created_at)));
+        if !item.title.is_empty() {
+            meta.push_str(&format!("     {}  {}", icon::NOTE, item.title));
+        }
     }
     list::line(
         p,
@@ -347,7 +397,7 @@ fn row(
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.;
-            for &(choice, glyph, label) in ACTIONS {
+            for &(choice, glyph, label) in actions {
                 if tool(ui, glyph, label, c.muted).clicked() {
                     action = Some(choice);
                 }
@@ -397,6 +447,7 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                 if let Err(err) = result {
                     files.formats.clear();
                     files.items.clear();
+                    files.preview = None;
                     files.more = false;
                     app.error(err);
                     return;
@@ -410,6 +461,7 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                 let result = files.refresh_items(&app.db.lock().unwrap());
                 if let Err(err) = result {
                     files.items.clear();
+                    files.preview = None;
                     files.more = false;
                     app.error(err);
                     return;
@@ -419,20 +471,33 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                 files.empty(ui, c);
                 return;
             }
+            let mut bounds = ui.available_rect_before_wrap();
+            if let Some(preview) = &mut files.preview {
+                let mut pane = preview::split(ui, &mut bounds, &mut files.list_width, c);
+                let file = &files.items[preview.index].file;
+                if preview.show(&mut pane, file, &mut files.wrap, c) {
+                    files.preview = None;
+                    ctx.request_repaint();
+                }
+            }
+            let mut list = ui.new_child(UiBuilder::new().id_salt("files-list").max_rect(bounds));
+            list.shrink_clip_rect(bounds);
             let mut area = ScrollArea::vertical()
                 .id_salt("file-library")
                 .auto_shrink([false, false]);
             if reset {
                 area = area.vertical_scroll_offset(0.);
             }
-            ui.spacing_mut().item_spacing.y = 0.;
-            area.show_rows(ui, HEIGHT, files.items.len(), |ui, range| {
+            list.spacing_mut().item_spacing.y = 0.;
+            area.show_rows(&mut list, HEIGHT, files.items.len(), |ui, range| {
                 if range.end == files.items.len() && files.more {
                     files.limit += PAGE;
                     ctx.request_repaint();
                 }
                 for i in range {
-                    let (response, mut selected) = row(ui, &files.items[i], &mut app.thumbnails, c);
+                    let item = &files.items[i];
+                    let current = files.preview.as_ref().is_some_and(|p| p.index == i);
+                    let (response, mut selected) = row(ui, item, &mut app.thumbnails, current, c);
                     if response.secondary_clicked()
                         || app.note_menu.as_ref().is_some_and(|m| m.id == response.id)
                     {
@@ -552,7 +617,7 @@ mod tests {
                                 created_at: 0,
                                 title: "Запись".to_owned(),
                             };
-                            let (r, choice) = row(ui, &item, &mut thumbs, palette(ctx));
+                            let (r, choice) = row(ui, &item, &mut thumbs, false, palette(ctx));
                             if let Some(rect) = prev {
                                 assert_eq!(r.rect.top() - rect.top(), HEIGHT);
                             }

@@ -1,0 +1,274 @@
+//! Read-only view of one saved attachment. Each request owns its result slot,
+//! so closing the pane or switching files also discards any late reply.
+use super::*;
+use crate::store::{read_text_page, Attachment, TextPage, TextRequest};
+use eframe::egui::text::LayoutJob;
+use markdown::syntax;
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+
+// Preserve the existing click-through for common binary formats. Other files
+// (including extensionless logs) are checked by the reader before display.
+pub(super) fn is_binary_format(ext: &str) -> bool {
+    const BINARY: &[&str] = &[
+        "PDF", "ZIP", "RAR", "7Z", "GZ", "TAR", "XZ", "BZ2", "DOC", "DOCX", "PPT", "PPTX", "XLS",
+        "XLSX", "ODT", "ODS", "MP3", "FLAC", "WAV", "OGG", "MP4", "AVI", "MOV", "MKV", "WEBM",
+        "EXE", "DLL", "MSI", "DB", "SQLITE", "SQLITE3", "PYC",
+    ];
+    BINARY.contains(&ext)
+}
+
+pub(super) fn split(ui: &mut Ui, list: &mut Rect, width: &mut Option<f32>, c: Palette) -> Ui {
+    let max = (list.width() - 312.).max(200.);
+    let w = width
+        .unwrap_or_else(|| (list.width() * 0.36).min(380.))
+        .clamp(200., max);
+    let mut right = *list;
+    list.set_width(w);
+    right.min.x = list.right() + 22.;
+    let x = list.right() + 11.;
+    let handle = Rect::from_center_size(pos2(x, list.center().y), vec2(12., list.height()));
+    let response = ui
+        .interact(
+            handle,
+            ui.id().with("preview-divider"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(CursorIcon::ResizeHorizontal);
+    if response.dragged() {
+        *width = Some((w + response.drag_delta().x).clamp(200., max));
+    } else if response.double_clicked() {
+        *width = None;
+        ui.ctx().request_repaint();
+    }
+    let color = if response.hovered() || response.dragged() {
+        c.accent
+    } else {
+        c.line
+    };
+    ui.painter()
+        .vline(x, list.y_range(), Stroke::new(1_f32, color));
+    let mut pane = ui.new_child(UiBuilder::new().id_salt("file-preview").max_rect(right));
+    pane.shrink_clip_rect(right);
+    pane
+}
+
+struct RenderedPage {
+    colors: Palette,
+    font: FontId,
+    language: &'static str,
+    job: LayoutJob,
+}
+
+#[derive(Default)]
+pub(crate) struct Preview {
+    pub(super) path: PathBuf,
+    pub(super) index: usize,
+    result: Arc<OnceLock<Result<TextPage, String>>>,
+    layout: Option<RenderedPage>,
+    reset_scroll: Option<Align>,
+    copied: Option<Instant>,
+}
+
+impl Preview {
+    pub(super) fn open(ctx: &Context, index: usize, file: &Attachment) -> Self {
+        let mut preview = Self {
+            path: file.path.clone(),
+            index,
+            ..Default::default()
+        };
+        preview.load(ctx, file, TextRequest::First);
+        preview
+    }
+
+    fn load(&mut self, ctx: &Context, file: &Attachment, request: TextRequest) {
+        self.layout = None;
+        self.copied = None;
+        self.reset_scroll = Some(if matches!(request, TextRequest::Last) {
+            Align::BOTTOM
+        } else {
+            Align::TOP
+        });
+        self.result = Arc::default();
+        let result = self.result.clone();
+        let file = file.clone();
+        let ctx = ctx.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("stash-preview".into())
+            .spawn(move || {
+                let _ = result.set(read_text_page(&file, request).map_err(|err| err.to_string()));
+                ctx.request_repaint();
+            })
+        {
+            let _ = self.result.set(Err(err.to_string()));
+        }
+    }
+
+    // Returns true when the user closes the preview.
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        file: &Attachment,
+        wrap: &mut bool,
+        c: Palette,
+    ) -> bool {
+        let page = self.result.get().and_then(|r| r.as_ref().ok());
+        let mut close = false;
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 32.),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 3.;
+                close = tool(ui, icon::X, "Закрыть просмотр  (Esc)", c.muted).clicked();
+                if let Some(page) = page.filter(|p| !p.text.is_empty()) {
+                    let copied = self
+                        .copied
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(1200));
+                    let hint = if page.start == 0 && page.end == file.size {
+                        "Скопировать текст"
+                    } else {
+                        "Скопировать текст этой страницы"
+                    };
+                    if tool(
+                        ui,
+                        if copied { icon::CHECK } else { icon::COPY },
+                        hint,
+                        c.muted,
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().copy_text(page.text.clone());
+                        self.copied = Some(Instant::now());
+                        ui.ctx().request_repaint_after(Duration::from_millis(1200));
+                    }
+                    let hint = if *wrap {
+                        "Отключить перенос строк"
+                    } else {
+                        "Включить перенос строк"
+                    };
+                    if tool(
+                        ui,
+                        icon::ARROW_BEND_DOWN_LEFT,
+                        hint,
+                        if *wrap { c.accent } else { c.muted },
+                    )
+                    .clicked()
+                    {
+                        *wrap = !*wrap;
+                    }
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(bold(&file.name, 17.).color(c.ink)).truncate())
+                        .on_hover_text(&file.name);
+                });
+            },
+        );
+        if close {
+            return true;
+        }
+        let Some(page) = page else {
+            ui.add_space(14.);
+            if let Some(Err(err)) = self.result.get() {
+                ui.colored_label(c.muted, err);
+            } else {
+                ui.spinner();
+            }
+            return false;
+        };
+
+        let font = fonts::code(ui.ctx(), 14.);
+        let language = syntax::file_language(&file.name, &page.text);
+        let info = format!(
+            "{language}   ·   {}   ·   {}",
+            page.encoding,
+            attachment::size(file.size)
+        );
+        ui.label(small(info).color(c.muted));
+        ui.add_space(6.);
+        if page.text.is_empty() {
+            ui.label(RichText::new("Пустой файл").color(c.muted));
+            return false;
+        }
+        if page.start > 0 || page.end < file.size {
+            if let Some(request) = navigation(ui, page, file.size, c) {
+                self.load(ui.ctx(), file, request);
+                ui.ctx().request_repaint();
+                return false;
+            }
+        }
+
+        if self.layout.as_ref().is_some_and(|cached| {
+            cached.colors != c || cached.font != font || cached.language != language
+        }) {
+            self.layout = None;
+        }
+        let rendered = self.layout.get_or_insert_with(|| {
+            // Only the display copy needs normalised newlines.
+            let text = page.text.replace("\r\n", "\n").replace('\r', "\n");
+            let job = syntax::highlight_file(language, &text, &c, font.clone());
+            RenderedPage {
+                colors: c,
+                font,
+                language,
+                job,
+            }
+        });
+        let mut scroll = if *wrap {
+            ScrollArea::vertical()
+        } else {
+            ScrollArea::both()
+        }
+        .auto_shrink([false, false]);
+        let align = self.reset_scroll.take();
+        if align.is_some() {
+            scroll = scroll.scroll_offset(Vec2::ZERO).animated(false);
+        }
+        let bounds = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(bounds, 9, c.pale);
+        let inner = bounds.shrink(12.);
+        let mut body = ui.new_child(UiBuilder::new().id_salt("contents").max_rect(inner));
+        body.shrink_clip_rect(inner);
+        scroll.show(&mut body, |ui| {
+            let text = Label::new(rendered.job.clone()).selectable(true);
+            let response = ui.add(if *wrap { text.wrap() } else { text.extend() });
+            if align == Some(Align::BOTTOM) {
+                let end = Rect::from_min_size(response.rect.left_bottom(), Vec2::ZERO);
+                ui.scroll_to_rect(end, Some(Align::BOTTOM));
+            }
+        });
+        false
+    }
+}
+
+fn navigation(ui: &mut Ui, page: &TextPage, size: u64, c: Palette) -> Option<TextRequest> {
+    let mut request = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.;
+        ui.add_enabled_ui(page.start > 0, |ui| {
+            if small_tool(ui, icon::CARET_DOUBLE_LEFT, "В начало файла", c.muted).clicked()
+            {
+                request = Some(TextRequest::First);
+            }
+            if small_tool(ui, icon::CARET_LEFT, "Предыдущая страница", c.muted).clicked()
+            {
+                request = Some(TextRequest::Previous(page.start));
+            }
+        });
+        ui.label(small(format!("{} / {}", page.number(), TextPage::count(size))).color(c.ink));
+        ui.add_enabled_ui(page.end < size, |ui| {
+            if small_tool(ui, icon::CARET_RIGHT, "Следующая страница", c.muted).clicked()
+            {
+                request = Some(TextRequest::Next(page.end));
+            }
+            if small_tool(ui, icon::CARET_DOUBLE_RIGHT, "В конец файла", c.muted).clicked()
+            {
+                request = Some(TextRequest::Last);
+            }
+        });
+    });
+    ui.add_space(4.);
+    request
+}

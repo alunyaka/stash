@@ -1,12 +1,16 @@
-//! Small, bounded lexer for Markdown code blocks. Offsets always refer to
+//! Small, bounded lexer for Markdown code blocks and file previews. Offsets refer to
 //! the original UTF-8 string so selection and clipboard data remain verbatim.
 use super::{Color32, FontId, LayoutJob, Palette, TextFormat};
 use crate::ui::theme::mix;
 
+mod log;
 mod yara;
 
 const MAX_BYTES: usize = 64 * 1024;
 const MAX_SECTIONS: usize = 4096;
+// A bounded file page may expand when decoded from a Windows code page.
+const FILE_BYTES: usize = 192 * 1024;
+const FILE_SECTIONS: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Language {
@@ -23,6 +27,7 @@ enum Language {
     Java,
     Go,
     Yara,
+    Log,
 }
 
 impl Language {
@@ -42,6 +47,7 @@ impl Language {
             "java" => Self::Java,
             "go" | "golang" => Self::Go,
             "yar" | "yara" => Self::Yara,
+            "log" => Self::Log,
             _ => return None,
         })
     }
@@ -74,6 +80,7 @@ impl Language {
             }
             Self::Json => "true false null",
             Self::Yara => yara::KEYWORDS,
+            Self::Log => return false,
             Self::Shell => {
                 "case do done echo elif else esac exit export fi for function if in \
                             local printf return set then until while"
@@ -124,6 +131,47 @@ impl Language {
     }
 }
 
+/// The display name retains compound extensions such as service.log.1.
+pub(in crate::ui) fn file_language(name: &str, text: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let (stem, ext) = lower.rsplit_once('.').unwrap_or((&lower, ""));
+    if lower == "syslog"
+        || (stem.ends_with(".log") && ext.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return "Log";
+    }
+    let language = match ext {
+        "pyw" | "pyi" => Some(Language::Python),
+        "mjs" | "cjs" | "mts" | "cts" => Some(Language::Script),
+        "jsonl" | "ndjson" | "jsonc" => Some(Language::Json),
+        "psd1" => Some(Language::PowerShell),
+        _ => Language::parse(ext),
+    };
+    match language {
+        Some(Language::Python) => "Python",
+        Some(Language::Rust) => "Rust",
+        Some(Language::Script) if matches!(ext, "ts" | "tsx" | "mts" | "cts" | "typescript") => {
+            "TypeScript"
+        }
+        Some(Language::Script) => "JavaScript",
+        Some(Language::Sql) => "SQL",
+        Some(Language::Json) => "JSON",
+        Some(Language::Shell) => "Bash",
+        Some(Language::PowerShell) => "PowerShell",
+        Some(Language::C) => "C",
+        Some(Language::Cpp) => "C++",
+        Some(Language::CSharp) => "C#",
+        Some(Language::Java) => "Java",
+        Some(Language::Go) => "Go",
+        Some(Language::Yara) => "YARA",
+        Some(Language::Log) => "Log",
+        None => match detect(text) {
+            "Код" => "Текст",
+            guess => guess,
+        },
+    }
+}
+
 // Explicit labels, even "text" or a language we do not know, always take
 // precedence. Inspect only a small prefix of unlabeled code, never note prose.
 pub(in crate::ui) fn label<'a>(name: &'a str, code: &str) -> &'a str {
@@ -133,6 +181,10 @@ pub(in crate::ui) fn label<'a>(name: &'a str, code: &str) -> &'a str {
     if code.len() > MAX_BYTES {
         return "Код";
     }
+    detect(code)
+}
+
+fn detect(code: &str) -> &'static str {
     let prefix = code[..code.floor_char_boundary(2048)].trim_start();
     let mut lines = prefix
         .lines()
@@ -313,6 +365,7 @@ struct CodeColors {
     number: Color32,
     callable: Color32,
     string: Color32,
+    error: Color32,
 }
 
 impl CodeColors {
@@ -335,6 +388,7 @@ impl CodeColors {
             number: mix(p.gold, p.ink, if p.dark { 12 } else { 40 }),
             callable,
             string,
+            error: p.red,
         }
     }
 }
@@ -431,6 +485,26 @@ pub(in crate::ui) fn highlight(
     colors: &Palette,
     font: FontId,
 ) -> LayoutJob {
+    layout(name, code, colors, font, MAX_BYTES, MAX_SECTIONS)
+}
+
+pub(in crate::ui) fn highlight_file(
+    language: &str,
+    code: &str,
+    colors: &Palette,
+    font: FontId,
+) -> LayoutJob {
+    layout(language, code, colors, font, FILE_BYTES, FILE_SECTIONS)
+}
+
+fn layout(
+    name: &str,
+    code: &str,
+    colors: &Palette,
+    font: FontId,
+    max_bytes: usize,
+    max_sections: usize,
+) -> LayoutJob {
     let format = |color| TextFormat {
         font_id: font.clone(),
         line_height: Some(font.size * 1.5),
@@ -439,15 +513,15 @@ pub(in crate::ui) fn highlight(
     };
     let mut job = LayoutJob::default();
     let mut plain = 0;
-    if let Some(lang) = Language::parse(name).filter(|_| code.len() <= MAX_BYTES) {
+    if let Some(lang) = Language::parse(name).filter(|_| code.len() <= max_bytes) {
         let palette = CodeColors::new(colors);
         let mut i = 0;
         let mut yara = yara::State::default();
-        while i < code.len() && job.sections.len() + 2 < MAX_SECTIONS {
-            let (len, color) = if lang == Language::Yara {
-                yara.next(&code[i..], &palette)
-            } else {
-                token(&code[i..], lang, &palette)
+        while i < code.len() && job.sections.len() + 2 < max_sections {
+            let (len, color) = match lang {
+                Language::Yara => yara.next(&code[i..], &palette),
+                Language::Log => log::token(&code[i..], &palette),
+                _ => token(&code[i..], lang, &palette),
             };
             if color != colors.ink {
                 if plain < i {
@@ -468,6 +542,49 @@ pub(in crate::ui) fn highlight(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filename_takes_precedence_and_language_labels_round_trip() {
+        for (file, language) in [
+            ("модуль.PY", "Python"),
+            ("api.pyi", "Python"),
+            ("security.YAR", "YARA"),
+            ("service.LOG", "Log"),
+            ("service.log.1", "Log"),
+            ("syslog", "Log"),
+            ("app.jsonl", "JSON"),
+            ("app.mjs", "JavaScript"),
+            ("client.tsx", "TypeScript"),
+            ("script.psm1", "PowerShell"),
+            ("source.hpp", "C++"),
+            ("source.cs", "C#"),
+            ("db.sql", "SQL"),
+            ("main.rs", "Rust"),
+            ("runner.sh", "Bash"),
+        ] {
+            assert_eq!(file_language(file, "package main"), language);
+            assert!(Language::parse(language).is_some(), "{language}");
+        }
+        assert_eq!(file_language("tool", "#!/usr/bin/env python3"), "Python");
+        assert_eq!(file_language("notes.txt", "Просто текст"), "Текст");
+    }
+
+    #[test]
+    fn decoded_file_pages_have_separate_highlighting_limits() {
+        let c = crate::ui::by_id("dark").colors(None);
+        let preview = |s: &str| highlight_file("Log", s, &c, FontId::monospace(14.));
+        let page = format!("INFO {}", "я".repeat(MAX_BYTES));
+        assert_eq!(preview(&page).sections.len(), 2);
+        let dense = "WARN ".repeat(FILE_SECTIONS);
+        let job = preview(&dense);
+        assert!(job.sections.len() <= FILE_SECTIONS);
+        assert_eq!(job.text, dense);
+        let oversized = "ERROR ".repeat(FILE_BYTES / 6 + 1);
+        let job = preview(&oversized);
+        assert_eq!(job.sections.len(), 1);
+        assert_eq!(job.text, oversized);
+        assert_eq!(job.sections[0].format.color, c.ink);
+    }
 
     #[test]
     fn recognized_languages_preserve_the_entire_source() {
