@@ -36,7 +36,15 @@ impl Drop for Handle {
 
 fn ok(status: i32) -> Result<()> {
     if status == 0 {
-        return Err(io::Error::last_os_error().into());
+        let err = io::Error::last_os_error();
+        let code = err.raw_os_error().unwrap_or_default() as u32;
+        match code {
+            ERROR_WINHTTP_TIMEOUT | ERROR_WINHTTP_NAME_NOT_RESOLVED | ERROR_WINHTTP_CANNOT_CONNECT =>
+                bail!("Проверьте соединение и настройки прокси Windows. Код WinHTTP {code}."),
+            ERROR_WINHTTP_SECURE_FAILURE | ERROR_WINHTTP_SECURE_FAILURE_PROXY =>
+                bail!("Не удалось подтвердить безопасность соединения. Проверьте дату и время Windows. Код WinHTTP {code}."),
+            _=>return Err(err.into()),
+        }
     }
     Ok(())
 }
