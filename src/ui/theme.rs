@@ -1,5 +1,5 @@
-//! PES Notes palette IDs, colours and blend ratios. Stash keeps its original
-//! white reader and charcoal sidebar as a separate choice for existing users.
+//! Stash, PES Notes and the additional collection share the same visual roles.
+//! A saved ID always identifies a single palette, even across namesakes.
 use eframe::egui::{viewport::SystemTheme, *};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,9 +151,57 @@ pub static THEMES: &[&Preset] = &[
     &preset("one-dark", "One Dark", colors(true, 0x282c34, 0xabb2bf, 0x9da5b4, 0x61afef)),
 ];
 
+// The collection is kept in swatch order. It has its own IDs because several
+// names also exist in the original set, with different accent or paper colours.
+#[rustfmt::skip]
+pub static COLLECTION: &[&Preset] = &[
+    &preset("bear-academia", "Academia", Palette {
+        red: rgb(0xffa59f),
+        ..colors(true, 0x5a4242, 0xfff3ea, 0xe4d1c8, 0xeecfbc)
+    }),
+    &preset("bear-atom", "Atom", colors(true, 0x292c33, 0xe1e4e8, 0xadb5c4, 0xd8dadd)),
+    &preset("bear-ayu", "Ayu", colors(false, 0xfafafa, 0x454e5e, 0x5f6674, 0x5d6487)),
+    &preset("bear-ayu-mirage", "Ayu Mirage", colors(true, 0x1f2430, 0xdddcd6, 0xa8adbb, 0xd9dbe1)),
+    &preset("bear-catppuccin-latte", "Catppuccin Latte", colors(false, 0xeff1f5, 0x414459, 0x5b5e74, 0x006a6f)),
+    &preset("bear-catppuccin-macchiato", "Catppuccin Macchiato", colors(true, 0x24273a, 0xcad3f5, 0xa5adcb, 0x8bd5ca)),
+    &preset("bear-charcoal", "Charcoal", colors(true, 0x2e3134, 0xe0e1e2, 0xb1b5ba, 0xc0c3c6)),
+    &preset("bear-cobalt", "Cobalt", colors(true, 0x142738, 0xddebf2, 0x9fb8c8, 0xffd300)),
+    &preset("bear-d-boring", "D.Boring", colors(false, 0xfaf9fb, 0x282628, 0x605d61, 0x141214)),
+    &preset("bear-dark-graphite", "Dark Graphite", colors(true, 0x1c1e1f, 0xd5d6d6, 0xa3a5a6, 0xc1c3c5)),
+    &preset("bear-dark-notes", "Dark Notes", colors(true, 0x1e1f1f, 0xe4e4e4, 0xa9aaaa, 0xeeeeee)),
+    &preset("bear-dieci", "Dieci", colors(true, 0x000000, 0xf3f3f3, 0xb1b1b1, 0xffdb00)),
+    &preset("bear-dracula", "Dracula", colors(true, 0x343743, 0xf8f8f2, 0xbfc4df, 0x50fa7b)),
+    &preset("bear-duotone-heat", "Duotone Heat", colors(false, 0xfaf8f7, 0x583f49, 0x775c64, 0x9233bb)),
+    &preset("bear-duotone-light", "Duotone Light", colors(false, 0xfaf8f5, 0x54402c, 0x725f46, 0x5c3c08)),
+    &preset("bear-duotone-snow", "Duotone Snow", colors(false, 0xfdfdff, 0x364969, 0x586782, 0x2f5fb3)),
+    &preset("bear-gandalf", "Gandalf", colors(false, 0xededef, 0x324251, 0x505f70, 0x455669)),
+    &preset("bear-gotham", "Gotham", colors(true, 0x10161c, 0x9bcad7, 0x73a1b2, 0x2ac9a1)),
+    &preset("bear-gruvbox", "Gruvbox", colors(false, 0xfaf5d7, 0x504537, 0x6e6048, 0x676500)),
+    &preset("bear-high-contrast", "High Contrast", colors(false, 0xf9f9f9, 0x000000, 0x464646, 0x121212)),
+    &preset("bear-lighthaus", "Lighthaus", colors(true, 0x191a20, 0xebe6d5, 0xbcb6a4, 0xffeb80)),
+    &preset("bear-nord", "Nord", colors(true, 0x2e3440, 0xe5e9f0, 0xb4bfd0, 0xd8dee9)),
+    &preset("bear-nord-light", "Nord Light", colors(false, 0xffffff, 0x3b4252, 0x5c677d, 0xb53348)),
+    &preset("bear-notes", "Notes", colors(false, 0xffffff, 0x303030, 0x656565, 0x404040)),
+    &preset("bear-olive-dunk", "Olive Dunk", colors(false, 0xfbfaf0, 0x454431, 0x656645, 0x136445)),
+    &preset("bear-panic-mode", "Panic Mode", colors(true, 0x111d2b, 0xdce4e9, 0x9eadba, 0xffad00)),
+    &preset("bear-red-graphite", "Red Graphite", Palette {
+        fill: rgb(0xc23138),
+        rail_accent: rgb(0xb12a33),
+        ..colors(false, 0xffffff, 0x3f4042, 0x66676a, 0x505153)
+    }),
+    &preset("bear-rose-pine", "Rosé Pine", colors(true, 0x232136, 0xe0def4, 0xb0aaca, 0xc4a7e7)),
+    &preset("bear-rose-pine-dawn", "Rosé Pine Dawn", colors(false, 0xfaf4ed, 0x494468, 0x665e80, 0x286983)),
+    &preset("bear-solarized-dark", "Solarized Dark", colors(true, 0x0b3740, 0xc3d2d1, 0x9fb8b7, 0xabc4c3)),
+    &preset("bear-solarized-light", "Solarized Light", colors(false, 0xfdf6e3, 0x32474e, 0x4f656c, 0x30475a)),
+    &preset("bear-tokio-night", "Tokio Night", colors(true, 0x24283b, 0xc0caf5, 0x9ba6ce, 0x7ba3f8)),
+    &preset("bear-tokio-night-light", "Tokio Night Light", colors(false, 0xe9e9eb, 0x343b58, 0x505979, 0x005a78)),
+    &preset("bear-toothpaste", "Toothpaste", colors(true, 0x202e33, 0xd1e1e2, 0x9bb3ba, 0x79d6e4)),
+];
+
 pub fn by_id(id: &str) -> &'static Preset {
     THEMES
         .iter()
+        .chain(COLLECTION)
         .copied()
         .find(|p| p.id == id)
         .unwrap_or(&STASH)
@@ -247,10 +295,13 @@ mod tests {
     #[test]
     fn every_preset_round_trips_and_replaces_all_widget_colors() {
         let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let profile = stash::location::Location::new(dir.path()).unwrap();
         let mut ids = HashSet::new();
-        for preset in THEMES {
+        for preset in THEMES.iter().chain(COLLECTION) {
             assert!(ids.insert(preset.id));
-            assert_eq!(by_id(preset.id).id, preset.id);
+            profile.save_theme(preset.id).unwrap();
+            assert_eq!(by_id(&profile.theme_id().unwrap()).id, preset.id);
             preset.apply(&ctx);
             let c = palette(&ctx);
             let style = ctx.style();
@@ -264,8 +315,48 @@ mod tests {
             assert_ne!(c.panel, c.ink);
             assert_ne!(c.fill, c.on_fill);
         }
-        assert_eq!(ids.len(), 20);
+        assert_eq!(THEMES.len(), 20);
+        assert_eq!(COLLECTION.len(), 34);
         assert_eq!(by_id("unknown").id, STASH.id);
+    }
+
+    #[test]
+    fn namesakes_do_not_replace_existing_themes() {
+        assert_eq!(by_id("dracula").colors(None).accent, rgb(0xbd93f9));
+        assert_eq!(by_id("bear-dracula").colors(None).accent, rgb(0x50fa7b));
+        for original in THEMES {
+            for choice in COLLECTION {
+                assert_ne!(choice.fixed, original.fixed, "{}", choice.name);
+            }
+        }
+    }
+
+    #[test]
+    fn collection_text_has_contrast_on_its_backgrounds() {
+        // Relative luminance in linear RGB and the WCAG contrast ratio.
+        let luminance = |color: Color32| {
+            let c = Rgba::from(color);
+            0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+        };
+        for preset in COLLECTION {
+            let c = preset.fixed.unwrap();
+            for (fg, bg) in [
+                (c.ink, c.panel),
+                (c.muted, c.pale),
+                (c.muted, c.selected),
+                (c.accent, c.panel),
+                (c.accent, c.selected),
+                (c.rail_text, c.rail),
+                (c.rail_muted, c.rail),
+                (c.rail_title, c.rail_active),
+                (c.on_fill, c.fill),
+                (c.on_fill, c.red),
+            ] {
+                let (a, b) = (luminance(fg), luminance(bg));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 4.5, "{} {fg:?} on {bg:?}: {ratio}", preset.name);
+            }
+        }
     }
 
     #[test]

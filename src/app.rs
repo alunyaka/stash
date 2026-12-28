@@ -649,6 +649,30 @@ impl App {
         }
     }
 
+    pub(crate) fn reorder_note_pin(&mut self, id: i64, target: i64, after: bool) {
+        let scope = crate::store::pin_scope(&self.query);
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .reorder_note_pin(id, target, scope, after);
+        match result {
+            Ok(()) => {
+                self.finder.invalidate();
+                self.refresh();
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    pub(crate) fn reorder_tag_pin(&mut self, name: &str, target: &str, after: bool) {
+        let result = self.db.lock().unwrap().reorder_tag_pin(name, target, after);
+        match result {
+            Ok(()) => self.reload_catalog(),
+            Err(e) => self.error(e),
+        }
+    }
+
     pub(crate) fn toggle_tag_pin(&mut self, path: &str) {
         let pinned = self.catalog.pinned_tags.iter().any(|t| t == path);
         let result = self.db.lock().unwrap().set_tag_pin(path, !pinned);

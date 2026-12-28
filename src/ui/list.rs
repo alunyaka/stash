@@ -776,6 +776,7 @@ pub fn show(app: &mut App, ctx: &Context) {
             let modifiers = selection_modifiers(ctx);
             let mut star_index = None;
             let mut pin_index = None;
+            let mut drop_pin = None;
             let mut menu_shown = false;
             let pinnable = !app.edit_tags
                 && app.selection.is_none()
@@ -810,6 +811,15 @@ pub fn show(app: &mut App, ctx: &Context) {
                     let selected =
                         (app.page != Page::Compose || app.editing()).then_some(app.selected);
                     let dragging = tag_tree::dragging_notes(ctx);
+                    let source = if pinnable {
+                        tag_tree::dragged_pin(app, ctx)
+                    } else {
+                        None
+                    };
+                    if source.is_some() {
+                        tag_tree::scroll_at_edge(ui);
+                    }
+                    let mut indicator = None;
                     for (i, item) in app.rows.iter().enumerate() {
                         let chosen = selected == Some(i);
                         let state = RowState {
@@ -821,6 +831,22 @@ pub fn show(app: &mut App, ctx: &Context) {
                             divider: selected != Some(i + 1) || app.selection.is_some(),
                         };
                         let (response, star, check) = row(ui, item, state, &mut app.thumbnails);
+                        if let Some(from) = source.filter(|&from| from != i && item.pinned) {
+                            // Include the small gap between cards in the drop area.
+                            let rect = response.rect.expand2(vec2(0., 2.));
+                            if ui.rect_contains_pointer(rect) {
+                                let y = ctx.pointer_hover_pos().map_or(rect.center().y, |p| p.y);
+                                let after = tag_tree::insert_after(y, rect, from < i);
+                                if ctx.input(|input| input.pointer.primary_released()) {
+                                    drop_pin = Some((app.rows[from].id, item.id, after));
+                                } else {
+                                    indicator = Some((
+                                        rect,
+                                        if after { rect.bottom() } else { rect.top() },
+                                    ));
+                                }
+                            }
+                        }
                         if pinnable
                             && ui.is_rect_visible(response.rect)
                             && (response.secondary_clicked()
@@ -855,7 +881,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                             .as_ref()
                             .is_some_and(Response::is_pointer_button_down_on)
                         {
-                            tag_tree::note_source(app, item.id, &response, &star);
+                            tag_tree::note_source(app, item, &response, &star);
                         }
                         if chosen && app.scroll {
                             response.scroll_to_me(None);
@@ -866,6 +892,9 @@ pub fn show(app: &mut App, ctx: &Context) {
                         } else if response.clicked() || check.is_some_and(|c| c.clicked()) {
                             open = Some(i);
                         }
+                    }
+                    if let Some((rect, y)) = indicator {
+                        tag_tree::insertion_line(ui, rect, y, colors.accent);
                     }
                     if app.more {
                         ui.add_space(8.);
@@ -880,7 +909,10 @@ pub fn show(app: &mut App, ctx: &Context) {
             if !menu_shown {
                 app.note_menu.take();
             }
-            if let Some(i) = pin_index {
+            if let Some((id, target, after)) = drop_pin {
+                app.reorder_note_pin(id, target, after);
+                ctx.request_repaint();
+            } else if let Some(i) = pin_index {
                 app.toggle_note_pin(i);
                 ctx.request_repaint();
             } else if let Some(i) = star_index {

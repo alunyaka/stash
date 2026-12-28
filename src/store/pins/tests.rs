@@ -244,3 +244,152 @@ fn failed_pin_remap_rolls_back_tag_and_note_changes_together() -> Result<()> {
     assert_eq!(db.catalog()?.pinned_tags, ["Проект"]);
     Ok(())
 }
+
+fn pinned(db: &Store, query: &str) -> Result<Vec<i64>> {
+    Ok(order(db, query)?
+        .into_iter()
+        .filter_map(|(id, pinned)| pinned.then_some(id))
+        .collect())
+}
+
+#[test]
+fn reorder_uses_relative_ids_and_preserves_other_scopes_even_with_interleaved_ranks() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let mut db = Store::open(root.path())?;
+    let a = note(&mut db, "Отчёт первый #Работа/Код #планы")?;
+    let b = note(&mut db, "Список #работа/код #планы")?;
+    let c = note(&mut db, "Отчёт второй #работа/код #планы")?;
+    let d = note(&mut db, "Смета #работа/код #планы")?;
+    for id in [a, b, c, d] {
+        for scope in [None, Some("планы"), Some("Работа"), Some("работа/код")] {
+            db.set_note_pin(id, scope, true)?;
+        }
+    }
+    db.reorder_note_pin(a, c, Some("РАБОТА"), false)?;
+    assert_eq!(pinned(&db, "#работа")?, [d, a, c, b]);
+    assert_eq!(pinned(&db, "отчёт #Работа")?, [a, c]);
+    assert_eq!(
+        db.search_filtered("отчёт #работа", Filter::All, 1, true)?[0].id,
+        a
+    );
+    db.reorder_note_pin(d, b, None, true)?;
+    assert_eq!(pinned(&db, "")?, [c, b, d, a]);
+    db.reorder_note_pin(a, c, None, true)?;
+    assert_eq!(pinned(&db, "")?, [c, a, b, d]);
+    db.reorder_note_pin(c, d, None, false)?;
+    drop(db);
+    let mut db = Store::open(root.path())?;
+    assert_eq!(pinned(&db, "")?, [a, b, c, d]);
+    assert_eq!(pinned(&db, "#Работа")?, [d, a, c, b]);
+    for query in ["#планы", "#Работа/Код"] {
+        assert_eq!(pinned(&db, query)?, [d, c, b, a]);
+    }
+    let new = note(&mut db, "Ещё одна #работа")?;
+    db.set_note_pin(new, Some("работа"), true)?;
+    db.set_note_pin(a, Some("работа"), true)?;
+    assert_eq!(pinned(&db, "#работа")?, [new, d, a, c, b]);
+    db.apply_tag_change(&db.catalog()?.tag_rename("работа", "Архивы")?)?;
+    assert_eq!(pinned(&db, "#архивы")?, [new, d, a, c, b]);
+    assert_eq!(pinned(&db, "")?, [a, b, c, d]);
+    Ok(())
+}
+
+#[test]
+fn reorder_rejects_hidden_or_stale_pins_and_preserves_hidden_slots() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = Store::open(root.path())?;
+    let a = note(&mut db, "#a")?;
+    let b = note(&mut db, "#b")?;
+    let c = note(&mut db, "#c")?;
+    let d = note(&mut db, "#d")?;
+    for (id, tag) in [(a, "a"), (b, "b"), (c, "c"), (d, "d")] {
+        db.set_note_pin(id, None, true)?;
+        db.set_tag_pin(tag, true)?;
+    }
+    db.set_note_pin(a, None, false)?;
+    db.set_tag_pin("a", false)?;
+    db.change_shelf(&[c], ShelfAction::Archive, 1)?;
+    for (missing, tag) in [(a, "a"), (c, "c"), (999, "deleted")] {
+        assert!(db.reorder_note_pin(missing, b, None, true).is_err());
+        assert!(db.reorder_note_pin(d, missing, None, false).is_err());
+        assert!(db.reorder_tag_pin(tag, "b", true).is_err());
+        assert!(db.reorder_tag_pin("d", tag, false).is_err());
+    }
+    assert!(db.reorder_note_pin(d, b, Some(""), true).is_err());
+    assert!(db.reorder_note_pin(d, b, Some("b"), true).is_err());
+    assert_eq!(pinned(&db, "")?, [d, b]);
+    assert_eq!(db.catalog()?.pinned_tags, ["d", "b"]);
+    db.reorder_note_pin(b, d, None, false)?;
+    db.reorder_tag_pin("d", "b", true)?;
+    db.change_shelf(&[c], ShelfAction::Unarchive, 2)?;
+    assert_eq!(pinned(&db, "")?, [b, c, d]);
+    assert_eq!(db.catalog()?.pinned_tags, ["b", "c", "d"]);
+    Ok(())
+}
+
+#[test]
+fn reordered_tag_branches_preserve_paths_and_split_ranks_survive_rename_and_merge() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = Store::open(root.path())?;
+    let archived = note(&mut db, "#Планы")?;
+    let id = note(&mut db, "#Планы #Работа/Код #Дом")?;
+    for name in ["Планы", "Работа/Код", "работа"] {
+        db.set_tag_pin(name, true)?;
+    }
+    db.change_shelf(&[archived], ShelfAction::Archive, 1)?;
+    db.apply_tag_change(&db.catalog()?.tag_rename("Планы", "Задачи")?)?;
+    db.change_shelf(&[archived], ShelfAction::Unarchive, 2)?;
+    // The archived path and the renamed path start with identical ranks.
+    assert_eq!(
+        db.catalog()?.pinned_tags,
+        ["Работа", "Работа/Код", "Задачи", "Планы"]
+    );
+    db.reorder_tag_pin("ПЛАНЫ", "задачи", false)?;
+    assert_eq!(
+        db.catalog()?.pinned_tags,
+        ["Работа", "Работа/Код", "Планы", "Задачи"]
+    );
+    db.reorder_tag_pin("РАБОТА", "Задачи", true)?;
+    assert_eq!(order(&db, "#работа/код")?, [(id, false)]);
+    drop(db);
+    let mut db = Store::open(root.path())?;
+    assert_eq!(
+        db.catalog()?.pinned_tags,
+        ["Работа/Код", "Планы", "Задачи", "Работа"]
+    );
+    db.apply_tag_change(&db.catalog()?.tag_rename("Задачи", "Планы")?)?;
+    db.set_tag_pin("дом", true)?;
+    assert_eq!(
+        db.catalog()?.pinned_tags,
+        ["Дом", "Работа/Код", "Планы", "Работа"]
+    );
+    Ok(())
+}
+
+#[test]
+fn no_op_drops_dont_write_and_failed_rank_changes_roll_back() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = Store::open(root.path())?;
+    let a = note(&mut db, "#a")?;
+    let b = note(&mut db, "#b")?;
+    for (id, path) in [(a, "a"), (b, "b")] {
+        db.set_note_pin(id, None, true)?;
+        db.set_tag_pin(path, true)?;
+    }
+    db.db.execute_batch(
+        "CREATE TRIGGER fail_note BEFORE INSERT ON note_pins WHEN new.rank=1
+            BEGIN SELECT RAISE(ABORT,'fail pin'); END;
+         CREATE TRIGGER fail_tag BEFORE UPDATE ON tag_pins WHEN new.rank=2
+            BEGIN SELECT RAISE(ABORT,'fail tag'); END;",
+    )?;
+    db.reorder_note_pin(a, a, None, true)?;
+    db.reorder_note_pin(b, a, None, false)?;
+    db.reorder_tag_pin("a", "b", true)?;
+    db.reorder_tag_pin("B", "b", false)?;
+    assert!(db.reorder_note_pin(a, b, None, false).is_err());
+    assert!(db.reorder_tag_pin("b", "a", true).is_err());
+    assert_eq!(pinned(&db, "")?, [b, a]);
+    assert_eq!(db.catalog()?.pinned_tags, ["b", "a"]);
+    Ok(())
+}

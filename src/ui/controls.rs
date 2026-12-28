@@ -287,7 +287,7 @@ mod tests {
     fn buttons_highlight_then_return_to_rest_in_every_theme() {
         let ctx = Context::default();
         crate::ui::setup(&ctx);
-        for preset in theme::THEMES {
+        for preset in theme::THEMES.iter().chain(theme::COLLECTION) {
             preset.apply(&ctx);
             let (rest, buttons) = frame(&ctx, vec![Event::PointerGone]);
             for (i, button) in buttons.iter().enumerate() {

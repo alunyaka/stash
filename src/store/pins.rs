@@ -1,7 +1,7 @@
 //! A note can be pinned independently in the library and in several tag views.
 //! Tag names are stored as lower-case paths, just like the searchable tag index.
 use super::{Catalog, Filter, Store, TagMove};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -93,6 +93,114 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The target is an ID, not a row index. A search or pagination can hide
+    /// other pins between the two rows, and new ones may arrive during a drag.
+    pub fn reorder_note_pin(
+        &mut self,
+        id: i64,
+        target: i64,
+        scope: Option<&str>,
+        after: bool,
+    ) -> Result<()> {
+        ensure!(scope.is_none_or(valid_path), "Неверный путь тега");
+        let key = scope.unwrap_or_default().to_lowercase();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mut ids, ranks): (Vec<i64>, Vec<i64>) = tx
+            .prepare(
+                "SELECT entry_id,rank FROM note_pins WHERE scope=?1
+                 AND entry_id NOT IN (SELECT entry_id FROM shelves)
+                 AND EXISTS(SELECT 1 FROM content WHERE rowid=entry_id
+                    AND (?1='' OR instr(tag_keys,?2)>0 OR instr(tag_keys,?3)>0))
+                 ORDER BY rank DESC",
+            )?
+            .query_map(
+                params![key, format!("\n{key}\n"), format!("\n{key}/")],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let changed = reposition(&mut ids, id, target, after)?;
+        if changed.len() > 1 {
+            // rank is the global primary key. Reuse only this scope's active
+            // slots, vacating them first to avoid transient uniqueness conflicts.
+            let mut remove = tx.prepare("DELETE FROM note_pins WHERE rank=?")?;
+            let mut put = tx.prepare("INSERT INTO note_pins(entry_id,scope,rank) VALUES(?,?,?)")?;
+            for i in changed.clone() {
+                remove.execute([ranks[i]])?;
+            }
+            for i in changed {
+                put.execute(params![ids[i], key, ranks[i]])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reorder_tag_pin(&mut self, path: &str, target: &str, after: bool) -> Result<()> {
+        ensure!(valid_path(path) && valid_path(target), "Неверный путь тега");
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let catalog = Catalog {
+            tags: super::tag_index::scan_tags(&tx, true)?.paths,
+            ..Catalog::default()
+        };
+        let mut paths = tx
+            .prepare("SELECT path FROM tag_pins ORDER BY rank DESC,path")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (slots, mut active): (Vec<_>, Vec<_>) = paths
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| catalog.contains_tag(name))
+            .map(|(i, name)| (i, name.clone()))
+            .unzip();
+        let changed = reposition(
+            &mut active,
+            path.to_lowercase(),
+            target.to_lowercase(),
+            after,
+        )?;
+        if changed.len() > 1 {
+            for i in changed {
+                paths[slots[i]] = std::mem::take(&mut active[i]);
+            }
+            // A rename can leave an archived path and its replacement tied.
+            // Give every path a distinct rank, keeping hidden slots in place.
+            let mut put = tx.prepare("UPDATE tag_pins SET rank=?1 WHERE path=?2 AND rank<>?1")?;
+            for (i, name) in paths.iter().rev().enumerate() {
+                put.execute(params![i + 1, name])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+// Rotate through the gap immediately before or after the target. Dropping on
+// oneself or on the current gap leaves a one-element range and needs no writes.
+fn reposition<T: Eq>(
+    keys: &mut [T],
+    source: T,
+    target: T,
+    after: bool,
+) -> Result<std::ops::Range<usize>> {
+    let position = |key| {
+        keys.iter()
+            .position(|k| *k == key)
+            .context("Закрепление больше недоступно")
+    };
+    let from = position(source)?;
+    let gap = position(target)? + usize::from(after);
+    if from < gap {
+        keys[from..gap].rotate_left(1);
+        Ok(from..gap)
+    } else {
+        keys[gap..=from].rotate_right(1);
+        Ok(gap..from + 1)
     }
 }
 

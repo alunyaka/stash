@@ -4,8 +4,15 @@ use crate::store::TagMove;
 use std::sync::Arc;
 
 enum Drag {
-    Tag(String),
-    Notes { ids: Arc<[i64]>, peek: bool },
+    Tag {
+        name: String,
+        handle: bool,
+    },
+    Notes {
+        ids: Arc<[i64]>,
+        peek: bool,
+        pin_query: Option<String>,
+    },
 }
 
 fn begin(ctx: &Context, source: Drag) {
@@ -13,7 +20,7 @@ fn begin(ctx: &Context, source: Drag) {
     DragAndDrop::set_payload(ctx, source);
 }
 
-pub(super) fn note_source(app: &App, id: i64, card: &Response, star: &Response) {
+pub(super) fn note_source(app: &App, item: &crate::store::Entry, card: &Response, star: &Response) {
     // Capture the IDs at press time. A refresh can reorder the list mid-drag,
     // and a fast gesture can move and release before the next list frame.
     if !app.filter.hidden()
@@ -23,8 +30,13 @@ pub(super) fn note_source(app: &App, id: i64, card: &Response, star: &Response) 
         && card.enabled()
         && can_change(app)
         && app.tag_menu.is_none()
-        && !app.catalog.tags.is_empty()
     {
+        let id = item.id;
+        let reorder =
+            item.pinned && app.selection.is_none() && app.rows.get(1).is_some_and(|n| n.pinned);
+        if !reorder && app.catalog.tags.is_empty() {
+            return;
+        }
         let ids = if let Some(checked) = app.selection.as_ref().filter(|set| set.contains(&id)) {
             let mut ids: Vec<_> = checked.iter().copied().collect();
             ids.sort_unstable();
@@ -32,8 +44,36 @@ pub(super) fn note_source(app: &App, id: i64, card: &Response, star: &Response) 
         } else {
             Arc::from([id])
         };
-        begin(&card.ctx, Drag::Notes { ids, peek: false });
+        begin(
+            &card.ctx,
+            Drag::Notes {
+                ids,
+                peek: false,
+                pin_query: reorder.then(|| app.query.clone()),
+            },
+        );
     }
+}
+
+// Returning to the list from the sidebar must still allow sorting, but never
+// apply the gesture to a different query, a selection, or a stale source.
+pub(super) fn dragged_pin(app: &App, ctx: &Context) -> Option<usize> {
+    let drag = DragAndDrop::payload::<Drag>(ctx)?;
+    let Drag::Notes {
+        ids,
+        pin_query: Some(query),
+        ..
+    } = drag.as_ref()
+    else {
+        return None;
+    };
+    if *query != app.query
+        || !can_change(app)
+        || !ctx.input(|i| i.focused && i.pointer.is_decidedly_dragging())
+    {
+        return None;
+    }
+    app.rows.iter().position(|r| r.id == ids[0] && r.pinned)
 }
 
 pub(super) fn dragging_notes(ctx: &Context) -> Option<Arc<[i64]>> {
@@ -49,11 +89,19 @@ pub(super) fn dragging_notes(ctx: &Context) -> Option<Arc<[i64]>> {
 // over its tag labels. The flag lives only for the duration of this drag.
 pub(super) fn peek_sidebar(app: &App, ctx: &Context, rail: f32) -> bool {
     let source = DragAndDrop::payload::<Drag>(ctx);
-    let Some(Drag::Notes { ids, peek }) = source.as_deref() else {
+    let Some(Drag::Notes {
+        ids,
+        peek,
+        pin_query,
+    }) = source.as_deref()
+    else {
         return false;
     };
     if !can_change(app) || !ctx.input(|i| i.focused) {
         DragAndDrop::clear_payload(ctx);
+        return false;
+    }
+    if app.catalog.tags.is_empty() {
         return false;
     }
     if *peek {
@@ -66,17 +114,20 @@ pub(super) fn peek_sidebar(app: &App, ctx: &Context, rail: f32) -> bool {
                 Drag::Notes {
                     ids: ids.clone(),
                     peek: true,
+                    pin_query: pin_query.clone(),
                 },
             );
             return true;
         }
-        drag_label(
-            ctx,
-            "Перетащите к левому краю".into(),
-            true,
-            palette(ctx),
-            None,
-        );
+        if pin_query.is_none() {
+            drag_label(
+                ctx,
+                "Перетащите к левому краю".into(),
+                true,
+                palette(ctx),
+                None,
+            );
+        }
     }
     false
 }
@@ -86,6 +137,8 @@ struct Target {
     // The fixed header is the root, always reachable even in a long list.
     row: Option<usize>,
     rect: Rect,
+    // For an expanded pinned branch the insertion line belongs below its children.
+    branch_bottom: Option<f32>,
 }
 
 fn can_change(app: &App) -> bool {
@@ -98,11 +151,12 @@ fn can_change(app: &App) -> bool {
 }
 
 pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
-    let moving_tag = matches!(
-        DragAndDrop::payload::<Drag>(ui.ctx()).as_deref(),
-        Some(Drag::Tag(_))
-    );
-    let assigning = dragging_notes(ui.ctx()).is_some();
+    let drag_kind = DragAndDrop::payload::<Drag>(ui.ctx());
+    let moving_tag = matches!(drag_kind.as_deref(), Some(Drag::Tag { .. }))
+        && ui.input(|i| i.pointer.is_decidedly_dragging());
+    let sorting_tag = matches!(drag_kind.as_deref(), Some(Drag::Tag { handle: true, .. }));
+    let assigning = dragging_notes(ui.ctx()).is_some()
+        && (dragged_pin(app, ui.ctx()).is_none() || ui.rect_contains_pointer(ui.max_rect()));
     let mut target = None;
     // Unfold immediately for drops, including fast drags released on this frame.
     // Leave the user's choice intact when the operation ends.
@@ -111,11 +165,12 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
             vec2(ui.available_width(), list::SECTION_HEIGHT),
             Sense::hover(),
         );
-        if moving_tag {
+        if moving_tag && !sorting_tag {
             if ui.rect_contains_pointer(header) {
                 target = Some(Target {
                     row: None,
                     rect: header,
+                    branch_bottom: None,
                 });
             }
             ui.painter().rect_filled(header, 7, colors.rail_hover);
@@ -130,7 +185,11 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
             ui.painter().text(
                 header.left_center() + vec2(10., 0.),
                 Align2::LEFT_CENTER,
-                "ДОБАВИТЬ ТЕГ",
+                if sorting_tag {
+                    "ПОРЯДОК ТЕГОВ"
+                } else {
+                    "ДОБАВИТЬ ТЕГ"
+                },
                 bold_font(11.5),
                 colors.rail_muted,
             );
@@ -176,8 +235,11 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
             return;
         }
         match source.as_ref() {
-            Drag::Tag(name) => drag(app, ui, name, target, colors),
-            Drag::Notes { ids, .. } => drag_notes(app, ui, ids, target, colors),
+            Drag::Tag { name, handle } if moving_tag => {
+                drag(app, ui, name, *handle, target, colors)
+            }
+            Drag::Notes { ids, .. } if assigning => drag_notes(app, ui, ids, target, colors),
+            _ => {}
         }
     }
 }
@@ -229,6 +291,7 @@ fn rows(
     let mut menu_shown = false;
     let enabled = can_change(app);
     let mut hidden_under = None;
+    let mut in_target_branch = false;
     let reveal = app.reveal_tag.take();
     let current = if app.page == Page::Tasks {
         format!("#{}", app.tasks.tag.to_lowercase())
@@ -265,14 +328,23 @@ fn rows(
         if reveal.as_ref() == Some(&path) {
             ui.scroll_to_rect(area, None);
         }
+        if depth == 0 {
+            in_target_branch = false;
+        } else if in_target_branch {
+            if let Some(bottom) = target.as_mut().and_then(|t| t.branch_bottom.as_mut()) {
+                *bottom = area.bottom().min(ui.clip_rect().bottom());
+            }
+        }
         if !ui.is_rect_visible(area) {
             continue;
         }
         let over = ui.rect_contains_pointer(area);
         if over {
+            in_target_branch = pinned;
             *target = Some(Target {
                 row: Some(index),
                 rect: area.intersect(ui.clip_rect()),
+                branch_bottom: pinned.then_some(area.bottom().min(ui.clip_rect().bottom())),
             });
         }
         let mut label = area;
@@ -307,11 +379,28 @@ fn rows(
             arrow_response = Some(arrow);
         }
         let id = Id::new(("filter-tag", name));
+        let grip = Rect::from_center_size(area.right_center() - vec2(35., 0.), vec2(22., height));
+        let grip_hot = pinned && enabled && ui.rect_contains_pointer(grip);
         let row = ui
             .interact(label, id, Sense::click_and_drag())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if row.drag_started_by(PointerButton::Primary) && enabled {
-            begin(ui.ctx(), Drag::Tag(name.clone()));
+            .on_hover_cursor(if grip_hot {
+                CursorIcon::Grab
+            } else {
+                CursorIcon::PointingHand
+            });
+        if enabled
+            && row.enabled()
+            && row.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_pressed())
+            && app.tag_menu.is_none()
+        {
+            begin(
+                ui.ctx(),
+                Drag::Tag {
+                    name: name.clone(),
+                    handle: grip_hot,
+                },
+            );
         }
         if row.clicked() {
             tag = Some(format!("#{name}"));
@@ -338,6 +427,12 @@ fn rows(
             }
             if app.edit_tags {
                 row.on_hover_text("Для изменения тега сначала завершите правку тегов записи");
+            } else if grip_hot {
+                row.on_hover_text("Перетащите за булавку, чтобы изменить порядок тегов");
+            } else if pinned && app.tag_menu.is_none() {
+                row.on_hover_text(format!(
+                    "#{name}\nК краю строки — изменить порядок, в центр — вложить тег"
+                ));
             } else if app.tag_menu.is_none() {
                 row.on_hover_text(format!(
                     "#{name}\nПеретащите для переноса или нажмите правой кнопкой для изменения"
@@ -379,8 +474,15 @@ fn rows(
         let badge = tag_icons::get(ui.ctx(), name).unwrap_or(tag_icons::Mark::Glyph(glyph));
         badge.paint(ui, area.left_center() + vec2(x, 0.), 17., icon_color);
         let leaf = if pinned {
+            if grip_hot {
+                p.rect_filled(
+                    grip.shrink2(vec2(0., 3.)),
+                    6,
+                    theme::mix(colors.rail, colors.rail_accent, 20),
+                );
+            }
             p.text(
-                area.right_center() - vec2(35., 0.),
+                grip.center(),
                 Align2::CENTER_CENTER,
                 icon::PUSH_PIN,
                 FontId::proportional(14.),
@@ -437,7 +539,7 @@ fn rows(
     tag
 }
 
-fn scroll_at_edge(ui: &Ui) {
+pub(super) fn scroll_at_edge(ui: &Ui) {
     let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else {
         return;
     };
@@ -459,6 +561,7 @@ fn drag_notes(app: &mut App, ui: &Ui, ids: &[i64], target: Option<Target>, color
     let released = ctx.input(|i| i.pointer.primary_released());
     if released {
         if let Some(index) = target.and_then(|t| t.row) {
+            DragAndDrop::clear_payload(ctx);
             let path = app.catalog.tags[index].0.clone();
             app.add_tag_to_entries(ids, &path);
             ctx.request_repaint();
@@ -478,6 +581,7 @@ fn drag_notes(app: &mut App, ui: &Ui, ids: &[i64], target: Option<Target>, color
     if let Some(Target {
         row: Some(index),
         rect,
+        ..
     }) = target
     {
         let path = &app.catalog.tags[index].0;
@@ -512,12 +616,84 @@ fn drag_notes(app: &mut App, ui: &Ui, ids: &[i64], target: Option<Target>, color
     drag_label(ctx, text, true, colors, target.map(|t| t.rect));
 }
 
-fn drag(app: &mut App, ui: &Ui, source: &str, target: Option<Target>, colors: Palette) {
+// A drop exactly on the middle of another pin moves into that pin's position.
+pub(super) fn insert_after(y: f32, rect: Rect, down: bool) -> bool {
+    let distance = y - rect.center().y;
+    if distance.abs() < 2. {
+        down
+    } else {
+        distance > 0.
+    }
+}
+
+pub(super) fn insertion_line(ui: &Ui, rect: Rect, y: f32, color: Color32) {
+    let p = ui.painter();
+    p.hline(
+        rect.left() + 4. ..=rect.right() - 2.,
+        y,
+        Stroke::new(2_f32, color),
+    );
+    p.circle_filled(pos2(rect.left() + 4., y), 3.5, color);
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+}
+
+fn drag(
+    app: &mut App,
+    ui: &Ui,
+    source: &str,
+    handle: bool,
+    target: Option<Target>,
+    colors: Palette,
+) {
     let ctx = ui.ctx();
     let released = ctx.input(|i| i.pointer.button_released(PointerButton::Primary));
     let mut text = format!("#{source}");
     let mut valid = true;
     let mut expand = None;
+    // Dragging the pin itself is always order-only. With the label, leave the
+    // middle of the target available for the existing move/merge gesture.
+    if let Some(Target {
+        row: Some(index),
+        rect,
+        branch_bottom: Some(bottom),
+    }) = target
+    {
+        let y = ctx.pointer_hover_pos().map_or(rect.center().y, |p| p.y);
+        let edge = (y - rect.center().y).abs() >= rect.height() * 0.25;
+        let pins = &app.catalog.pinned_tags;
+        if let Some(from) = pins
+            .iter()
+            .position(|t| t == source)
+            .filter(|_| handle || edge)
+        {
+            let name = &app.catalog.tags[index].0;
+            let to = pins.iter().position(|t| t == name).unwrap();
+            let after = insert_after(y, rect, from < to);
+            if from != to {
+                if released {
+                    let name = name.clone();
+                    app.reorder_tag_pin(source, &name, after);
+                    ctx.request_repaint();
+                } else {
+                    insertion_line(
+                        ui,
+                        rect,
+                        if after { bottom } else { rect.top() },
+                        colors.rail_accent,
+                    );
+                    drag_label(ctx, text, true, colors, Some(rect));
+                }
+            }
+            hover_branch(app, ctx, None);
+            return;
+        }
+    }
+    if handle {
+        if !released {
+            drag_label(ctx, "К закреплённому тегу".into(), true, colors, None);
+        }
+        return;
+    }
     if let Some(target) = target {
         let parent = target.row.map_or("", |i| app.catalog.tags[i].0.as_str());
         if source != parent {

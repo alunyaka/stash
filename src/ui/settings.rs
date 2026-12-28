@@ -1,3 +1,5 @@
+mod appearance;
+
 use super::*;
 use stash::hotkeys::{key_name, keys, MODIFIERS};
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ pub struct Settings {
     pub open: bool,
     pub section: Section,
     pub keys: Bindings,
-    pub expanded: bool,
+    pub themes: appearance::Browser,
     pub preview: Option<&'static Preset>,
     pub destination: Option<PathBuf>,
     pub error: Option<String>,
@@ -72,154 +74,6 @@ fn actions(ui: &mut Ui, app: &mut App) {
                 .on_disabled_hover_text("Перенос доступен в Windows");
         });
     });
-}
-
-// A miniature of the sidebar and note list uses the actual palette.
-fn swatch(
-    ui: &mut Ui,
-    choice: &'static Preset,
-    selected: bool,
-    width: f32,
-    colors: Palette,
-) -> Response {
-    let (area, response) = ui.allocate_exact_size(vec2(width, 82.), Sense::click());
-    response.widget_info(|| {
-        WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, choice.name)
-    });
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    if !ui.is_rect_visible(area) {
-        return response;
-    }
-    let sample = choice.colors(ui.ctx().system_theme());
-    let p = ui.painter();
-    let card = Rect::from_min_size(area.min, vec2(area.width(), 60.));
-    if response.hovered() {
-        p.rect_filled(
-            area.expand(2.),
-            9,
-            theme::mix(colors.panel, colors.accent, 12),
-        );
-    }
-    let active = selected || response.has_focus();
-    let outline = if active || response.hovered() {
-        colors.accent
-    } else {
-        colors.line
-    };
-    p.rect_filled(card, 9, sample.panel);
-    let inset = card.shrink(5.);
-    let side = Rect::from_min_size(inset.min, vec2(inset.width() * 0.25, inset.height()));
-    p.rect_filled(side, 5, sample.rail);
-    let x = side.right() + 14.;
-    for n in 0..3 {
-        let y = inset.top() + (n + 1) as f32 * inset.height() / 4.;
-        let (left, right) = if n == 1 {
-            (sample.rail_accent, sample.accent)
-        } else {
-            (sample.rail_muted, sample.muted)
-        };
-        let bar = |x, length, color| {
-            p.rect_filled(
-                Rect::from_min_size(pos2(x, y - 1.5), vec2(length, 3.)),
-                1,
-                color,
-            );
-        };
-        bar(side.left() + 6., side.width() - 12., left);
-        p.circle_filled(pos2(x, y), 2., sample.accent);
-        bar(
-            x + 8.,
-            (inset.right() - x - 26.) * [0.94, 0.62, 0.79][n],
-            right,
-        );
-    }
-    p.rect_stroke(
-        card,
-        9,
-        Stroke::new(
-            if response.hovered() {
-                2.5_f32
-            } else if active {
-                2_f32
-            } else {
-                1_f32
-            },
-            outline,
-        ),
-        StrokeKind::Inside,
-    );
-    if selected {
-        let check = card.right_top() + vec2(-12., 12.);
-        p.circle_filled(check, 8., sample.fill);
-        p.text(
-            check,
-            Align2::CENTER_CENTER,
-            icon::CHECK,
-            FontId::proportional(12.),
-            sample.on_fill,
-        );
-    }
-    p.text(
-        area.center_bottom(),
-        Align2::CENTER_BOTTOM,
-        choice.name,
-        FontId::proportional(13.),
-        if selected { colors.accent } else { colors.ink },
-    );
-    response
-}
-
-fn appearance(ui: &mut Ui, app: &mut App, colors: Palette) {
-    let selected = app.settings.preview.unwrap_or(app.theme);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Палитра").size(14.).color(colors.muted));
-        ui.label(RichText::new(selected.name).color(colors.accent).size(14.));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = if app.settings.expanded {
-                "Свернуть"
-            } else {
-                "Все палитры"
-            };
-            let arrow = if app.settings.expanded {
-                icon::CARET_UP
-            } else {
-                icon::CARET_DOWN
-            };
-            if compact_button(ui, format!("{label}  {arrow}")).clicked() {
-                app.settings.expanded = !app.settings.expanded;
-            }
-        });
-    });
-    let themes = if app.settings.expanded {
-        theme::THEMES
-    } else {
-        &theme::THEMES[..6]
-    };
-    let reserved = if app.settings.error.is_some() {
-        280.
-    } else {
-        230.
-    };
-    let height = (ui.ctx().screen_rect().height() - reserved).clamp(110., 316.);
-    ScrollArea::vertical()
-        .id_salt(("palettes", app.settings.expanded))
-        .max_height(height)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let width = (ui.available_width() - 28.) / 3.;
-            ui.spacing_mut().item_spacing = vec2(10., 9.);
-            for row in themes.chunks(3) {
-                ui.horizontal(|ui| {
-                    for &item in row {
-                        if swatch(ui, item, selected.id == item.id, width, colors).clicked() {
-                            app.settings.preview = Some(item);
-                            app.settings.error = None;
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                });
-            }
-        });
 }
 
 fn shortcuts(ui: &mut Ui, app: &mut App, colors: Palette) {
@@ -311,7 +165,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
     let response = Modal::new(Id::new("settings"))
         .frame(Frame::new().fill(colors.panel).stroke(Stroke::new(1_f32, colors.line)).corner_radius(14).inner_margin(20))
         .show(ctx, |ui| {
-            ui.set_width(500.);
+            let appearance = !moving && !app.applying_keys && !confirming && app.settings.section == Section::Appearance;
+            ui.set_width(if appearance { (ctx.screen_rect().width() - 84.).clamp(500., 800.) } else { 500. });
             if moving || app.applying_keys {
                 ui.horizontal(|ui| {
                     ui.add(Spinner::new().color(colors.accent));
@@ -367,7 +222,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                         });
                     });
             } else if !confirming && app.settings.section == Section::Appearance {
-                appearance(ui, app, colors);
+                appearance::show(ui, app, colors);
             } else {
                 folder(ui, if confirming { "Текущая папка" } else { "Папка хранилища" }, app.storage_path());
                 if let Some(path) = &app.settings.destination {
@@ -404,6 +259,11 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                         close = app.save_theme();
                     }
                     close |= button(ui, "Отмена").clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let selected = app.settings.preview.unwrap_or(app.theme);
+                        ui.label(small("Тема").color(colors.muted));
+                        ui.label(bold(selected.name, 14.).color(colors.accent));
+                    });
                 });
             }
         });

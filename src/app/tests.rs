@@ -2168,3 +2168,147 @@ fn whole_note_picker_preserves_code_on_copy_edit_and_reopening() {
     assert_eq!(s.app.rows[0].body, edited);
     assert_eq!(s.app.rows[0].tags, ["код", "пример", "строка"]);
 }
+
+#[test]
+fn pins_drag_in_a_library_without_tags_and_escape_cancels() {
+    let mut s = Session::new();
+    for title in ["Обычная", "Первая", "Вторая", "Третья"] {
+        insert_note(&mut s, title, vec![]);
+    }
+    for i in (0..3).rev() {
+        let id = s.app.rows[i].id;
+        s.app
+            .db
+            .lock()
+            .unwrap()
+            .set_note_pin(id, None, true)
+            .unwrap();
+    }
+    s.app.refresh();
+    s.app.selected = 1;
+    let selected = s.app.rows[1].id;
+    let order = |s: &Session| s.app.rows.iter().map(|r| r.id).collect::<Vec<_>>();
+    let start = order(&s);
+    s.frame(RawInput::default());
+    let first = card_pos(&s, 0, "open");
+    let bottom = card_pos(&s, 2, "open") + egui::vec2(0., 10.);
+    let ordinary = card_pos(&s, 3, "open");
+    drag_to(&mut s, first, bottom, true);
+    drag_to(&mut s, first, ordinary, false);
+    drag_to(&mut s, ordinary, first, false);
+    assert_eq!(order(&s), start);
+    drag_to(&mut s, first, bottom, false);
+    assert_eq!(order(&s), [start[1], start[2], start[0], start[3]]);
+    assert_eq!(s.app.rows[s.app.selected].id, selected);
+    press_at(&mut s, bottom);
+    move_and_release(&mut s, first - egui::vec2(0., 10.));
+    assert_eq!(order(&s), start);
+    assert!(s.app.errors.is_empty());
+}
+
+#[test]
+fn reordering_note_pins_keeps_tagging_and_other_orders_intact() {
+    let mut s = tag_session();
+    insert_note(&mut s, "Ещё #работа", vec![]);
+    for row in &s.app.rows {
+        let mut db = s.app.db.lock().unwrap();
+        db.set_note_pin(row.id, None, true).unwrap();
+        db.set_note_pin(row.id, Some("работа"), true).unwrap();
+    }
+    s.app.changed();
+    let first = s.app.rows[0].id;
+    s.app.toggle_tag("#работа".into());
+    finish_sidebar_animation(&mut s);
+    let start = card_pos(&s, 0, "open");
+    let end = card_pos(&s, 1, "open");
+    drag_to(&mut s, start, end, false);
+    assert_eq!(s.app.rows[1].id, first);
+    assert_eq!(s.app.query, "#работа");
+    s.app.select_filter(Filter::All);
+    finish_sidebar_animation(&mut s);
+    assert_eq!(s.app.rows[0].id, first);
+    let source = card_pos(&s, 1, "open");
+    let tag = widget_pos(&s, ("filter-tag", "блог"));
+    drag_to(&mut s, source, tag, false);
+    assert_eq!(s.app.rows[0].id, first);
+    assert_eq!(s.app.rows[1].manual_tags(), ["блог"]);
+    assert!(s.app.errors.is_empty());
+}
+
+#[test]
+fn dragging_pinned_tags_by_handle_or_edge_keeps_nesting_explicit() {
+    let mut s = tag_session();
+    for path in ["работа", "блог"] {
+        s.app.toggle_tag_pin(path);
+    }
+    s.frame(RawInput::default());
+    let first = widget_pos(&s, ("filter-tag", "блог"));
+    let second = widget_pos(&s, ("filter-tag", "работа"));
+    let grip = egui::pos2(
+        s.ctx
+            .read_response(egui::Id::new(("filter-tag", "блог")))
+            .unwrap()
+            .rect
+            .right()
+            - 35.,
+        first.y,
+    );
+    drag_to(&mut s, grip, second, true);
+    drag_to(&mut s, grip, first - egui::vec2(0., 28.), false);
+    assert_eq!(s.app.catalog.pinned_tags, ["блог", "работа"]);
+    assert!(s.app.confirm.is_none());
+    drag_to(&mut s, grip, second, false);
+    assert_eq!(s.app.catalog.pinned_tags, ["работа", "блог"]);
+    assert!(s.app.confirm.is_none());
+    drag_to(&mut s, second, first - egui::vec2(0., 11.), false);
+    assert_eq!(s.app.catalog.pinned_tags, ["блог", "работа"]);
+    assert!(s.app.confirm.is_none());
+    drag_to(&mut s, first, second, false);
+    assert!(
+        matches!(&s.app.confirm, Some(Confirm::MoveOrMergeTag(plan)) if plan.to()=="работа/блог")
+    );
+    assert_eq!(s.app.rows[0].body, "Пример #блог/макеты #работа");
+}
+
+#[test]
+fn theme_search_filters_and_disambiguates_presets_in_the_smallest_window() {
+    let mut s = Session::new();
+    s.frame(RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(680., 420.),
+        )),
+        ..Default::default()
+    });
+    s.key(CTRL, Key::Num0);
+    for _ in 0..3 {
+        s.frame(RawInput::default());
+    }
+    let search = widget_pos(&s, "theme-search");
+    click(&mut s, search, egui::PointerButton::Primary);
+    s.event(Event::Text("rose pine".into()));
+    s.frame(RawInput::default());
+    click_label(&mut s, "Светлые");
+    assert!(s
+        .ctx
+        .read_response(egui::Id::new(("theme", "bear-rose-pine")))
+        .is_none());
+    click_label(&mut s, "Rosé Pine Dawn");
+    assert_eq!(s.app.settings.preview.unwrap().id, "bear-rose-pine-dawn");
+    click_label(&mut s, "Применить");
+    assert!(!s.app.settings.open);
+    assert_eq!(s.app.location.theme_id().unwrap(), "bear-rose-pine-dawn");
+    s.key(CTRL, Key::Num0);
+    s.app.settings.themes.query = "Dracula".into();
+    for _ in 0..3 {
+        s.frame(RawInput::default());
+    }
+    for id in ["bear-dracula", "dracula"] {
+        assert!(s.ctx.read_response(egui::Id::new(("theme", id))).is_some());
+    }
+    let choice = widget_pos(&s, ("theme", "bear-dracula"));
+    click(&mut s, choice, egui::PointerButton::Primary);
+    assert_eq!(s.app.settings.preview.unwrap().id, "bear-dracula");
+    s.key(Modifiers::NONE, Key::Escape);
+    assert_eq!(s.app.theme.id, "bear-rose-pine-dawn");
+}
