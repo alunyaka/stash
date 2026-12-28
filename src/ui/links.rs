@@ -27,6 +27,7 @@ enum Request {
     Tag(String),
     Follow(Option<Target>, Target),
     Show(Target),
+    Create(Option<Target>, String),
     Back,
 }
 
@@ -54,16 +55,48 @@ pub(super) fn inline(response: Response, label: &str) {
 
 fn inline_from(response: Response, label: &str, source: Option<Target>) {
     let ctx = response.ctx.clone();
-    if let Some(item) = catalog(&ctx).resolve(label) {
+    let index = catalog(&ctx);
+    if let Some(item) = index.resolve(label) {
         if response.clicked() {
             request(&ctx, Request::Follow(source, item.target));
         }
+        preview(response, &index, item);
+    } else if index.can_create(label) {
+        if response.clicked() {
+            request(&ctx, Request::Create(source, label.trim().to_owned()));
+        }
         response
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(tooltip(item));
+            .on_hover_text(format!("Создать заметку «{label}»"));
     } else {
         response.on_hover_text("Объект не найден или название неоднозначно. Выберите ссылку из подсказок при редактировании.");
     }
+}
+
+fn preview(response: Response, index: &Links, item: &Item) {
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_ui(|ui| {
+            ui.set_max_width(340.);
+            let c = palette(ui.ctx());
+            let (glyph, ty) = kind(item.target);
+            ui.label(small(format!("{glyph}  {ty}")).color(c.accent));
+            ui.label(bold(&item.label, 15.));
+            if let Some(text) = index
+                .preview(item.target)
+                .filter(|v| v.trim() != item.title)
+            {
+                let text = if let Target::Snippet(_) = item.target {
+                    RichText::new(text).font(fonts::code(ui.ctx(), 13.))
+                } else {
+                    RichText::new(text).size(14.)
+                };
+                ui.label(text);
+            }
+            if !matches!(item.target, Target::File(..)) {
+                ui.label(small(&item.context).color(c.muted));
+            }
+        });
 }
 
 fn tooltip(item: &Item) -> String {
@@ -109,6 +142,23 @@ pub(super) fn trail(app: &App, ctx: &Context) {
 // Use the same small related-object rows below a note, on a task or in a
 // file preview. Never inject titles, links or metadata into a code selection.
 pub(super) fn related(ui: &mut Ui, index: &Links, source: Target, limit: usize) {
+    let missing = index.missing(source);
+    if !missing.is_empty() {
+        ui.add_space(5.);
+        let c = palette(ui.ctx());
+        ui.label(bold(format!("Неразрешённые ссылки  ·  {}", missing.len()), 13.).color(c.muted));
+        for label in missing.iter().take(limit) {
+            let row = ui.add(
+                Label::new(RichText::new(format!("[[{label}]]")).color(c.accent))
+                    .truncate()
+                    .sense(Sense::click()),
+            );
+            inline_from(row, label, Some(source));
+        }
+        if missing.len() > limit && compact_button(ui, "Все ссылки").clicked() {
+            show(ui.ctx(), source);
+        }
+    }
     let incoming = index.backlinks(source);
     let mut outgoing = index.outgoing(source);
     if matches!(source, Target::Note(_)) {
@@ -131,6 +181,13 @@ pub(super) fn related(ui: &mut Ui, index: &Links, source: Target, limit: usize) 
         for item in items.into_iter().take(limit) {
             if link_row(ui, item) {
                 request(ui.ctx(), Request::Follow(Some(source), item.target));
+            }
+            if let Some(sentence) = index
+                .excerpt(item.target, source)
+                .filter(|_| heading == "Обратные ссылки")
+            {
+                ui.add(Label::new(small(sentence).color(c.muted)).truncate())
+                    .on_hover_text(sentence);
             }
         }
         ui.add_space(4.);
@@ -181,7 +238,7 @@ pub(crate) struct Dialog {
 
 impl Dialog {
     fn new(index: &Links, source: Target) -> Self {
-        let adding = !index.has_links(source);
+        let adding = !index.has_links(source) && !index.unresolved(source);
         Self {
             source,
             adding,
@@ -290,7 +347,17 @@ fn dialog(ui: &mut Ui, d: &mut Dialog, index: &Links, source: &Item) -> (Option<
         });
     } else {
         area.show(ui, |ui| {
-            if incoming.is_empty() && outgoing.is_empty() {
+            if index.unresolved(d.source) {
+                ui.label(bold("Неразрешённые ссылки", 14.));
+                for label in index.missing(d.source) {
+                    let r = ui.add(
+                        Label::new(RichText::new(format!("[[{label}]]")).color(c.accent))
+                            .truncate()
+                            .sense(Sense::click()),
+                    );
+                    inline_from(r, label, Some(d.source));
+                }
+            } else if incoming.is_empty() && outgoing.is_empty() {
                 ui.label(small("Связей пока нет").color(c.muted));
             }
             for (heading, items, from) in [
@@ -336,6 +403,10 @@ pub(super) fn process(app: &mut App, ctx: &Context) {
         return;
     }
     match next {
+        Some(Request::Create(source, label)) => {
+            app.link_dialog = None;
+            app.create_linked_note(source, &label);
+        }
         Some(Request::Back) => app.previous_link(),
         Some(Request::Tag(query)) => app.tag_clicked(ctx, query),
         Some(Request::Follow(Some(source), t)) => app.follow_link(Some(source), t),

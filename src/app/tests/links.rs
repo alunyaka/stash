@@ -137,3 +137,27 @@ fn binary_file_link_only_shows_metadata_and_backlinks() {
     assert!(s.app.link_dialog.is_none());
     assert!(s.app.errors.is_empty());
 }
+
+#[test]
+fn clicking_missing_link_creates_once_and_preserves_a_draft() {
+    let mut s = Session::new();
+    resize_main_window(&mut s, 1240., 780.);
+    insert_note(
+        &mut s,
+        "Документы\n\nОткрыть [[Новая страница|здесь]]",
+        vec![],
+    );
+    let from = s.app.rows[0].id;
+    s.app.draft.body = "Черновик".into();
+    finish_sidebar_animation(&mut s);
+    assert!(s.app.links.unresolved(Target::Note(from)));
+    hit_text(&mut s, "Открыть здесь", "здесь", 515.);
+    assert_eq!(s.app.rows[s.app.selected].body, "# Новая страница");
+    assert_eq!(s.app.draft.body, "Черновик");
+    assert!(!s.app.links.unresolved(Target::Note(from)));
+    assert!(painted_text(&mut s, "Обратные ссылки").is_some());
+    s.key(Modifiers::ALT, Key::ArrowLeft);
+    assert_eq!(s.app.rows[s.app.selected].id, from);
+    s.app.create_linked_note(None, "Новая страница");
+    assert_eq!(s.app.rows.len(), 2);
+}

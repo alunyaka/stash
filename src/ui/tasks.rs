@@ -704,7 +704,7 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                             action = Some(a);
                         }
                         let target = stash::store::links::Target::Task(t.entry_id, t.marker);
-                        if app.links.has_links(target) {
+                        if app.links.has_links(target) || app.links.unresolved(target) {
                             ui.indent(target, |ui| links::related(ui, &app.links, target, 2));
                         }
                     }

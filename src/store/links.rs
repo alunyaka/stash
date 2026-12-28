@@ -69,6 +69,9 @@ impl Links {
         let label = label.trim();
         !label.is_empty()
             && label.chars().count() <= 128
+            && !crate::tags::inline(label)
+                .iter()
+                .any(|tag| crate::snippets::is_snippet(tag))
             && !label.contains(['\n', '\r', '[', ']', '|'])
             && heading(&format!("# {label}")) == label
             && !self.reserved.contains(&key(label))

@@ -52,6 +52,28 @@ impl App {
         self.trail.push(origin);
     }
 
+    pub(crate) fn create_linked_note(&mut self, source: Option<Target>, label: &str) {
+        if !self.links.can_create(label) {
+            return;
+        }
+        let result = self.db.lock().unwrap().insert(&Draft {
+            body: format!("# {label}"),
+            ..Default::default()
+        });
+        match result {
+            Ok(id) => {
+                self.changed();
+                if source.is_some() {
+                    self.follow_link(source, Target::Note(id));
+                } else {
+                    self.open_target(Target::Note(id));
+                }
+                self.say("Заметка создана · Ctrl+E для редактирования");
+            }
+            Err(err) => self.error(err),
+        }
+    }
+
     pub(crate) fn open_target(&mut self, target: Target) {
         let source = if matches!(self.page, Page::List | Page::Detail) {
             self.rows.get(self.selected).map(|row| {
