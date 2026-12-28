@@ -29,6 +29,14 @@ pub struct Item {
     pub context: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Anchor {
+    #[default]
+    Top,
+    Heading(String),
+    Line(usize),
+}
+
 #[derive(Default, Debug)]
 pub struct Links {
     items: Vec<Item>,
@@ -54,7 +62,40 @@ impl Links {
     }
 
     pub fn resolve(&self, label: &str) -> Option<&Item> {
-        self.get(*self.names.get(&key(label))?)
+        self.destination(label).map(|(item, _)| item)
+    }
+
+    /// Literal names win. Keep a saved anchored spelling bound to its original
+    /// node when the base name is later changed or reused by a different item.
+    pub fn destination(&self, label: &str) -> Option<(&Item, Anchor)> {
+        let name = key(label);
+        let exact = self.names.get(&name).and_then(|t| self.get(*t));
+        if self.reserved.contains(&name) && exact.is_none() {
+            return None;
+        }
+        if let Some(item) = exact {
+            if key(&item.label) == name || key(&item.title) == name {
+                return Some((item, Anchor::Top));
+            }
+        }
+        let base = |prefix: &str| {
+            exact.or_else(|| self.names.get(&key(prefix)).and_then(|t| self.get(*t)))
+        };
+        if let Some((prefix, heading)) = label.rsplit_once('#') {
+            if let Some(item) = base(prefix).filter(|i| matches!(i.target, Target::Note(_))) {
+                if !heading.trim().is_empty() {
+                    return Some((item, Anchor::Heading(heading.trim().to_owned())));
+                }
+            }
+        }
+        if let Some((prefix, number)) = label.rsplit_once(':') {
+            if let Some(item) = base(prefix).filter(|i| matches!(i.target, Target::File(..))) {
+                if let Ok(line @ 1..) = number.trim().parse::<usize>() {
+                    return Some((item, Anchor::Line(line)));
+                }
+            }
+        }
+        exact.map(|i| (i, Anchor::Top))
     }
 
     pub fn unresolved(&self, source: Target) -> bool {
@@ -434,7 +475,7 @@ impl Links {
         let mut edges = HashSet::new();
         for (source, label) in refs {
             let name = &key(label);
-            let Some(&dest) = self.names.get(name) else {
+            let Some(dest) = self.resolve(label).map(|item| item.target) else {
                 let list = self.missing.entry(*source).or_default();
                 if !list.contains(label) {
                     list.push(label.clone());

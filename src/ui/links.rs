@@ -1,7 +1,7 @@
 //! Local links never leave Stash. Each viewport shares the same immutable
 //! library snapshot. Apply a click after painting to avoid invalidating rows.
 use super::*;
-use stash::store::links::{Item, Links, Target};
+use stash::store::links::{Anchor, Item, Links, Target};
 use std::sync::Arc;
 
 pub(super) fn install(ctx: &Context, value: Arc<Links>) {
@@ -25,7 +25,7 @@ pub(super) fn kind(t: Target) -> (&'static str, &'static str) {
 #[derive(Clone)]
 enum Request {
     Tag(String),
-    Follow(Option<Target>, Target),
+    Follow(Option<Target>, Target, Anchor),
     Show(Target),
     Create(Option<Target>, String),
     Back,
@@ -56,9 +56,9 @@ pub(super) fn inline(response: Response, label: &str) {
 fn inline_from(response: Response, label: &str, source: Option<Target>) {
     let ctx = response.ctx.clone();
     let index = catalog(&ctx);
-    if let Some(item) = index.resolve(label) {
+    if let Some((item, anchor)) = index.destination(label) {
         if response.clicked() {
-            request(&ctx, Request::Follow(source, item.target));
+            request(&ctx, Request::Follow(source, item.target, anchor));
         }
         preview(response, &index, item);
     } else if index.can_create(label) {
@@ -180,7 +180,10 @@ pub(super) fn related(ui: &mut Ui, index: &Links, source: Target, limit: usize) 
         });
         for item in items.into_iter().take(limit) {
             if link_row(ui, item) {
-                request(ui.ctx(), Request::Follow(Some(source), item.target));
+                request(
+                    ui.ctx(),
+                    Request::Follow(Some(source), item.target, Anchor::Top),
+                );
             }
             if let Some(sentence) = index
                 .excerpt(item.target, source)
@@ -409,8 +412,19 @@ pub(super) fn process(app: &mut App, ctx: &Context) {
         }
         Some(Request::Back) => app.previous_link(),
         Some(Request::Tag(query)) => app.tag_clicked(ctx, query),
-        Some(Request::Follow(Some(source), t)) => app.follow_link(Some(source), t),
-        Some(Request::Follow(None, t)) => app.open_target(t),
+        Some(Request::Follow(source, t, anchor)) => {
+            app.link_dialog = None;
+            if source.is_some() {
+                app.follow_link(source, t);
+            } else {
+                app.open_target(t);
+            }
+            match anchor {
+                Anchor::Top => {}
+                Anchor::Line(n) => app.file_browser.jump_to_line(n),
+                Anchor::Heading(h) => ctx.data_mut(|d| d.insert_temp(Id::new("jump-heading"), h)),
+            }
+        }
         Some(Request::Show(source)) => {
             app.viewer = None;
             app.link_dialog = Some(Dialog::new(&app.links, source));

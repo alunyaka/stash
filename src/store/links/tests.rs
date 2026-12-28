@@ -369,3 +369,33 @@ fn active_missing_and_excerpts_follow_creation_archive_and_restore() -> Result<(
     assert!(!links.can_create("Доклад"));
     Ok(())
 }
+
+#[test]
+fn anchors_bind_targets_and_respect_literal_names() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let id = store.insert(&note("# Отчёт\n\n## Итоги"))?;
+    let literal = store.insert(&note("# Место#1"))?;
+    let path = dir.path().join("test.log");
+    std::fs::write(&path, "1\n2\n3")?;
+    let file = store.insert(&Draft {
+        files: vec![Incoming::File(path)],
+        ..Default::default()
+    })?;
+    let from = store.insert(&note(
+        "Ссылки\n[[Отчёт#Итоги|сюда]] [[test.log:3]] [[Место#1]]",
+    ))?;
+    let links = store.links()?;
+    assert_eq!(links.outgoing(Note(from)).len(), 3);
+    assert_eq!(links.destination("test.log:3").unwrap().1, Anchor::Line(3));
+    assert_eq!(links.resolve("test.log:3").unwrap().target, File(file, 0));
+    assert!(links.resolve("test.log:0").is_none());
+    assert_eq!(links.destination("Место#1").unwrap().1, Anchor::Top);
+    assert_eq!(links.resolve("Место#1").unwrap().target, Note(literal));
+    store.update(id, &note("# Обзор\n\n## Итоги"))?;
+    let links = store.links()?;
+    let (item, anchor) = links.destination("Отчёт#Итоги").unwrap();
+    assert_eq!(item.target, Note(id));
+    assert_eq!(anchor, Anchor::Heading("Итоги".into()));
+    Ok(())
+}
