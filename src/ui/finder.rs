@@ -1,7 +1,7 @@
 //! Global search owns its own query and selection. Showing or dismissing it
 //! must not disturb the library, a pending edit, or the quick note.
 use super::*;
-use crate::store::{Entry, Store};
+use crate::store::{Entry, Filter, Store};
 
 const WIDTH: f32 = 620.;
 const BAR: f32 = 72.;
@@ -138,14 +138,32 @@ impl Finder {
                 return;
             }
         }
-        match db.search_tags(&self.query, false, LIMIT, true) {
+        match db.list_page(&self.query, Filter::All, LIMIT, true, None) {
             Ok(notes) => self.results = notes,
             Err(e) => self.error = Some(format!("Ошибка поиска. {e}")),
         }
     }
 
+    fn load_selection(&mut self, db: &Store) -> bool {
+        let Some(row) = self.results.get_mut(self.selected) else {
+            return false;
+        };
+        if let Err(e) = db.load_body(row) {
+            self.error = Some(format!("Не удалось открыть запись. {e}"));
+            return false;
+        }
+        true
+    }
+
+    fn compact_selection(&mut self) {
+        if let Some(row) = self.results.get_mut(self.selected) {
+            row.compact_body();
+        }
+    }
+
     fn step(&mut self, delta: isize) {
-        if self.len() > 0 {
+        if self.len() > 1 {
+            self.compact_selection();
             self.selected =
                 (self.selected as isize + delta).rem_euclid(self.len() as isize) as usize;
         }
@@ -343,6 +361,9 @@ impl Finder {
                 if self.query.trim().is_empty() {
                     return;
                 }
+                if self.preview && self.error.is_none() && !self.load_selection(db) {
+                    choose = false;
+                }
                 ui.separator();
                 if self.len() == 0 || self.error.is_some() {
                     let error = self.error.as_deref();
@@ -462,6 +483,11 @@ impl Finder {
         } else if choose {
             if !self.tags.is_empty() {
                 self.complete(ctx);
+            } else if matches!(action, Some(Action::Copy | Action::Paste))
+                && !self.load_selection(db)
+            {
+                // A failed read must never put the truncated list text on the clipboard.
+                ctx.request_repaint();
             } else if let Some(entry) = self.results.get(self.selected) {
                 if action == Some(Action::Paste) {
                     #[cfg(windows)]
@@ -490,6 +516,9 @@ impl Finder {
                     return Some(result);
                 }
             }
+        }
+        if !self.preview {
+            self.compact_selection();
         }
         if self.visible && old_height != self.height() {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, self.height())));
@@ -777,9 +806,10 @@ mod tests {
     fn keyboard_picks_result_by_id_and_copy_leaves_library_alone() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = Store::open(dir.path()).unwrap();
+        let body = |n| format!("Задача {n}\n{}\nКонец {n}", "текст ".repeat(240));
         for n in 1..=8 {
             db.insert(&Draft {
-                body: format!("Задача {n}"),
+                body: body(n),
                 ..Draft::default()
             })
             .unwrap();
@@ -818,13 +848,18 @@ mod tests {
         key(&mut finder, Key::ArrowUp, Modifiers::NONE, false);
         assert_eq!(finder.selected, 7);
         assert_eq!(finder.height(), 410.);
+        assert!(finder.results.iter().all(|row| !row.has_full_body()));
         let (result, _) = key(&mut finder, Key::Tab, Modifiers::NONE, false);
         assert!(finder.preview && result.is_none() && finder.visible());
         assert_eq!(finder.query, "зад");
+        assert_eq!(finder.results[7].body, body(1));
         key(&mut finder, Key::ArrowDown, Modifiers::NONE, false);
         assert!(finder.preview && finder.selected == 0);
+        assert_eq!(finder.results[0].body, body(8));
+        assert!(finder.results[1..].iter().all(|row| !row.has_full_body()));
         key(&mut finder, Key::Tab, Modifiers::NONE, false);
         assert!(!finder.preview && finder.visible());
+        assert!(finder.results.iter().all(|row| !row.has_full_body()));
         key(&mut finder, Key::ArrowUp, Modifiers::NONE, false);
         key(&mut finder, Key::Tab, Modifiers::NONE, false);
         key(&mut finder, Key::Escape, Modifiers::NONE, false);
@@ -862,6 +897,28 @@ mod tests {
             .platform_output
             .commands
             .iter()
-            .any(|cmd| matches!(cmd, OutputCommand::CopyText(text) if text == "Задача 8")));
+            .any(|cmd| matches!(cmd, OutputCommand::CopyText(text) if *text == body(8))));
+        // Direct copy without opening a preview must also read the entire note.
+        finder.visible = true;
+        finder.query = "задача".into();
+        finder.invalidate();
+        let (_, copied) = key(&mut finder, Key::Enter, Modifiers::CTRL, false);
+        assert!(copied
+            .platform_output
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, OutputCommand::CopyText(text) if *text == body(8))));
+        // A stale search hit must never copy the abbreviated row as a fallback.
+        finder.visible = true;
+        finder.query = "задача".into();
+        finder.update_results(&db, &[]);
+        finder.results[0].id = i64::MAX;
+        let (_, failed) = key(&mut finder, Key::Enter, Modifiers::CTRL, false);
+        assert!(finder.visible() && finder.error.is_some());
+        assert!(!failed
+            .platform_output
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, OutputCommand::CopyText(_))));
     }
 }
