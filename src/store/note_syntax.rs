@@ -175,8 +175,11 @@ mod tests {
             body: "- [ ] задача #рабочее".into(),
             ..Default::default()
         })?;
-        db.db
-            .execute("ALTER TABLE entries DROP COLUMN syntax", [])?;
+        // Recreate the pre-syntax schema, which also lacked its partial index.
+        db.db.execute_batch(
+            "DROP INDEX snippet_entries;
+             ALTER TABLE entries DROP COLUMN syntax;",
+        )?;
         drop(db);
         let mut db = Store::open(dir.path())?;
         assert_eq!(db.search("#рабочее", false, 1)?[0].syntax, None);
