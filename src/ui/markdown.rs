@@ -1,16 +1,75 @@
 //! Markdown preview. Only task checkboxes can request a change to the source.
 pub(super) mod syntax;
-use super::{palette, Palette};
+use super::{fonts, palette, Palette};
 use eframe::egui::{text::LayoutJob, *};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use stash::store::tasks::Task;
-use std::{borrow::Cow, ops::Range};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 fn parse(body: &str) -> Parser<'_> {
     Parser::new_ext(
         body,
         Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH,
     )
+}
+
+// Cache only offsets. When the user changes the code font, the same ranges
+// can be applied immediately without parsing the unchanged document again.
+#[derive(Default)]
+struct CodeSpans;
+
+impl cache::ComputerMut<&str, Arc<[Range<usize>]>> for CodeSpans {
+    fn compute(&mut self, body: &str) -> Arc<[Range<usize>]> {
+        parse(body)
+            .into_offset_iter()
+            .filter_map(|(event, range)| {
+                matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))).then_some(range)
+            })
+            .collect()
+    }
+}
+
+// Split existing schedule highlights at code boundaries without altering the
+// editable source, tag positions or timestamp colours. Both streams are sorted.
+pub(super) fn style_source(ctx: &Context, job: &mut LayoutJob) {
+    let text = job.text.as_str();
+    if text.len() > super::task_input::MAX_LIVE_BYTES
+        || !(text.contains(['`', '\t']) || text.contains("~~~") || text.contains("    "))
+    {
+        return;
+    }
+    type Cache = cache::FrameCache<Arc<[Range<usize>]>, CodeSpans>;
+    let ranges = ctx.memory_mut(|m| m.caches.cache::<Cache>().get(text));
+    if ranges.is_empty() {
+        return;
+    }
+    let font = fonts::code(ctx, 14.);
+    let mut code = ranges.iter().peekable();
+    for mut section in std::mem::take(&mut job.sections) {
+        while let Some(range) = code.peek() {
+            if section.byte_range.is_empty() || range.start >= section.byte_range.end {
+                break;
+            }
+            if range.end <= section.byte_range.start {
+                code.next();
+                continue;
+            }
+            if section.byte_range.start < range.start {
+                let mut left = section.clone();
+                left.byte_range.end = range.start;
+                job.sections.push(left);
+                section.byte_range.start = range.start;
+            }
+            let mut run = section.clone();
+            run.byte_range.end = range.end.min(section.byte_range.end);
+            run.format.font_id = font.clone();
+            section.byte_range.start = run.byte_range.end;
+            job.sections.push(run);
+        }
+        if !section.byte_range.is_empty() {
+            job.sections.push(section);
+        }
+    }
 }
 
 // Keep the preview bounded. Omit only metadata attached to real list
@@ -167,7 +226,7 @@ struct Block<'a> {
 }
 
 impl Block<'_> {
-    fn append(&mut self, text: &str, kind: Inline, quote: bool, colors: &Palette) {
+    fn append(&mut self, ui: &Ui, text: &str, kind: Inline, quote: bool, colors: &Palette) {
         if text.is_empty() {
             return;
         }
@@ -188,15 +247,19 @@ impl Block<'_> {
         let link = self.link.is_some();
         let done = matches!(self.marker, Some(Marker::Task(true, _)));
         let emphasized = self.heading.is_some() || self.strong > 0;
-        let font_id = if kind == Inline::Code {
-            FontId::monospace(size - 2.)
-        } else if emphasized {
-            super::bold_font(size)
-        } else if kind == Inline::Tag {
-            FontId::proportional(size - 1.)
+        let (base, font_id) = if kind == Inline::Code {
+            (size - 2., fonts::code(ui.ctx(), size - 2.))
         } else {
-            FontId::proportional(size)
+            let base = if !emphasized && kind == Inline::Tag {
+                size - 1.
+            } else {
+                size
+            };
+            (base, fonts::note(ui.ctx(), base, emphasized))
         };
+        // Inline code may be larger than the surrounding text. Keep each run's
+        // own leading and let egui use the tallest run when it wraps a line.
+        let line = (line * font_id.size / base).max(ui.fonts(|f| f.row_height(&font_id)));
         let color = if link {
             colors.accent
         } else if done {
@@ -268,6 +331,7 @@ impl Block<'_> {
                 .stroke(Stroke::new(1_f32, colors.accent.gamma_multiply(0.14)))
                 .corner_radius(6);
         }
+        let mut first_line = 22.;
         let rect = frame
             .inner_margin(margin)
             .show(ui, |ui| {
@@ -277,7 +341,7 @@ impl Block<'_> {
                 if let Some(lang) = block.language {
                     code_block(ui, &lang, &block.text.text, colors);
                 } else if !block.text.text.is_empty() {
-                    paragraph(ui, block.text, &block.links, &block.inline, colors);
+                    first_line = paragraph(ui, block.text, &block.links, &block.inline, colors);
                 } else {
                     ui.add_space(22.);
                 }
@@ -295,7 +359,11 @@ impl Block<'_> {
                 colors.accent,
             );
         }
-        let center = rect.left_top() + vec2(indent as f32 - 16., margin.top as f32 + 10.5);
+        let center = rect.left_top()
+            + vec2(
+                indent as f32 - 16.,
+                margin.top as f32 + first_line * 0.5 - 0.5,
+            );
         match block.marker {
             Some(Marker::Bullet) => {
                 p.circle_filled(center, if depth > 1 { 2. } else { 2.5 }, colors.muted);
@@ -305,7 +373,7 @@ impl Block<'_> {
                     center + vec2(7., 0.),
                     Align2::RIGHT_CENTER,
                     format!("{n}."),
-                    FontId::proportional(15.),
+                    fonts::note(ui.ctx(), 15., false),
                     colors.muted,
                 );
             }
@@ -441,7 +509,7 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
             ScrollArea::horizontal()
                 .id_salt(ui.next_auto_id())
                 .show(ui, |ui| {
-                    let job = syntax::highlight(language, text, colors);
+                    let job = syntax::highlight(language, text, colors, fonts::code(ui.ctx(), 14.));
                     ui.add(Label::new(job).extend().selectable(true));
                 });
         });
@@ -455,10 +523,11 @@ fn paragraph(
     links: &[(Range<usize>, String)],
     inline: &[Inline],
     colors: &Palette,
-) {
+) -> f32 {
     let tail = inline.last().copied().map_or(0., Inline::padding);
     text.wrap.max_width = (ui.available_width() - tail).max(1.);
     let galley = ui.fonts(|f| f.layout_job(text));
+    let first_line = galley.rows.first().map_or(22., |row| row.rect.height());
     let background = inline
         .iter()
         .any(|kind| *kind != Inline::Text)
@@ -496,10 +565,10 @@ fn paragraph(
         ui.painter().set(layer, Shape::Vec(shapes));
     }
     if links.is_empty() {
-        return;
+        return first_line;
     }
     let Some(pos) = response.hover_pos() else {
-        return;
+        return first_line;
     };
     let offset = pos - response.rect.min;
     let section = galley
@@ -523,6 +592,7 @@ fn paragraph(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(url);
     }
+    first_line
 }
 
 pub(super) fn render(ui: &mut Ui, body: &str, tasks: &[&Task]) -> Option<usize> {
@@ -612,7 +682,7 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
             Event::Start(Tag::Paragraph) if depth == 0 && !quote => {
                 let prefix = body[..span.start].rsplit('\n').next().unwrap_or_default();
                 if !prefix.is_empty() && prefix.trim().is_empty() {
-                    block.append(prefix, Inline::Text, quote, &colors);
+                    block.append(ui, prefix, Inline::Text, quote, &colors);
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
@@ -660,24 +730,36 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
                     if tag.start <= start {
                         continue;
                     }
-                    block.append(&body[start..tag.start - 1], Inline::Text, quote, &colors);
-                    block.append(&body[tag.start - 1..tag.end], Inline::Tag, quote, &colors);
+                    block.append(
+                        ui,
+                        &body[start..tag.start - 1],
+                        Inline::Text,
+                        quote,
+                        &colors,
+                    );
+                    block.append(
+                        ui,
+                        &body[tag.start - 1..tag.end],
+                        Inline::Tag,
+                        quote,
+                        &colors,
+                    );
                     start = tag.end;
                 }
-                block.append(&body[start..span.end], Inline::Text, quote, &colors);
+                block.append(ui, &body[start..span.end], Inline::Text, quote, &colors);
             }
             Event::Text(s) | Event::Html(s) | Event::InlineHtml(s) => {
-                block.append(&s, Inline::Text, quote, &colors)
+                block.append(ui, &s, Inline::Text, quote, &colors)
             }
-            Event::Code(s) => block.append(&s, Inline::Code, quote, &colors),
+            Event::Code(s) => block.append(ui, &s, Inline::Code, quote, &colors),
             Event::SoftBreak | Event::HardBreak => {
-                block.append("\n", Inline::Text, quote, &colors);
+                block.append(ui, "\n", Inline::Text, quote, &colors);
                 // Keep indentation in pasted snippets outside Markdown fences.
                 if depth == 0 && !quote {
                     let rest = &body[span.end..];
                     let indent = rest.len() - rest.trim_start_matches([' ', '\t']).len();
                     if indent > 0 {
-                        block.append(&rest[..indent], Inline::Text, quote, &colors);
+                        block.append(ui, &rest[..indent], Inline::Text, quote, &colors);
                     }
                 }
             }
@@ -886,6 +968,76 @@ mod tests {
         };
         assert_eq!(style("#код").font_id.family, FontFamily::Monospace);
         assert!(style("#ссылка").underline.width > 0.);
+    }
+
+    #[test]
+    fn custom_note_and_code_fonts_are_independent_in_markdown_and_plain_text() {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut prefs = stash::typography::Fonts::default();
+        prefs.note.family = "Ubuntu Light".into();
+        prefs.note.size = 21;
+        prefs.code.size = 18;
+        fonts::apply(&ctx, &prefs).unwrap();
+        let output = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                render(ui, "# Тема\n\nСм. `файл`\n\n~~~sql\nSELECT 1\n~~~", &[]);
+                super::super::note_syntax::read(ui, "Пример", "text");
+                super::super::note_syntax::read(ui, "SELECT 2", "sql");
+            });
+        });
+        let section = |text, index: usize| &galley(&output, text).job.sections[index].format;
+        assert_eq!(section("Тема", 0).font_id, fonts::note(&ctx, 29., true));
+        let note = fonts::note(&ctx, 16., false);
+        let code = fonts::code(&ctx, 14.);
+        assert_eq!(note.size, 21.);
+        assert_eq!(code.size, 18.);
+        assert_ne!(note.family, FontFamily::Proportional);
+        assert_eq!(section("См. файл", 0).font_id, note);
+        assert_eq!(section("Пример", 0).font_id, note);
+        assert_eq!(section("См. файл", 1).font_id, code);
+        for text in ["SELECT 1", "SELECT 2"] {
+            for part in &galley(&output, text).job.sections {
+                assert_eq!(part.format.font_id, code);
+                assert_eq!(part.format.line_height, Some(27.));
+            }
+        }
+    }
+
+    #[test]
+    fn editor_keeps_source_and_highlight_ranges_when_code_uses_another_face() {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let input = "Текст `завтра в 10:00` здесь\n\n~~~sql\nSELECT 1\n~~~";
+        let start = input.find("завтра").unwrap();
+        let end = input.find(" в ").unwrap();
+        let mut job = LayoutJob::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                job = super::super::task_input::highlight_job(
+                    ui,
+                    input,
+                    200.,
+                    fonts::note(ctx, 16., false),
+                    std::slice::from_ref(&(start..end)),
+                );
+                style_source(ctx, &mut job);
+            });
+        });
+        assert_eq!(job.text, input);
+        let mut cursor = 0;
+        for part in &job.sections {
+            assert_eq!(part.byte_range.start, cursor);
+            let code = input.find('`').unwrap()..=input.rfind('`').unwrap();
+            let in_code = code.contains(&cursor) || cursor >= input.find("~~~").unwrap();
+            assert_eq!(part.format.font_id.family == FontFamily::Monospace, in_code);
+            assert_eq!(
+                part.format.underline.width > 0.,
+                part.byte_range == (start..end)
+            );
+            cursor = part.byte_range.end;
+        }
+        assert_eq!(cursor, input.len());
     }
 
     #[test]

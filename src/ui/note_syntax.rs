@@ -83,13 +83,13 @@ pub(super) fn picker(ui: &mut Ui, syntax: &mut Option<String>, compact: bool) ->
     changed
 }
 
-fn highlight(text: &str, syntax: &str, c: &Palette) -> text::LayoutJob {
+fn highlight(text: &str, syntax: &str, c: &Palette, font: FontId) -> text::LayoutJob {
     let lang = if syntax == "auto" {
         markdown::syntax::label("", text)
     } else {
         syntax
     };
-    markdown::syntax::highlight(lang, text, c)
+    markdown::syntax::highlight(lang, text, c, font)
 }
 
 pub(super) fn editor(
@@ -100,28 +100,30 @@ pub(super) fn editor(
     height: f32,
 ) -> Response {
     let colors = palette(ui.ctx());
-    let mut layouter = |ui: &Ui, text: &str, width: f32| {
-        let mut job = highlight(text, syntax, &colors);
-        job.wrap.max_width = width;
-        ui.fonts(|fonts| fonts.layout_job(job))
-    };
-    TextEdit::multiline(body)
+    let editor = TextEdit::multiline(body)
         .id(id)
-        .font(FontId::monospace(14.))
-        .code_editor()
-        .layouter(&mut layouter)
         .frame(false)
         .desired_width(f32::INFINITY)
         .min_size(vec2(ui.available_width(), height))
-        .desired_rows(3)
-        .hint_text(
-            RichText::new(if syntax == "text" {
-                "Введите текст…"
-            } else {
-                "Вставьте код без разметки…"
-            })
-            .color(colors.muted),
-        )
+        .desired_rows(3);
+    if syntax == "text" {
+        return editor
+            .font(fonts::note(ui.ctx(), 16., false))
+            .hint_text(RichText::new("Введите текст…").color(colors.muted))
+            .show(ui)
+            .response;
+    }
+    let font = fonts::code(ui.ctx(), 14.);
+    let mut layouter = |ui: &Ui, text: &str, width: f32| {
+        let mut job = highlight(text, syntax, &colors, font.clone());
+        job.wrap.max_width = width;
+        ui.fonts(|f| f.layout_job(job))
+    };
+    editor
+        .code_editor()
+        .font(font.clone())
+        .layouter(&mut layouter)
+        .hint_text(RichText::new("Вставьте код без разметки…").color(colors.muted))
         .show(ui)
         .response
 }
@@ -130,13 +132,13 @@ pub(super) fn read(ui: &mut Ui, text: &str, syntax: &str) {
     let c = palette(ui.ctx());
     if syntax == "text" {
         ui.add(
-            Label::new(RichText::new(text).monospace())
+            Label::new(RichText::new(text).font(fonts::note(ui.ctx(), 16., false)))
                 .wrap()
                 .selectable(true),
         );
         return;
     }
-    let job = highlight(text, syntax, &c);
+    let job = highlight(text, syntax, &c, fonts::code(ui.ctx(), 14.));
     Frame::new()
         .fill(c.pale)
         .stroke(Stroke::new(1_f32, c.line))

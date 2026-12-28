@@ -2312,3 +2312,41 @@ fn theme_search_filters_and_disambiguates_presets_in_the_smallest_window() {
     s.key(Modifiers::NONE, Key::Escape);
     assert_eq!(s.app.theme.id, "bear-rose-pine-dawn");
 }
+
+#[test]
+fn fonts_preview_reset_cancel_and_persist_without_modifying_notes() {
+    use stash::typography::{Fonts, Smoothing};
+    let mut s = tag_session();
+    let text = s.app.rows[0].body.clone();
+    let open = |s: &mut Session| {
+        s.key(CTRL, Key::Num0);
+        s.frame(RawInput::default());
+        click_label(s, "Шрифты");
+        for _ in 0..4 {
+            s.frame(RawInput::default());
+        }
+        assert!(s.app.settings.previewing_fonts());
+    };
+    open(&mut s);
+    click_label(&mut s, "Плотное");
+    assert_eq!(ui::fonts::current(&s.ctx).smoothing, Smoothing::Dense);
+    assert!(!s.dir.path().join("fonts.txt").exists());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert_eq!(ui::fonts::current(&s.ctx).as_ref(), &Fonts::default());
+    open(&mut s);
+    s.app.settings.fonts.note.size = 22;
+    s.app.settings.fonts.code.size = 15;
+    s.app.settings.fonts.note.family = "Ubuntu Light".into();
+    s.app.settings.fonts.interface.size = 16;
+    click_label(&mut s, "Стандартное");
+    let expected = s.app.settings.fonts.clone();
+    click_label(&mut s, "Применить");
+    assert!(!s.app.settings.open);
+    assert_eq!(s.app.location.fonts(), expected);
+    open(&mut s);
+    click_label(&mut s, "По умолчанию");
+    assert_eq!(s.app.settings.fonts, Fonts::default());
+    click_label(&mut s, "Отмена");
+    assert_eq!(ui::fonts::current(&s.ctx).as_ref(), &expected);
+    assert_eq!(s.app.rows[0].body, text);
+}

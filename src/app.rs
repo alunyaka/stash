@@ -83,6 +83,7 @@ pub struct App {
     pub applying_keys: bool,
     key_warnings: Vec<String>,
     pub theme: &'static ui::Preset,
+    pub fonts: stash::typography::Fonts,
     pub page: Page,
     pub tasks: ui::TaskView,
     pub(crate) reminders: Vec<String>,
@@ -138,7 +139,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, db: Store, location: Location) -> Self {
-        ui::setup(&cc.egui_ctx);
+        ui::setup_with_fonts(&cc.egui_ctx, &location.fonts());
         let theme = ui::by_id(location.theme_id().as_deref().unwrap_or_default());
         theme.apply(&cc.egui_ctx);
         #[cfg(windows)]
@@ -160,6 +161,7 @@ impl App {
             applying_keys: false,
             key_warnings: vec![],
             theme,
+            fonts: ui::fonts::current(&cc.egui_ctx).as_ref().clone(),
             move_job: None,
             page: Page::List,
             tasks: ui::TaskView::default(),
@@ -1324,9 +1326,21 @@ impl App {
         self.settings = ui::Settings {
             open: true,
             keys: self.hotkeys,
+            fonts: self.fonts.clone(),
             ..Default::default()
         };
         self.focus = false;
+    }
+
+    pub fn save_fonts(&mut self, ctx: &Context) -> bool {
+        let draft = &self.settings.fonts;
+        let result = ui::fonts::apply(ctx, draft).and_then(|_| self.location.save_fonts(draft));
+        if let Err(err) = result {
+            self.settings.error = Some(format!("Шрифты не сохранены. {err:#}"));
+            return false;
+        }
+        self.fonts = draft.clone();
+        true
     }
 
     pub fn save_theme(&mut self) -> bool {
@@ -1545,6 +1559,9 @@ impl eframe::App for App {
         ui::finish_drag(self, ctx);
         // Closing the modal, including via Esc or the tray, drops the preview.
         self.settings.preview.unwrap_or(self.theme).apply(ctx);
+        if !self.settings.previewing_fonts() {
+            let _ = ui::fonts::apply(ctx, &self.fonts);
+        }
         if self.moving() {
             self.finder.dismiss(ctx);
             self.quick.dismiss(ctx);

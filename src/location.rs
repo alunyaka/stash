@@ -120,6 +120,19 @@ impl Location {
         self.write_setting(&self.default_dir.join("theme.txt"), id)
     }
 
+    pub fn fonts(&self) -> crate::typography::Fonts {
+        let mut buf = String::new();
+        fs::File::open(self.default_dir.join("fonts.txt"))
+            .ok()
+            .and_then(|f| f.take(1024).read_to_string(&mut buf).ok())
+            .and_then(|_| crate::typography::Fonts::decode(&buf))
+            .unwrap_or_default()
+    }
+
+    pub fn save_fonts(&self, fonts: &crate::typography::Fonts) -> Result<()> {
+        self.write_setting(&self.default_dir.join("fonts.txt"), &fonts.encode()?)
+    }
+
     pub fn sidebar_sections(&self) -> u8 {
         fs::read_to_string(self.default_dir.join("sidebar.txt"))
             .ok()

@@ -1,6 +1,8 @@
 mod controls;
 mod editor;
 mod finder;
+mod font_catalog;
+pub(crate) mod fonts;
 mod gallery;
 mod viewer;
 pub(crate) use gallery::Gallery;
@@ -81,41 +83,13 @@ pub fn logo() -> IconData {
     }
 }
 
+#[cfg(test)]
 pub fn setup(ctx: &Context) {
-    let mut fonts = FontDefinitions::default();
-    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-    // Static subsets keep the same text metrics in Windows and portable builds.
-    // Keep egui's fonts and Phosphor as fallbacks for other scripts and symbols.
-    for (name, bytes) in [
-        (
-            "Inter",
-            include_bytes!("../../assets/fonts/Inter-Regular.ttf").as_slice(),
-        ),
-        (
-            "Inter SemiBold",
-            include_bytes!("../../assets/fonts/Inter-SemiBold.ttf").as_slice(),
-        ),
-    ] {
-        fonts
-            .font_data
-            .insert(name.into(), FontData::from_static(bytes).into());
-    }
-    let normal = fonts.families.get_mut(&FontFamily::Proportional).unwrap();
-    normal.insert(0, "Inter".into());
-    // Retain the Windows UI font's coverage outside our Inter subsets.
-    if let Some(dir) = std::env::var_os("WINDIR") {
-        let path = std::path::PathBuf::from(dir).join("Fonts/segoeui.ttf");
-        if let Ok(data) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("Segoe UI".into(), FontData::from_owned(data).into());
-            normal.insert(1, "Segoe UI".into());
-        }
-    }
-    let mut bold = normal.clone();
-    bold.insert(0, "Inter SemiBold".into());
-    fonts.families.insert(FontFamily::Name("bold".into()), bold);
-    ctx.set_fonts(fonts);
+    setup_with_fonts(ctx, &Default::default());
+}
+
+pub(crate) fn setup_with_fonts(ctx: &Context, prefs: &stash::typography::Fonts) {
+    fonts::setup(ctx, prefs);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = vec2(8., 8.);
         style.spacing.button_padding = vec2(10., 5.);

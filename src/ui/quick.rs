@@ -292,7 +292,7 @@ impl Quick {
                                 tags,
                                 suggest::Body {
                                     height: h,
-                                    font: FontId::proportional(18.),
+                                    font: fonts::note(ui.ctx(), 18., false),
                                     hint: "Текст, #тег или скриншот…",
                                     previous: None,
                                     auto: !current.task_disabled,
@@ -385,6 +385,7 @@ fn task_field(
 ) -> Response {
     suggest::field(ui, id, text, true, tags, |ui, buffer| {
         let now = chrono::Local::now().naive_local();
+        let font = fonts::note(ui.ctx(), 18., false);
         let mut layouter = |ui: &Ui, text: &str, width: f32| {
             let mut spans = Vec::new();
             if text.len() <= 64 * 1024 {
@@ -396,12 +397,12 @@ fn task_field(
                     span.end -= prefix;
                 }
             }
-            task_input::highlight(ui, text, width, FontId::proportional(18.), &spans)
+            task_input::highlight(ui, text, width, font.clone(), &spans)
         };
         TextEdit::multiline(buffer)
             .id(id)
             .frame(false)
-            .font(FontId::proportional(18.))
+            .font(font.clone())
             .layouter(&mut layouter)
             .min_size(vec2(ui.available_width(), height))
             .desired_width(f32::INFINITY)
@@ -494,6 +495,44 @@ mod tests {
                 quick.draw(ctx, store, &[]);
             },
         )
+    }
+
+    #[test]
+    fn quick_fields_keep_the_selected_fonts_and_cyrillic_draft_across_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut prefs = stash::typography::Fonts::default();
+        prefs.note.family = "Ubuntu Light".into();
+        prefs.note.size = 28;
+        prefs.code.size = 26;
+        fonts::apply(&ctx, &prefs).unwrap();
+        let mut quick = Quick::default();
+        quick.open();
+        let text = "я = 42";
+        quick.note.draft.body = text.into();
+        for (syntax, expected) in [
+            (None, fonts::note(&ctx, 18., false)),
+            (Some("text"), fonts::note(&ctx, 16., false)),
+            (Some("python"), fonts::code(&ctx, 14.)),
+        ] {
+            quick.note.draft.syntax = syntax.map(str::to_owned);
+            let output = quick_frame(&ctx, &mut quick, &mut store, vec![]);
+            let job = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(label) if label.galley.text() == text => Some(&label.galley.job),
+                    _ => None,
+                })
+                .expect("visible quick field");
+            assert!(job
+                .sections
+                .iter()
+                .all(|part| part.format.font_id == expected));
+            assert_eq!(quick.note.draft.body, text);
+        }
     }
 
     #[test]

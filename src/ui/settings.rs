@@ -1,4 +1,5 @@
 mod appearance;
+mod typefaces;
 
 use super::*;
 use stash::hotkeys::{key_name, keys, MODIFIERS};
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub enum Section {
     #[default]
     Appearance,
+    Fonts,
     Keys,
     Storage,
 }
@@ -18,9 +20,17 @@ pub struct Settings {
     pub section: Section,
     pub keys: Bindings,
     pub themes: appearance::Browser,
+    pub fonts: stash::typography::Fonts,
+    pub faces: typefaces::Picker,
     pub preview: Option<&'static Preset>,
     pub destination: Option<PathBuf>,
     pub error: Option<String>,
+}
+
+impl Settings {
+    pub(crate) fn previewing_fonts(&self) -> bool {
+        self.open && self.section == Section::Fonts
+    }
 }
 
 fn folder(ui: &mut Ui, label: &str, path: &Path) {
@@ -166,7 +176,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
         .frame(Frame::new().fill(colors.panel).stroke(Stroke::new(1_f32, colors.line)).corner_radius(14).inner_margin(20))
         .show(ctx, |ui| {
             let appearance = !moving && !app.applying_keys && !confirming && app.settings.section == Section::Appearance;
-            ui.set_width(if appearance { (ctx.screen_rect().width() - 84.).clamp(500., 800.) } else { 500. });
+            let width = (ctx.screen_rect().width()-84.).clamp(500.,800.);
+            ui.set_width(if appearance {width} else {width.min(620.)});
             if moving || app.applying_keys {
                 ui.horizontal(|ui| {
                     ui.add(Spinner::new().color(colors.accent));
@@ -185,6 +196,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                 ui.horizontal(|ui| {
                     for (section, glyph, name) in [
                         (Section::Appearance, icon::PALETTE, "Оформление"),
+                        (Section::Fonts, icon::TEXT_AA, "Шрифты"),
                         (Section::Keys, icon::KEYBOARD, "Клавиши"),
                         (Section::Storage, icon::FOLDER, "Хранилище"),
                     ] {
@@ -193,6 +205,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                             app.settings.section = section;
                             app.settings.preview = None;
                             app.settings.keys = app.hotkeys;
+                            app.settings.fonts = app.fonts.clone();
                             app.settings.error = None;
                         }
                     }
@@ -223,6 +236,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                     });
             } else if !confirming && app.settings.section == Section::Appearance {
                 appearance::show(ui, app, colors);
+            } else if !confirming && app.settings.section==Section::Fonts {
+                typefaces::show(ui, &mut app.settings, colors);
             } else {
                 folder(ui, if confirming { "Текущая папка" } else { "Папка хранилища" }, app.storage_path());
                 if let Some(path) = &app.settings.destination {
@@ -252,6 +267,19 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                 close |= key_actions(ui, app);
             } else if app.settings.section == Section::Storage {
                 actions(ui, app);
+            } else if app.settings.section==Section::Fonts {
+                ui.separator();
+                ui.allocate_ui_with_layout(vec2(ui.available_width(),35.), Layout::right_to_left(Align::Center),|ui|{
+                    if primary(ui,"Применить").clicked() {close=app.save_fonts(ctx);}
+                    close |= button(ui, "Отмена").clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center),|ui|{
+                        if compact_button(ui,"По умолчанию").clicked(){
+                            app.settings.fonts=Default::default();
+                            app.settings.error=None;
+                            let _=fonts::apply(ctx,&app.settings.fonts);
+                        }
+                    });
+                });
             } else {
                 ui.separator();
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 35.), Layout::right_to_left(Align::Center), |ui| {

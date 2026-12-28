@@ -313,7 +313,10 @@ pub(super) fn body(
         let now = chrono::Local::now().naive_local();
         let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
             let spans = task_input::spans(text, options.previous, options.auto, now);
-            task_input::highlight(ui, text, wrap_width, options.font.clone(), &spans)
+            let mut job =
+                task_input::highlight_job(ui, text, wrap_width, options.font.clone(), &spans);
+            markdown::style_source(ui.ctx(), &mut job);
+            ui.fonts(|f| f.layout_job(job))
         };
         TextEdit::multiline(buffer)
             .id(id)

@@ -9,6 +9,8 @@ use stash::{
 };
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
+pub(super) const MAX_LIVE_BYTES: usize = 64 * 1024;
+
 type Parse = fn(&str, NaiveDateTime) -> Option<Parsed>;
 
 pub(crate) fn suggest(body: &str, now: NaiveDateTime) -> Option<Parsed> {
@@ -163,7 +165,6 @@ pub(super) fn spans(
     now: NaiveDateTime,
 ) -> Vec<Range<usize>> {
     // Don't walk long pasted logs or entire books on each keystroke.
-    const MAX_LIVE_BYTES: usize = 64 * 1024;
     if body.len() > MAX_LIVE_BYTES || previous.is_some_and(|s| s.len() > MAX_LIVE_BYTES) {
         return vec![];
     }
@@ -193,6 +194,17 @@ pub(super) fn highlight(
     font: FontId,
     spans: &[Range<usize>],
 ) -> Arc<Galley> {
+    let job = highlight_job(ui, text, wrap_width, font, spans);
+    ui.fonts(|f| f.layout_job(job))
+}
+
+pub(super) fn highlight_job(
+    ui: &Ui,
+    text: &str,
+    wrap_width: f32,
+    font: FontId,
+    spans: &[Range<usize>],
+) -> text::LayoutJob {
     let c = palette(ui.ctx());
     let plain = TextFormat::simple(font, c.ink);
     let highlighted = TextFormat {
@@ -215,7 +227,7 @@ pub(super) fn highlight(
     if start < text.len() || text.is_empty() {
         job.append(&text[start..], 0., plain);
     }
-    ui.fonts(|f| f.layout_job(job))
+    job
 }
 
 #[cfg(test)]

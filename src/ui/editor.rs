@@ -194,7 +194,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                                 &app.catalog.tags,
                                 suggest::Body {
                                     height: text_height,
-                                    font: FontId::monospace(14.),
+                                    font: fonts::note(ui.ctx(), 16., false),
                                     hint: "Введите текст или вставьте скриншот, код, файлы…",
                                     previous,
                                     auto: !editing && !app.disable_schedule,
@@ -657,9 +657,11 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         if !entry.body.is_empty() {
                             if app.raw_view {
                                 ui.add(
-                                    Label::new(RichText::new(&entry.body).monospace())
-                                        .selectable(true)
-                                        .wrap(),
+                                    Label::new(
+                                        RichText::new(&entry.body).font(fonts::code(ui.ctx(), 14.)),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
                                 );
                             } else if let Some(language) = entry.syntax.as_deref() {
                                 note_syntax::read(ui, &entry.body, language);

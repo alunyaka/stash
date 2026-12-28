@@ -482,10 +482,17 @@ fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
     } else {
         "Выбрать"
     };
-    let action = Rect::from_min_max(
-        bar.right_top() - vec2(if selecting { 72. } else { 100. }, 0.),
-        bar.max,
-    );
+    let label_width = ui
+        .painter()
+        .layout_no_wrap(label.into(), bold_font(13.5), colors.accent)
+        .size()
+        .x;
+    let action_width = if selecting {
+        (label_width + 16.).max(72.)
+    } else {
+        (label_width + 40.).max(100.)
+    };
+    let action = Rect::from_min_max(bar.right_top() - vec2(action_width, 0.), bar.max);
     let button = ui.interact(action, Id::new("select-notes"), Sense::click());
     button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     let p = ui.painter();

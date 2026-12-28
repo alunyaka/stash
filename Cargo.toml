@@ -1,6 +1,6 @@
 [package]
 name = "stash"
-version = "0.1.20"
+version = "0.1.21"
 edition = "2021"
 description = "A local, keyboard-first desktop shelf for notes, snippets, screenshots and files"
 publish = false
@@ -15,6 +15,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 resvg = { version = "0.51", default-features = false }
 tempfile = "3"
+ttf-parser = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }

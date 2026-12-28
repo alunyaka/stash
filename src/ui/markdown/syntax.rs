@@ -417,10 +417,15 @@ fn token(text: &str, lang: Language, palette: &CodeColors) -> (usize, Color32) {
     (c.len_utf8(), palette.ink)
 }
 
-pub(in crate::ui) fn highlight(name: &str, code: &str, colors: &Palette) -> LayoutJob {
+pub(in crate::ui) fn highlight(
+    name: &str,
+    code: &str,
+    colors: &Palette,
+    font: FontId,
+) -> LayoutJob {
     let format = |color| TextFormat {
-        font_id: FontId::monospace(14.),
-        line_height: Some(21.),
+        font_id: font.clone(),
+        line_height: Some(font.size * 1.5),
         color,
         ..Default::default()
     };
@@ -478,7 +483,7 @@ mod tests {
             ("language-java", "public class Main {}", "public"),
             ("golang", "s := `// a\nб`", "`// a\nб`"),
         ] {
-            let job = highlight(lang, text, &c);
+            let job = highlight(lang, text, &c, FontId::monospace(14.));
             assert_eq!(job.text, text);
             assert!(
                 job.sections.iter().any(|section| {
@@ -528,13 +533,13 @@ mod tests {
         let c = crate::ui::by_id("light").colors(None);
         let long = "let x = 1;\n".repeat(7000);
         for (lang, text) in [("plain", "SELECT 12"), ("rust", long.as_str())] {
-            let job = highlight(lang, text, &c);
+            let job = highlight(lang, text, &c, FontId::monospace(14.));
             assert_eq!(job.sections.len(), 1);
             assert_eq!(job.text, text);
             assert_eq!(job.sections[0].format.color, c.ink);
         }
         let dense = "1,".repeat(8000);
-        let job = highlight("json", &dense, &c);
+        let job = highlight("json", &dense, &c, FontId::monospace(14.));
         assert!(job.sections.len() <= MAX_SECTIONS);
         assert_eq!(job.text, dense);
     }
