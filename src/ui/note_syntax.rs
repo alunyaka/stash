@@ -249,7 +249,28 @@ pub(super) fn read(ui: &mut Ui, text: &str, syntax: &str) {
                 .id_salt("whole-note")
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.add(Label::new(job).extend().selectable(true));
+                    let galley = ui.painter().layout_job(job);
+                    let width = galley.rows.len().to_string().len().max(2) as f32 * 8. + 12.;
+                    let mut rect = ui.available_rect_before_wrap();
+                    rect.min.x += width;
+                    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                        let origin = ui.next_widget_position().to_vec2();
+                        let clip = ui.clip_rect().translate(-origin);
+                        let first = galley.rows.partition_point(|row| row.max_y() < clip.top());
+                        for (i, row) in galley.rows.iter().enumerate().skip(first) {
+                            if row.min_y() > clip.bottom() {
+                                break;
+                            }
+                            ui.painter().text(
+                                pos2(origin.x - 10., origin.y + row.rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                (i + 1).to_string(),
+                                FontId::monospace(12.),
+                                c.muted,
+                            );
+                        }
+                        ui.add(Label::new(galley).extend().selectable(true));
+                    });
                 });
         });
 }
