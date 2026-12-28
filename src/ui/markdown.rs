@@ -1,5 +1,7 @@
 //! Markdown preview. Only task checkboxes can request a change to the source.
 mod fold;
+mod live;
+pub(super) use live::style_source;
 mod mark;
 pub(super) mod syntax;
 mod table;
@@ -17,65 +19,6 @@ fn parse(body: &str) -> Parser<'_> {
             | Options::ENABLE_WIKILINKS
             | Options::ENABLE_TABLES,
     )
-}
-
-// Cache only offsets. When the user changes the code font, the same ranges
-// can be applied immediately without parsing the unchanged document again.
-#[derive(Default)]
-struct CodeSpans;
-
-impl cache::ComputerMut<&str, Arc<[Range<usize>]>> for CodeSpans {
-    fn compute(&mut self, body: &str) -> Arc<[Range<usize>]> {
-        parse(body)
-            .into_offset_iter()
-            .filter_map(|(event, range)| {
-                matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))).then_some(range)
-            })
-            .collect()
-    }
-}
-
-// Split existing schedule highlights at code boundaries without altering the
-// editable source, tag positions or timestamp colours. Both streams are sorted.
-pub(super) fn style_source(ctx: &Context, job: &mut LayoutJob) {
-    let text = job.text.as_str();
-    if text.len() > super::task_input::MAX_LIVE_BYTES
-        || !(text.contains(['`', '\t']) || text.contains("~~~") || text.contains("    "))
-    {
-        return;
-    }
-    type Cache = cache::FrameCache<Arc<[Range<usize>]>, CodeSpans>;
-    let ranges = ctx.memory_mut(|m| m.caches.cache::<Cache>().get(text));
-    if ranges.is_empty() {
-        return;
-    }
-    let font = fonts::code(ctx, 14.);
-    let mut code = ranges.iter().peekable();
-    for mut section in std::mem::take(&mut job.sections) {
-        while let Some(range) = code.peek() {
-            if section.byte_range.is_empty() || range.start >= section.byte_range.end {
-                break;
-            }
-            if range.end <= section.byte_range.start {
-                code.next();
-                continue;
-            }
-            if section.byte_range.start < range.start {
-                let mut left = section.clone();
-                left.byte_range.end = range.start;
-                job.sections.push(left);
-                section.byte_range.start = range.start;
-            }
-            let mut run = section.clone();
-            run.byte_range.end = range.end.min(section.byte_range.end);
-            run.format.font_id = font.clone();
-            section.byte_range.start = run.byte_range.end;
-            job.sections.push(run);
-        }
-        if !section.byte_range.is_empty() {
-            job.sections.push(section);
-        }
-    }
 }
 
 // Keep the preview bounded. Omit only metadata attached to real list
@@ -1226,7 +1169,7 @@ mod tests {
                     fonts::note(ctx, 16., false),
                     std::slice::from_ref(&(start..end)),
                 );
-                style_source(ctx, &mut job);
+                style_source(ctx, &mut job, None);
             });
         });
         assert_eq!(job.text, input);

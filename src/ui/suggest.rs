@@ -503,14 +503,15 @@ pub(super) fn body(
 ) -> Response {
     field(ui, id, text, Source::Body, tags, |ui, buffer| {
         let now = chrono::Local::now().naive_local();
+        let cursor = TextEdit::load_state(ui.ctx(), id).and_then(|state| state.cursor.char_range());
         let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
             let spans = task_input::spans(text, options.previous, options.auto, now);
             let mut job =
                 task_input::highlight_job(ui, text, wrap_width, options.font.clone(), &spans);
-            markdown::style_source(ui.ctx(), &mut job);
+            markdown::style_source(ui.ctx(), &mut job, cursor);
             ui.fonts(|f| f.layout_job(job))
         };
-        TextEdit::multiline(buffer)
+        let out = TextEdit::multiline(buffer)
             .id(id)
             .font(options.font.clone())
             .layouter(&mut layouter)
@@ -519,7 +520,11 @@ pub(super) fn body(
             .desired_rows(3)
             .hint_text(RichText::new(options.hint).color(palette(ui.ctx()).muted))
             .desired_width(f32::INFINITY)
-            .show(ui)
+            .show(ui);
+        if out.state.cursor.char_range() != cursor {
+            ui.ctx().request_repaint();
+        }
+        out
     })
 }
 
