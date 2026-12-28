@@ -10,6 +10,44 @@ pub(super) enum Projection {
     Preview { first: Option<i64> },
 }
 
+pub(super) fn init(db: &Connection) -> Result<()> {
+    // Only store keys for the normally small subset of matching entries.
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS starred_entries ON entries(id) WHERE starred=1;
+         CREATE INDEX IF NOT EXISTS snippet_entries ON entries(id) WHERE syntax IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+// SQLite sometimes picks a full FTS scan over the sparse indexes even for
+// empty shelves. CROSS JOIN keeps those keys first. Let MATCH choose its
+// own driving index when the user has entered a full-text search.
+pub(super) fn source(query: &str, filter: Filter) -> (&'static str, &'static str) {
+    let tags_only = query
+        .split_whitespace()
+        .all(|w| w.starts_with('#') && w.len() > 1);
+    if tags_only {
+        if filter.hidden() {
+            return (
+                "s.entry_id",
+                "shelves s CROSS JOIN entries e ON e.id=s.entry_id
+                CROSS JOIN content c ON c.rowid=s.entry_id",
+            );
+        }
+        if matches!(filter, Filter::Starred | Filter::Snippets) {
+            return (
+                "e.id",
+                "entries e CROSS JOIN content c ON c.rowid=e.id
+                LEFT JOIN shelves s ON s.entry_id=e.id",
+            );
+        }
+    }
+    (
+        "c.rowid",
+        "entries e JOIN content c ON c.rowid=e.id LEFT JOIN shelves s ON s.entry_id=e.id",
+    )
+}
+
 impl Entry {
     pub fn preview_body(&self) -> &str {
         &self.body[..self.body.floor_char_boundary(PREVIEW_BYTES)]
@@ -85,10 +123,8 @@ impl Store {
         id: i64,
         limit: usize,
     ) -> Result<Vec<i64>> {
-        let mut sql = String::from(
-            "SELECT c.rowid AS id FROM content c JOIN entries e ON e.id=c.rowid
-            LEFT JOIN shelves s ON s.entry_id=e.id WHERE 1",
-        );
+        let (key, from) = source(query, filter);
+        let mut sql = format!("SELECT {key} AS id FROM {from} WHERE 1");
         let mut args = Vec::new();
         append_search(&mut sql, &mut args, query, filter, nested);
         let scope = pin_scope(query).unwrap_or_default().to_lowercase();
@@ -97,14 +133,14 @@ impl Store {
         if rank.is_none() {
             let mut plain = sql.clone();
             let mut values = args.clone();
-            plain.push_str(" AND c.rowid>?");
+            plain.push_str(&format!(" AND {key}>?"));
             values.push(id.into());
             if can_pin(query, filter) {
                 plain
                     .push_str(" AND c.rowid NOT IN (SELECT entry_id FROM note_pins WHERE scope=?)");
                 values.push(scope.clone().into());
             }
-            plain.push_str(" ORDER BY c.rowid ASC LIMIT ?");
+            plain.push_str(&format!(" ORDER BY {key} ASC LIMIT ?"));
             values.push(i64::try_from(limit)?.into());
             let mut stmt = self.db.prepare(&plain)?;
             result = stmt
@@ -129,5 +165,55 @@ impl Store {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn empty_sparse_sections_do_not_scan_ordinary_notes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Store::open(root.path())?;
+        db.db.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+            INSERT INTO entries(id,starred) SELECT i,0 FROM n;
+            INSERT INTO content(rowid,body,tags,file_text,tag_keys,snippet_title)
+            SELECT id,'plan','','','','' FROM entries;",
+        )?;
+        for filter in [
+            Filter::Starred,
+            Filter::Snippets,
+            Filter::Archive,
+            Filter::Trash,
+        ] {
+            let (key, from) = source("", filter);
+            let mut sql = format!("SELECT {key}, c.body FROM {from} WHERE 1");
+            append_search(&mut sql, &mut Vec::new(), "", filter, true);
+            let mut stmt = db
+                .db
+                .prepare(&format!("{sql} ORDER BY {key} DESC LIMIT 101"))?;
+            assert!(!stmt.exists([])?);
+            assert!(
+                stmt.get_status(rusqlite::StatementStatus::VmStep) < 100,
+                "{filter:?}"
+            );
+        }
+        db.set_starred(2, true)?;
+        db.set_starred(3, true)?;
+        db.set_note_pin(2, None, true)?;
+        db.change_shelf(&[1], ShelfAction::Archive, 1)?;
+        db.change_shelf(&[4], ShelfAction::Trash, 2)?;
+        for q in ["", "plan"] {
+            for (filter, expected) in [
+                (Filter::Starred, vec![2, 3]),
+                (Filter::Archive, vec![1]),
+                (Filter::Trash, vec![4]),
+            ] {
+                let rows = db.list_page(q, filter, 10, true, None)?;
+                assert!(rows.iter().map(|r| r.id).eq(expected));
+            }
+        }
+        Ok(())
     }
 }

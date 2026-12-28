@@ -248,6 +248,7 @@ impl Store {
         versions::init(&db)?;
         global_search::init(&db)?;
         register_sections(&db)?;
+        page::init(&db)?;
         shelves::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
@@ -283,6 +284,7 @@ impl Store {
         global_search::init(&db)?;
         tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
         register_sections(&db)?;
+        page::init(&db)?;
         shelves::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
@@ -415,25 +417,19 @@ impl Store {
         };
         // FTS can walk rowids backwards and stop at the page limit. Sorting
         // by the equivalent joined key makes SQLite classify every note first.
-        // Leave selective filters on entries/shelves to their existing plans.
-        let key = if filter.hidden() || filter == Filter::Starred {
-            "e.id"
-        } else {
-            "c.rowid"
-        };
+        let (key, from) = page::source(q, filter);
         let mut sql = format!(
             "WITH matches AS NOT MATERIALIZED (
              SELECT {key} AS id,e.created_at,e.starred,e.folder,{body},c.tags,e.manual_tag_count,
                     s.trashed_at,e.syntax,coalesce(c.snippet_title,'') AS snippet_title
-             FROM entries e JOIN content c ON c.rowid=e.id
-             LEFT JOIN shelves s ON s.entry_id=e.id WHERE 1",
+             FROM {from} WHERE 1",
         );
         let mut args = Vec::new();
         append_search(&mut sql, &mut args, q, filter, include_nested);
         let scope = pin_scope(q).unwrap_or_default().to_lowercase();
         let unpinned = first.is_some() && rank.is_none();
         if let Some(start) = first.filter(|_| unpinned) {
-            sql.push_str(" AND c.rowid<=?");
+            sql.push_str(&format!(" AND {key}<=?"));
             args.push(start.into());
             if can_pin(q, filter) {
                 sql.push_str(" AND c.rowid NOT IN (SELECT entry_id FROM note_pins WHERE scope=?)");
