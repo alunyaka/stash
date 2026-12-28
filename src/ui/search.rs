@@ -415,7 +415,6 @@ fn suggestions(ui: &mut Ui, search: &mut LibrarySearch, focus: &mut bool) {
     ui.label(bold("Быстрые фильтры", 16.));
     ui.add_space(4.);
     ui.horizontal_wrapped(|ui| {
-        ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
         for (name, query) in [
             ("Важные", "is:starred"),
             ("Без тегов", "no:tags"),

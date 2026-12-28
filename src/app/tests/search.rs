@@ -134,3 +134,24 @@ fn enter_before_debounce_opens_the_first_match_of_the_current_query() {
         "Строка для мгновенного перехода"
     );
 }
+
+#[test]
+fn quick_filters_wrap_as_whole_buttons_in_the_smallest_window() {
+    let mut s = Session::new();
+    resize_main_window(&mut s, 680., 420.);
+    s.key(CTRL | Modifiers::SHIFT, Key::F);
+    for label in [
+        "Важные",
+        "Без тегов",
+        "Закреплённые",
+        "Просроченные задачи",
+        "Логи за неделю",
+        "Сниппеты YARA",
+        "Изображения",
+        "Неразрешённые ссылки",
+    ] {
+        let text = painted_text(&mut s, label).unwrap_or_else(|| panic!("Missing: {label}"));
+        assert_eq!(text.galley.rows.len(), 1, "{label}");
+        assert!(text.pos.x + text.galley.size().x < 680., "clipped {label}");
+    }
+}

@@ -107,6 +107,29 @@ fn action(ui: &mut Ui, label: String, kind: Kind) -> Response {
         };
         (mix(base, accent, 15), mix(base, accent, 25))
     };
+    let font = if matches!(kind, Kind::Key) {
+        FontId::proportional(12.5)
+    } else if height < 30. {
+        FontId::proportional(13.5)
+    } else if filled {
+        bold_font(14.)
+    } else {
+        FontId::proportional(14.5)
+    };
+    // A scoped button gets a child Ui and cannot ask the parent to wrap
+    // after its label has been measured. Move the entire control first.
+    if ui.layout().main_wrap() && ui.layout().is_horizontal() {
+        let width = ui
+            .painter()
+            .layout_no_wrap(label.clone(), font.clone(), ink)
+            .size()
+            .x
+            + if height < 30. { 18. } else { 26. };
+        let room = ui.available_size_before_wrap().x;
+        if room < width && room + 1. < ui.max_rect().width() {
+            ui.end_row();
+        }
+    }
     // Keep egui's button semantics, including disabled and keyboard states.
     // Setting a fixed Button::fill would override all three widget visuals.
     ui.scope(|ui| {
@@ -114,15 +137,6 @@ fn action(ui: &mut Ui, label: String, kind: Kind) -> Response {
         widgets.inactive.weak_bg_fill = rest;
         widgets.hovered.weak_bg_fill = hover;
         widgets.active.weak_bg_fill = pressed;
-        let font = if matches!(kind, Kind::Key) {
-            FontId::proportional(12.5)
-        } else if height < 30. {
-            FontId::proportional(13.5)
-        } else if filled {
-            bold_font(14.)
-        } else {
-            FontId::proportional(14.5)
-        };
         ui.spacing_mut().button_padding = if height < 30. {
             vec2(8., 3.)
         } else {
