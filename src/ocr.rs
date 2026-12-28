@@ -1,7 +1,8 @@
 //! Windows OCR runs entirely on a background thread, using installed language packs.
 use anyhow::{bail, ensure, Context, Result};
 use image::{GrayImage, ImageFormat, ImageReader, Limits};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::{
     core::HSTRING,
@@ -25,18 +26,64 @@ impl Drop for Apartment {
     }
 }
 
-pub fn recognize(path: &Path) -> Result<String, String> {
-    run(path).map_err(|err| format!("{err:#}"))
+struct Request {
+    path: PathBuf,
+    finish: Box<dyn FnOnce(Result<String, String>) + Send>,
 }
 
-fn run(path: &Path) -> Result<String> {
-    // All WinRT objects drop before their thread's apartment.
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.context("Не удалось запустить Windows OCR")?;
-    let _apartment = Apartment;
-    let limit = OcrEngine::MaxImageDimension()
-        .context("Windows OCR недоступен")?
-        .min(4096);
-    let bitmap = bitmap(path, limit)?;
+// windows-rs caches agile WinRT factories for the lifetime of the process.
+// Give them a matching apartment lifetime. One lazy worker also serializes
+// large decodes without repeatedly unloading COM between screenshots.
+static QUEUE: OnceLock<Result<mpsc::Sender<Request>, String>> = OnceLock::new();
+
+pub fn submit(
+    path: PathBuf,
+    finish: impl FnOnce(Result<String, String>) + Send + 'static,
+) -> Result<(), String> {
+    let queue = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Request>();
+        std::thread::Builder::new()
+            .name("stash-ocr".into())
+            .spawn(move || {
+                let mut apartment = None;
+                for request in rx {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(&request.path, &mut apartment)
+                    }))
+                    .map_err(|_| "Ошибка распознавания изображения".to_owned())
+                    .and_then(|r| r.map_err(|err| format!("{err:#}")));
+                    (request.finish)(result);
+                }
+            })
+            .map_err(|err| err.to_string())?;
+        Ok(tx)
+    });
+    queue
+        .as_ref()
+        .map_err(Clone::clone)?
+        .send(Request {
+            path,
+            finish: Box::new(finish),
+        })
+        .map_err(|_| "Поток распознавания недоступен".to_owned())
+}
+
+fn run(path: &Path, apartment: &mut Option<Apartment>) -> Result<String> {
+    // Reject broken or unsupported input before touching any native factory.
+    let mut pixels = decode(path, 4096)?;
+    if apartment.is_none() {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+            .context("Не удалось запустить Windows OCR")?;
+        *apartment = Some(Apartment);
+    }
+    let limit = OcrEngine::MaxImageDimension().context("Windows OCR недоступен")?;
+    ensure!(limit > 0, "Windows OCR недоступен");
+    if pixels.width().max(pixels.height()) > limit {
+        pixels = image::DynamicImage::ImageLuma8(pixels)
+            .thumbnail(limit, limit)
+            .into_luma8();
+    }
+    let bitmap = bitmap(&pixels)?;
     let deadline = Instant::now() + TIMEOUT;
     let ru = engine("ru-RU");
     let en = engine("en-US");
@@ -104,8 +151,7 @@ fn decode(path: &Path, limit: u32) -> Result<GrayImage> {
     ))
 }
 
-fn bitmap(path: &Path, limit: u32) -> Result<SoftwareBitmap> {
-    let pixels = decode(path, limit)?;
+fn bitmap(pixels: &GrayImage) -> Result<SoftwareBitmap> {
     let writer = DataWriter::new()?;
     writer.WriteBytes(pixels.as_raw())?;
     let buffer = writer.DetachBuffer()?;
@@ -172,6 +218,41 @@ fn choose(ru: &str, en: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_images_never_activate_winrt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("incomplete.png");
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        let mut apartment = None;
+        assert!(run(&path, &mut apartment).is_err());
+        assert!(apartment.is_none());
+    }
+
+    #[test]
+    fn consecutive_decodes_share_one_thread_and_complete_after_a_bad_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blank.png");
+        image::GrayImage::new(128, 96).save(&path).unwrap();
+        let mut first = None;
+        for file in [path.clone(), dir.path().join("missing.png"), path] {
+            let missing = !file.exists();
+            let (tx, rx) = mpsc::channel();
+            submit(file, move |result| {
+                tx.send((std::thread::current().id(), result)).unwrap();
+            })
+            .unwrap();
+            let (id, result) = rx.recv_timeout(TIMEOUT + Duration::from_secs(30)).unwrap();
+            assert_eq!(*first.get_or_insert(id), id);
+            // Server editions may have no OCR language packs installed.
+            if missing {
+                assert!(result.is_err());
+            } else if let Err(message) = result {
+                assert!(!message.is_empty(), "blank OCR error");
+                assert_ne!(message, "Ошибка распознавания изображения");
+            }
+        }
+    }
 
     #[test]
     fn one_transcript_preserves_language_and_repeated_lines() {

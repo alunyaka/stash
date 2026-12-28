@@ -97,18 +97,14 @@ impl App {
                 let (tx, rx) = mpsc::channel();
                 let wake = ctx.clone();
                 let hwnd = self.hwnd;
-                let worker = thread::Builder::new()
-                    .name("stash-ocr".into())
-                    .spawn(move || {
-                        let result = std::panic::catch_unwind(|| crate::ocr::recognize(&job.path))
-                            .unwrap_or_else(|_| Err("Ошибка распознавания изображения".to_owned()));
-                        // Publish before waking. The tray may not receive any other frames.
-                        if tx.send((job, result)).is_ok() {
-                            crate::shell::wake_main(&wake, hwnd, false);
-                        }
-                    });
+                let worker = crate::ocr::submit(job.path.clone(), move |result| {
+                    // Publish before waking. The tray may not receive any other frames.
+                    if tx.send((job, result)).is_ok() {
+                        crate::shell::wake_main(&wake, hwnd, false);
+                    }
+                });
                 match worker {
-                    Ok(_) => self.recognition.worker = Some(rx),
+                    Ok(()) => self.recognition.worker = Some(rx),
                     Err(err) => {
                         self.recognition.scan = false;
                         self.error(err);
