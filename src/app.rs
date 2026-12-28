@@ -1,4 +1,5 @@
 mod autosave;
+mod backups;
 mod undo;
 use undo::Undo;
 mod navigation;
@@ -88,6 +89,7 @@ pub struct App {
     pub(crate) tabs: ui::tabs::Tabs,
     pub(crate) db: Arc<Mutex<Store>>,
     location: Location,
+    pub(crate) backups: backups::Backups,
     root: PathBuf,
     move_job: Option<JoinHandle<anyhow::Result<Option<String>>>>,
     pub(crate) history: Option<ui::versions::History>,
@@ -198,6 +200,7 @@ impl App {
             theme,
             fonts: ui::fonts::current(&cc.egui_ctx).as_ref().clone(),
             move_job: None,
+            backups: Default::default(),
             page: Page::List,
             tasks: ui::TaskView::default(),
             overview: Default::default(),
@@ -1722,6 +1725,10 @@ impl App {
         if self.moving() || self.editing() {
             return;
         }
+        if self.backups.running() {
+            self.settings.error = Some("Дождитесь окончания операции с хранилищем.".into());
+            return;
+        }
         let Some(target) = self.settings.destination.take() else {
             return;
         };
@@ -1764,6 +1771,7 @@ impl App {
                 self.draft.rebase_files(&self.root, &new_root);
                 self.quick.rebase_files(&self.root, &new_root);
                 self.root = new_root;
+                self.backups.report = None;
                 self.settings = ui::Settings::default();
                 self.previews.clear();
                 self.thumbnails.clear();
@@ -1924,6 +1932,7 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_move();
+        self.poll_backups(ctx);
         if self.moving() {
             // Keep the modal responsive without blocking on the worker. Tray actions,
             // including captures, stay queued until we know which store is active.

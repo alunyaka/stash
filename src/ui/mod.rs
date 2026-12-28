@@ -18,6 +18,7 @@ pub(crate) use viewer::Viewer;
 mod attachment;
 #[cfg(windows)]
 pub(crate) use attachment::{finish_drag, recent_drag};
+mod backups;
 mod icon_catalog;
 mod icon_picker;
 pub(crate) mod links;

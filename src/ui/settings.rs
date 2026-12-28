@@ -290,6 +290,12 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                     ui.label("Здесь хранятся записи и вложения. Для переноса выберите папку без других данных Stash.");
                 }
             }
+            if !confirming && app.settings.section == Section::Storage {
+                ScrollArea::vertical().id_salt("storage-tools").auto_shrink([false,true])
+                    .max_height((ctx.screen_rect().height()-350.).max(105.)).show(ui, |ui| {
+                        backups::show(app, ui);
+                    });
+            }
             if let Some(message) = &app.settings.error {
                 ScrollArea::vertical()
                     .id_salt("move_error")

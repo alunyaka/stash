@@ -12,6 +12,7 @@ pub mod links;
 pub use file_library::{file_format, valid_file_name};
 mod note_syntax;
 pub use crate::snippets::SYNTAXES;
+pub mod backup;
 mod pins;
 mod quick_append;
 mod recognition;
