@@ -1,13 +1,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
-mod instance;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod desktop;
 #[cfg(any(windows, test))]
 mod file_export;
+mod instance;
 #[cfg(windows)]
 mod ocr;
 #[cfg(windows)]

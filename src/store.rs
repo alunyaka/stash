@@ -462,9 +462,17 @@ impl Store {
         include_nested: bool,
         mut visit: impl FnMut(Entry),
     ) -> Result<()> {
-        let mut sql = String::from(
+        // FTS can walk rowids backwards and stop at the page limit. Sorting
+        // by the equivalent joined key makes SQLite classify every note first.
+        // Leave selective filters on entries/shelves to their existing plans.
+        let key = if filter.hidden() || filter == Filter::Starred {
+            "e.id"
+        } else {
+            "c.rowid"
+        };
+        let mut sql = format!(
             "WITH matches AS NOT MATERIALIZED (
-             SELECT e.id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count,
+             SELECT {key} AS id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count,
                     s.trashed_at,e.syntax,coalesce(c.snippet_title,'') AS snippet_title
              FROM entries e JOIN content c ON c.rowid=e.id
              LEFT JOIN shelves s ON s.entry_id=e.id WHERE 1",

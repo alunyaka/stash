@@ -393,3 +393,36 @@ fn no_op_drops_dont_write_and_failed_rank_changes_roll_back() -> Result<()> {
     assert_eq!(db.catalog()?.pinned_tags, ["b", "a"]);
     Ok(())
 }
+
+#[test]
+fn first_page_does_not_classify_the_entire_library() -> Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path())?;
+    for _ in 0..30 {
+        note(&mut db, "ordinary note")?;
+    }
+    db.set_note_pin(1, None, true)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    db.db.create_scalar_function(
+        "stash_note",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        },
+    )?;
+    let rows = db.search_filtered("", Filter::Notes, 4, true)?;
+    assert_eq!(
+        rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [1, 30, 29, 28]
+    );
+    assert!(calls.load(Ordering::Relaxed) < 10);
+    Ok(())
+}

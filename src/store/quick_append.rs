@@ -28,7 +28,7 @@ impl Store {
             sql.push_str(" AND e.id=?");
             args.push(id.into());
         }
-        sql.push_str(" ORDER BY e.id DESC LIMIT ?");
+        sql.push_str(" ORDER BY c.rowid DESC LIMIT ?");
         args.push(i64::try_from(limit)?.into());
         let mut statement = self.db.prepare_cached(&sql)?;
         let rows = statement.query_map(params_from_iter(args), |row| {
