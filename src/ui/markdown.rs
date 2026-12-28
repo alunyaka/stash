@@ -3,6 +3,7 @@ mod fold;
 mod live;
 pub(super) use live::style_source;
 mod mark;
+mod parsed;
 pub(super) mod syntax;
 mod table;
 use super::{fonts, palette, Palette};
@@ -658,10 +659,8 @@ fn render_blocks(
 ) -> Option<usize> {
     let read_only = sections.is_none();
     let colors = palette(ui.ctx());
-    // Defer the hashtag parser until a plain text span actually contains '#'.
-    let mut tags = std::iter::once(body)
-        .flat_map(stash::tags::occurrences)
-        .peekable();
+    let doc = parsed::Document::new(ui.ctx(), body);
+    let mut tags = doc.tags().peekable();
     let mut lists = Vec::new();
     let mut quotes = 0;
     let mut block = Block {
@@ -670,7 +669,7 @@ fn render_blocks(
     };
     let mut hidden = 0..0;
     let mut table = table::Table::default();
-    for (mut event, mut span) in parse(body).into_offset_iter() {
+    for (mut event, mut span) in doc.events() {
         if sections
             .as_ref()
             .is_some_and(|s| s.hidden.contains(&span.start))
@@ -824,6 +823,10 @@ fn render_blocks(
                     } else {
                         Inline::Text
                     };
+                    if !body[run.clone()].contains('#') {
+                        block.append(ui, &body[run], kind, quote, &colors);
+                        return;
+                    }
                     let mut start = run.start;
                     while let Some(tag) = tags.next_if(|t| t.end <= run.end) {
                         if tag.start <= start {
