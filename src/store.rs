@@ -14,6 +14,7 @@ pub use file_library::{file_format, valid_file_name};
 mod note_syntax;
 pub use crate::snippets::SYNTAXES;
 pub mod backup;
+mod page;
 mod pins;
 mod quick_append;
 mod recognition;
@@ -88,6 +89,7 @@ pub struct Attachment {
 
 #[derive(Clone, Debug)]
 pub struct Entry {
+    partial: bool,
     /// Optional, searchable display text. Never part of the clipboard source.
     pub snippet_title: String,
     pub id: i64,
@@ -460,8 +462,47 @@ impl Store {
         filter: Filter,
         limit: usize,
         include_nested: bool,
+        visit: impl FnMut(Entry),
+    ) -> Result<()> {
+        self.visit_page(
+            q,
+            filter,
+            limit,
+            include_nested,
+            page::Projection::Full,
+            visit,
+        )
+    }
+
+    fn visit_page(
+        &self,
+        q: &str,
+        filter: Filter,
+        limit: usize,
+        include_nested: bool,
+        projection: page::Projection,
         mut visit: impl FnMut(Entry),
     ) -> Result<()> {
+        let (previews, first) = match projection {
+            page::Projection::Full => (false, None),
+            page::Projection::Preview { first } => (true, first),
+        };
+        let rank = if let Some(id) = first {
+            self.page_rank(q, filter, id)?
+        } else {
+            None
+        };
+        // Byte slices bound the sort buffer even for huge one-line snippets.
+        // Using BLOB preserves embedded NULs, unlike SQLite text substr().
+        let body = if previews {
+            // SQLite substr on an empty BLOB can return NULL (file-only entries).
+            format!(
+                "coalesce(substr(CAST(c.body AS BLOB),1,{}),x'')",
+                page::PREVIEW_BYTES + 1
+            )
+        } else {
+            "c.body".to_owned()
+        };
         // FTS can walk rowids backwards and stop at the page limit. Sorting
         // by the equivalent joined key makes SQLite classify every note first.
         // Leave selective filters on entries/shelves to their existing plans.
@@ -472,30 +513,47 @@ impl Store {
         };
         let mut sql = format!(
             "WITH matches AS NOT MATERIALIZED (
-             SELECT {key} AS id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count,
+             SELECT {key} AS id,e.created_at,e.starred,e.folder,{body},c.tags,e.manual_tag_count,
                     s.trashed_at,e.syntax,coalesce(c.snippet_title,'') AS snippet_title
              FROM entries e JOIN content c ON c.rowid=e.id
              LEFT JOIN shelves s ON s.entry_id=e.id WHERE 1",
         );
         let mut args = Vec::new();
         append_search(&mut sql, &mut args, q, filter, include_nested);
+        let scope = pin_scope(q).unwrap_or_default().to_lowercase();
+        let unpinned = first.is_some() && rank.is_none();
+        if let Some(start) = first.filter(|_| unpinned) {
+            sql.push_str(" AND c.rowid<=?");
+            args.push(start.into());
+            if can_pin(q, filter) {
+                sql.push_str(" AND c.rowid NOT IN (SELECT entry_id FROM note_pins WHERE scope=?)");
+                args.push(scope.clone().into());
+            }
+        }
         sql.push(')');
         let limit = i64::try_from(limit)?;
-        if can_pin(q, filter) {
+        if can_pin(q, filter) && !unpinned {
             // Read pins via their scope index and unpinned notes in rowid order.
             // Bound the latter before merging so a small page never requires
             // sorting the entire library, including potentially large bodies.
             sql.push_str(
                 ", pins AS (SELECT entry_id, rank FROM note_pins WHERE scope=?)
-                 SELECT m.*, p.rank AS pin_rank FROM pins p JOIN matches m ON m.id=p.entry_id
-                 UNION ALL
+                 SELECT m.*, p.rank AS pin_rank FROM pins p JOIN matches m ON m.id=p.entry_id",
+            );
+            args.push(scope.into());
+            if let Some(rank) = rank {
+                sql.push_str(" WHERE p.rank<=?");
+                args.push(rank.into());
+            }
+            sql.push_str(
+                " UNION ALL
                  SELECT recent.*, NULL FROM (
                      SELECT * FROM matches WHERE id NOT IN (SELECT entry_id FROM pins)
                      ORDER BY id DESC LIMIT ?
                  ) AS recent
                  ORDER BY pin_rank DESC, id DESC LIMIT ?",
             );
-            args.push(pin_scope(q).unwrap_or_default().to_lowercase().into());
+
             args.push(limit.into());
         } else {
             sql.push_str(" SELECT *, NULL FROM matches ORDER BY ");
@@ -515,7 +573,26 @@ impl Store {
                 .lines()
                 .map(str::to_owned)
                 .collect();
+            let (body, partial) = if previews {
+                let bytes = row.get_ref(4)?.as_blob()?;
+                if bytes.len() > page::PREVIEW_BYTES {
+                    let prefix = &bytes[..page::PREVIEW_BYTES];
+                    let text = match std::str::from_utf8(prefix) {
+                        Ok(text) => text,
+                        Err(err) if err.error_len().is_none() => {
+                            std::str::from_utf8(&prefix[..err.valid_up_to()])?
+                        }
+                        Err(err) => return Err(err.into()),
+                    };
+                    (text.to_owned(), true)
+                } else {
+                    (std::str::from_utf8(bytes)?.to_owned(), false)
+                }
+            } else {
+                (row.get(4)?, false)
+            };
             visit(Entry {
+                partial,
                 id,
                 created_at: row.get(1)?,
                 trashed_at: row.get(7)?,
@@ -523,7 +600,7 @@ impl Store {
                 snippet_title: row.get(9)?,
                 pinned: row.get::<_, Option<i64>>(10)?.is_some(),
                 starred: row.get(2)?,
-                body: row.get(4)?,
+                body,
                 manual_tag_count: row.get::<_, Option<usize>>(6)?.unwrap_or(tags.len()),
                 tags,
                 files: self.read_files(id, folder.as_deref())?,

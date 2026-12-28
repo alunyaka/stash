@@ -3007,3 +3007,36 @@ fn stars_and_undo_preserve_the_link_snapshot_across_filters() {
     assert!(s.app.rows[0].starred);
     assert!(Arc::ptr_eq(&links, &s.app.links));
 }
+
+#[test]
+fn old_link_keeps_one_body_and_bounded_neighbours() {
+    let mut s = Session::new();
+    let text = format!("{}🙂\0текст после границы", "a".repeat(1023));
+    {
+        let mut db = s.app.db.lock().unwrap();
+        for n in 1..=216 {
+            db.insert(&Draft {
+                body: format!("{text} {n}"),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        db.set_note_pin(5, None, true).unwrap();
+    }
+    s.app.changed();
+    s.app.open_target(stash::store::links::Target::Note(4));
+    assert!(s.app.rows.len() <= PAGE_SIZE && s.app.first_row.is_some());
+    assert_eq!(s.app.rows.iter().filter(|r| r.has_full_body()).count(), 1);
+    assert_eq!(s.app.rows[s.app.selected].body, format!("{text} 4"));
+    s.app.load_newer();
+    s.app.load_newer();
+    assert!(s.app.first_row.is_none());
+    assert_eq!(s.app.rows.len(), 216);
+    assert_eq!(s.app.rows[0].id, 5);
+    assert_eq!(s.app.rows[s.app.selected].id, 4);
+    s.app.click_note(0, Modifiers::NONE);
+    assert_eq!(s.app.rows[0].body, format!("{text} 5"));
+    assert_eq!(s.app.rows.iter().filter(|r| r.has_full_body()).count(), 1);
+    s.app.edit_selected();
+    assert_eq!(s.app.active_draft().body, format!("{text} 5"));
+}

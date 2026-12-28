@@ -126,6 +126,7 @@ pub struct App {
     pub reveal_tag: Option<String>,
     pub tag_menu: egui::menu::MenuRootManager,
     pub note_menu: egui::menu::MenuRootManager,
+    pub(crate) first_row: Option<i64>,
     pub limit: usize,
     pub more: bool,
     pub draft: Draft,
@@ -234,6 +235,7 @@ impl App {
             reveal_tag: None,
             tag_menu: Default::default(),
             note_menu: Default::default(),
+            first_row: None,
             limit: PAGE_SIZE,
             more: false,
             draft: Draft::default(),
@@ -395,11 +397,12 @@ impl App {
             return;
         }
         let selected_id = self.rows.get(self.selected).map(|e| e.id);
-        let result = self.db.lock().unwrap().search_filtered(
+        let result = self.db.lock().unwrap().list_page(
             &self.query,
             self.filter,
             self.limit + 1,
             self.include_nested,
+            self.first_row,
         );
         match result {
             Ok(mut rows) => {
@@ -423,7 +426,15 @@ impl App {
                 } else {
                     0
                 };
-                self.selected = index.unwrap_or(next);
+                let selected = index.unwrap_or(next);
+                if let Some(row) = rows.get_mut(selected) {
+                    let result = self.db.lock().unwrap().load_body(row);
+                    if let Err(err) = result {
+                        self.error(err);
+                        return;
+                    }
+                }
+                self.selected = selected;
                 if let Some(checked) = self.selection.take().filter(|_| !rows.is_empty()) {
                     self.selection = Some(
                         rows.iter()
@@ -680,9 +691,10 @@ impl App {
             expand_ancestors(&mut self.expanded_tags, path);
         }
         self.navigate(Page::List);
+        self.first_row = None;
         self.limit = PAGE_SIZE;
         self.refresh();
-        self.selected = 0;
+        self.choose_row(0);
         self.scroll = true;
     }
 
@@ -1052,7 +1064,9 @@ impl App {
         }
         let additive = modifiers.ctrl || modifiers.command;
         if !modifiers.shift && !additive && self.selection.is_none() {
-            self.selected = index;
+            if !self.choose_row(index) {
+                return;
+            }
             self.navigate(Page::Detail);
             if let Some(t) = self.current_target() {
                 self.visit(t);
@@ -1086,7 +1100,7 @@ impl App {
                 return;
             }
         }
-        self.selected = index;
+        self.choose_row(index);
         self.previews.clear();
     }
 
@@ -1249,19 +1263,68 @@ impl App {
         }
     }
 
+    // Never let an abbreviated list body reach the reader, clipboard or editor.
+    fn choose_row(&mut self, index: usize) -> bool {
+        let Some(row) = self.rows.get_mut(index) else {
+            return false;
+        };
+        if !row.has_full_body() {
+            let loaded = self.db.lock().unwrap().load_body(row);
+            if let Err(err) = loaded {
+                self.error(err);
+                return false;
+            }
+        }
+        if self.selected != index {
+            if let Some(previous) = self.rows.get_mut(self.selected) {
+                previous.compact_body();
+            }
+            self.selected = index;
+        }
+        true
+    }
+
+    fn newer_rows(&self, id: i64, count: usize) -> anyhow::Result<Vec<i64>> {
+        self.db
+            .lock()
+            .unwrap()
+            .preceding(&self.query, self.filter, self.include_nested, id, count)
+    }
+
+    pub(crate) fn load_newer(&mut self) {
+        let Some(id) = self.first_row else {
+            return;
+        };
+        if self.editing() {
+            return;
+        }
+        match self.newer_rows(id, PAGE_SIZE + 1) {
+            Ok(ids) => {
+                self.first_row = (ids.len() > PAGE_SIZE).then(|| ids[PAGE_SIZE - 1]);
+                self.limit += ids.len().min(PAGE_SIZE);
+                self.refresh();
+                self.scroll = true;
+            }
+            Err(err) => self.error(err),
+        }
+    }
+
     fn select_by_id(&mut self, entry_id: i64) -> bool {
-        if self.more && !self.rows.iter().any(|e| e.id == entry_id) {
-            self.limit = if self.filter == Filter::Archive {
-                self.catalog.archived
-            } else {
-                self.catalog.count
-            };
+        if (self.more || self.first_row.is_some()) && !self.rows.iter().any(|e| e.id == entry_id) {
+            let before = PAGE_SIZE / 3;
+            match self.newer_rows(entry_id, before + 1) {
+                Ok(ids) => self.first_row = (ids.len() > before).then(|| ids[before - 1]),
+                Err(err) => {
+                    self.error(err);
+                    return false;
+                }
+            }
+            self.limit = PAGE_SIZE;
             self.refresh();
         }
         if let Some(index) = self.rows.iter().position(|row| row.id == entry_id) {
-            self.selected = index;
             self.scroll = true;
-            true
+            self.choose_row(index)
         } else {
             false
         }
@@ -1272,6 +1335,7 @@ impl App {
     fn follow_conversion(&mut self, section: Filter) {
         if matches!(self.filter, Filter::Notes | Filter::Snippets) && self.filter != section {
             self.filter = section;
+            self.first_row = None;
             self.query.clear();
             self.include_nested = true;
             self.end_selection();
@@ -1361,6 +1425,7 @@ impl App {
                     // A pure task or file belongs to its own section. Going
                     // back should still show the ordinary notes.
                     self.filter = Filter::Notes;
+                    self.first_row = None;
                     self.limit = PAGE_SIZE;
                     self.navigate(Page::List);
                     self.changed();
@@ -1375,6 +1440,7 @@ impl App {
                     return;
                 }
                 self.filter = section;
+                self.first_row = None;
                 self.limit = PAGE_SIZE;
                 self.navigate(Page::List);
                 self.changed();
@@ -1391,8 +1457,7 @@ impl App {
         self.filter = Filter::All;
         self.include_nested = true;
         self.filter_changed();
-        if let Some(index) = self.rows.iter().position(|row| row.id == id) {
-            self.selected = index;
+        if self.select_by_id(id) {
             self.navigate(Page::Detail);
             if let Some(t) = self.current_target() {
                 self.visit(t);
@@ -2038,12 +2103,15 @@ impl App {
                     self.load_more();
                 }
                 self.range_anchor = None;
-                self.selected = (self.selected + 1).min(self.rows.len().saturating_sub(1));
+                self.choose_row((self.selected + 1).min(self.rows.len().saturating_sub(1)));
                 self.previews.clear();
                 self.scroll = true;
             } else if key(Key::ArrowUp) {
                 self.range_anchor = None;
-                self.selected = self.selected.saturating_sub(1);
+                if self.selected == 0 && self.first_row.is_some() {
+                    self.load_newer();
+                }
+                self.choose_row(self.selected.saturating_sub(1));
                 self.previews.clear();
                 self.scroll = true;
             } else if key(Key::Enter) {

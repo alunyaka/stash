@@ -933,6 +933,14 @@ pub fn show(app: &mut App, ctx: &Context) {
                             }));
                         });
                     }
+                    if app.first_row.is_some() && !app.editing() {
+                        ui.vertical_centered(|ui| {
+                            if button(ui, "Показать предыдущие").clicked() {
+                                app.load_newer();
+                            }
+                        });
+                        ui.add_space(8.);
+                    }
                     let selected =
                         (app.page != Page::Compose || app.editing()).then_some(app.selected);
                     let dragging = tag_tree::dragging_notes(ctx);
