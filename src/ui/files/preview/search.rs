@@ -12,7 +12,7 @@ use std::{
 // straddle one forced boundary on a very long line, never two.
 pub(super) const MAX_QUERY: usize = 4096;
 
-pub(super) fn display_text(text: &str) -> Cow<'_, str> {
+pub(in crate::ui::files) fn display_text(text: &str) -> Cow<'_, str> {
     if !text.contains('\r') {
         return Cow::Borrowed(text);
     }

@@ -4,7 +4,7 @@ mod expressions;
 mod filter;
 mod find;
 mod lines;
-mod search;
+pub(super) mod search;
 use super::*;
 use crate::store::{read_text_page, Attachment, TextPage, TextRequest};
 use eframe::egui::text::LayoutJob;
