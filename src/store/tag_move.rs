@@ -261,7 +261,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // A capture before confirmation can introduce new entries or collisions.
         let current = Catalog {
-            tags: tag_index::catalog_tags(&tx)?,
+            tags: tag_index::scan_tags(&tx, true)?.paths,
             ..Catalog::default()
         };
         let (parent, name) = split(plan.to());
@@ -279,7 +279,8 @@ impl Store {
         let ids = tx
             .prepare(
                 "SELECT rowid FROM content
-                 WHERE instr(tag_keys, ?) > 0 OR instr(tag_keys, ?) > 0 ORDER BY rowid",
+                 WHERE rowid NOT IN (SELECT entry_id FROM shelves)
+                 AND (instr(tag_keys, ?) > 0 OR instr(tag_keys, ?) > 0) ORDER BY rowid",
             )?
             .query_map(
                 params![format!("\n{}\n", plan.key), format!("\n{}/", plan.key)],

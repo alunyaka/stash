@@ -268,7 +268,8 @@ pub fn render(app: &mut App, ctx: &Context) {
             Confirm::Icon(picker) => return icon_picker::show(app, ctx, picker),
             Confirm::RenameTag { source, name, focus } => return tag_actions::rename(app, ctx, source, name, focus),
             Confirm::DeleteTag(plan) => return tag_actions::delete(app, ctx, plan),
-            Confirm::Delete => ("Удалить запись?", "Запись и копии вложений будут удалены без возможности восстановления. Исходные файлы останутся на месте.", "Удалить"),
+            Confirm::Delete(_, false) => ("Переместить в корзину?", "Записи и вложения можно восстановить в течение 30 дней.", "В корзину"),
+            Confirm::Delete(_, true) => ("Удалить навсегда?", "Записи и копии вложений будут удалены без возможности восстановления. Исходные файлы останутся на месте.", "Удалить навсегда"),
             Confirm::DiscardEdit => ("Отменить изменения?", "Правки будут потеряны. Сохранённая запись останется прежней.", "Отменить изменения"),
             Confirm::Clear => ("Очистить черновик?", "Текст и вложения будут убраны из этой записи.", "Очистить"),
             Confirm::Quit => ("Выйти из Stash?", "При выходе все несохранённые черновики будут потеряны.", "Выйти без сохранения"),
@@ -276,6 +277,9 @@ pub fn render(app: &mut App, ctx: &Context) {
         let response = Modal::new(Id::new("confirm")).show(ctx, |ui| {
             ui.set_width(340.);
             ui.heading(title);
+            if let Confirm::Delete(ids, _) = &confirm {
+                ui.label(small(format!("Выбрано записей — {}", ids.len())));
+            }
             ui.label(body);
             ui.horizontal(|ui| {
                 if button(

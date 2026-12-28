@@ -16,7 +16,7 @@ fn begin(ctx: &Context, source: Drag) {
 pub(super) fn note_source(app: &App, id: i64, card: &Response, star: &Response) {
     // Capture the IDs at press time. A refresh can reorder the list mid-drag,
     // and a fast gesture can move and release before the next list frame.
-    if card.is_pointer_button_down_on()
+    if !app.filter.hidden() && card.is_pointer_button_down_on()
         && !star.is_pointer_button_down_on()
         && card.ctx.input(|i| i.pointer.primary_pressed())
         && card.enabled()
@@ -202,7 +202,7 @@ fn rows(
         let parent = app.catalog.has_children(index);
         let expanded = app.expanded_tags.contains(&path);
         hidden_under = (parent && !expanded).then_some(depth);
-        let selected = (app.page == Page::Tasks || app.filter != crate::store::Filter::Untagged)
+        let selected = (app.page == Page::Tasks || (!app.filter.hidden() && app.filter != crate::store::Filter::Untagged))
             && current.strip_prefix('#') == Some(&path);
         let indent = depth.min(5) as f32 * 13.;
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 33.), Sense::hover());

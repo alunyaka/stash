@@ -1,6 +1,11 @@
 //! Local SQLite store. External files are imported only on explicit saves.
 
+mod recognition;
 mod relocation;
+mod shelves;
+
+pub use recognition::OcrJob;
+pub use shelves::{ShelfAction, TRASH_LIFETIME};
 mod reminders;
 mod tag_icons;
 mod tag_index;
@@ -64,6 +69,7 @@ pub struct Entry {
     pub id: i64,
     pub body: String,
     pub created_at: i64,
+    pub trashed_at: Option<i64>,
     pub tags: Vec<String>,
     pub starred: bool,
     pub files: Vec<Attachment>,
@@ -83,6 +89,14 @@ pub enum Filter {
     All,
     Starred,
     Untagged,
+    Archive,
+    Trash,
+}
+
+impl Filter {
+    pub fn hidden(self) -> bool {
+        matches!(self, Self::Archive | Self::Trash)
+    }
 }
 
 #[derive(Default)]
@@ -90,6 +104,9 @@ pub struct Catalog {
     pub count: usize,
     pub starred: usize,
     pub untagged: usize,
+    pub archived: usize,
+    pub trashed: usize,
+    pub next_purge: Option<i64>,
     /// Complete paths in preorder, including implicit ancestors. Counts are
     /// distinct entries in the whole subtree, independent of the current query.
     pub tags: Vec<(String, usize)>,
@@ -146,6 +163,8 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS pending_removal (folder TEXT PRIMARY KEY NOT NULL);",
         )?;
+        shelves::init(&db)?;
+        recognition::init(&db)?;
         tag_icons::init(&db)?;
         Ok(Self { db, attachments })
     }
@@ -169,6 +188,8 @@ impl Store {
         )
         .context("Файл не содержит базу данных Stash")?;
         tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
+        shelves::init(&db)?;
+        recognition::init(&db)?;
         tag_icons::init(&db)?;
         let store = Self { db, attachments };
         store.retry_removals()?;
@@ -322,12 +343,18 @@ impl Store {
         include_nested: bool,
     ) -> Result<Vec<Entry>> {
         let mut sql = String::from(
-            "SELECT e.id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count
-             FROM entries e JOIN content c ON c.rowid=e.id WHERE 1",
+            "SELECT e.id,e.created_at,e.starred,e.folder,c.body,c.tags,e.manual_tag_count,s.trashed_at
+             FROM entries e JOIN content c ON c.rowid=e.id
+             LEFT JOIN shelves s ON s.entry_id=e.id WHERE 1",
         );
         let mut args = Vec::<Value>::new();
         let mut words = Vec::new();
+        if !filter.hidden() {
+            sql.push_str(" AND s.entry_id IS NULL");
+        }
         match filter {
+            Filter::Archive => sql.push_str(" AND s.archived=1 AND s.trashed_at IS NULL"),
+            Filter::Trash => sql.push_str(" AND s.trashed_at IS NOT NULL"),
             Filter::All => {}
             Filter::Starred => sql.push_str(" AND e.starred=1"),
             Filter::Untagged => sql.push_str(" AND c.tags=''"),
@@ -351,7 +378,11 @@ impl Store {
             sql.push_str(" AND content MATCH ?");
             args.push(words.join(" AND ").into());
         }
-        sql.push_str(" ORDER BY e.id DESC LIMIT ?");
+        sql.push_str(if filter == Filter::Trash {
+            " ORDER BY s.trashed_at DESC, e.id DESC LIMIT ?"
+        } else {
+            " ORDER BY e.id DESC LIMIT ?"
+        });
         args.push(i64::try_from(limit)?.into());
         let mut stmt = self.db.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(args))?;
@@ -367,6 +398,7 @@ impl Store {
             result.push(Entry {
                 id,
                 created_at: row.get(1)?,
+                trashed_at: row.get(7)?,
                 starred: row.get(2)?,
                 body: row.get(4)?,
                 manual_tag_count: row.get::<_, Option<usize>>(6)?.unwrap_or(tags.len()),
@@ -380,14 +412,22 @@ impl Store {
     /// Navigation counts cover the entire library, independent of search and pagination.
     pub fn catalog(&self) -> Result<Catalog> {
         let (count, starred): (usize, usize) = self.db.query_row(
-            "SELECT count(*), coalesce(sum(starred),0) FROM entries",
+            "SELECT count(*), coalesce(sum(starred),0) FROM entries WHERE id NOT IN (SELECT entry_id FROM shelves)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let tagged = tag_index::scan_tags(&self.db)?;
+        let tagged = tag_index::scan_tags(&self.db, true)?;
+        let (archived, trashed, oldest): (usize, usize, Option<i64>) = self.db.query_row(
+            "SELECT count(*)-count(trashed_at),count(trashed_at),min(trashed_at) FROM shelves",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
         Ok(Catalog {
             count,
             starred,
+            archived,
+            trashed,
+            next_purge: oldest.map(|t| t.saturating_add(TRASH_LIFETIME)),
             untagged: count.saturating_sub(tagged.entries),
             tags: tagged.paths,
             icons: tag_icons::assignments(&self.db)?,
@@ -432,7 +472,7 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Resolve the sidebar spelling and implicit parents once for the batch.
         let catalog = Catalog {
-            tags: tag_index::catalog_tags(&tx)?,
+            tags: tag_index::scan_tags(&tx, true)?.paths,
             ..Default::default()
         };
         let position = catalog.tag_position(path).ok().context("Тег не найден")?;
@@ -442,7 +482,8 @@ impl Store {
         let mut changed = 0;
         let mut note = tx.prepare(
             "SELECT c.body, c.tags, e.manual_tag_count
-             FROM entries e JOIN content c ON c.rowid=e.id WHERE e.id=?",
+             FROM entries e JOIN content c ON c.rowid=e.id WHERE e.id=?
+             AND e.id NOT IN (SELECT entry_id FROM shelves)",
         )?;
         for &id in ids {
             if !seen.insert(id) {

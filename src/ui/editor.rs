@@ -1,6 +1,6 @@
 use super::thumbnails::preview;
 use super::*;
-use crate::store::{Attachment, Filter, Incoming};
+use crate::store::{Attachment, Filter, Incoming, ShelfAction, TRASH_LIFETIME};
 use std::{collections::HashMap, path::Path};
 
 pub type Previews = HashMap<usize, Option<TextureHandle>>;
@@ -435,6 +435,24 @@ fn empty(app: &mut App, ctx: &Context) {
         .show(ctx, |ui| {
             ui.add_space((ui.available_height() * 0.5 - 94.).max(0.));
             ui.vertical_centered(|ui| {
+                if app.filter.hidden() {
+                    let trash = app.filter == Filter::Trash;
+                    let glyph = if trash { icon::TRASH } else { icon::ARCHIVE };
+                    ui.label(RichText::new(glyph).size(45.).color(colors.accent));
+                    if !app.query.trim().is_empty() {
+                        ui.label(bold("Нет подходящих записей", 23.));
+                        if button(ui, "Сбросить поиск").clicked() {
+                            app.select_filter(app.filter);
+                        }
+                    } else if trash {
+                        ui.label(bold("Корзина пуста", 23.));
+                        ui.label(small("Удалённые записи хранятся здесь 30 дней."));
+                    } else {
+                        ui.label(bold("Архив пуст", 23.));
+                        ui.label(small("Здесь можно хранить записи без ограничения срока."));
+                    }
+                    return;
+                }
                 let searching = app.catalog.count != 0;
                 let sorted =
                     searching && app.filter == Filter::Untagged && app.query.trim().is_empty();
@@ -455,7 +473,11 @@ fn empty(app: &mut App, ctx: &Context) {
                     } else if searching {
                         "Нет подходящих записей"
                     } else {
-                        "Первая запись"
+                        if app.catalog.archived != 0 || app.catalog.trashed != 0 {
+                            "Нет активных записей"
+                        } else {
+                            "Первая запись"
+                        }
                     },
                     23.,
                 ));
@@ -485,7 +507,9 @@ pub fn detail(app: &mut App, ctx: &Context) {
     let date = list::date(entry.created_at);
     let mut toggle = false;
     let mut edit = false;
-    let show_date = ctx.available_rect().width() > 390.;
+    let mut transition = None;
+    let show_date = ctx.available_rect().width() > 440.;
+    let batch = app.selection.as_ref().map(|ids| ids.len());
     TopBottomPanel::top("reader_header")
         .show_separator_line(false)
         .frame(
@@ -511,8 +535,24 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         })
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 2.;
-                            if tool(ui, icon::TRASH, "Удалить", colors.muted).clicked() {
-                                app.confirm = Some(Confirm::Delete);
+                            let trash = app.filter == Filter::Trash;
+                            let (glyph, hint, action) = match app.filter {
+                                Filter::Trash => (icon::ARROW_BEND_UP_LEFT, "Восстановить на прежнем месте", ShelfAction::Restore),
+                                Filter::Archive => (icon::ARROW_BEND_UP_LEFT, "Вернуть из архива", ShelfAction::Unarchive),
+                                _ => (icon::ARCHIVE, "В архив", ShelfAction::Archive),
+                            };
+                            ui.add_enabled_ui(!app.edit_tags && batch != Some(0), |ui| {
+                                let hint_delete = if trash { "Удалить навсегда" } else { "В корзину" };
+                                if tool(ui, icon::TRASH, hint_delete, colors.muted).clicked() {
+                                    transition = Some(if trash { ShelfAction::Purge } else { ShelfAction::Trash });
+                                }
+                                if tool(ui, glyph, hint, colors.muted).clicked() {
+                                    transition = Some(action);
+                                }
+                            });
+                            if let Some(count) = batch {
+                                ui.label(small(format!("Выбрано {count}")));
+                                return;
                             }
                             let (separator, _) =
                                 ui.allocate_exact_size(vec2(5., 18.), Sense::hover());
@@ -542,6 +582,9 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             .clicked()
                             {
                                 app.raw_view = !app.raw_view;
+                            }
+                            if trash {
+                                return;
                             }
                             if tool(
                                 ui,
@@ -577,6 +620,11 @@ pub fn detail(app: &mut App, ctx: &Context) {
                 },
             );
         });
+    if let Some(action) = transition {
+        app.shelf_action(action);
+        ctx.request_repaint();
+        return;
+    }
     if edit {
         app.edit_selected();
         ctx.request_repaint();
@@ -609,6 +657,15 @@ pub fn detail(app: &mut App, ctx: &Context) {
                 });
             });
     }
+    #[cfg(windows)]
+    if let Some(id) = app.rows.get(app.selected)
+        .filter(|entry| !app.moving() && entry.files.iter().any(|file| is_image(&file.name)))
+        .map(|entry| entry.id)
+    {
+        app.load_ocr(id);
+    }
+    #[cfg(windows)]
+    let mut retry = None;
     let Some(entry) = app.rows.get(app.selected) else {
         return;
     };
@@ -639,6 +696,13 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         if !show_date {
                             ui.label(small(list::date(entry.created_at)).color(colors.muted));
                         }
+                        if let Some(deleted) = entry.trashed_at {
+                            if let Some(date) = chrono::DateTime::from_timestamp(deleted.saturating_add(TRASH_LIFETIME), 0) {
+                                let due = date.with_timezone(&chrono::Local).format("%d.%m.%Y в %H:%M").to_string();
+                                ui.label(small(format!("Автоматическое удаление {due}")).color(colors.red));
+                                ui.add_space(6.);
+                            }
+                        }
                         if !entry.body.is_empty() {
                             if app.raw_view {
                                 ui.add(
@@ -647,8 +711,19 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                         .wrap(),
                                 );
                             } else {
-                                let tasks = app.tasks.for_entry(entry.id);
-                                let marker = markdown::render(ui, &entry.body, &tasks);
+                                let hidden;
+                                let tasks = if app.filter.hidden() {
+                                    hidden = stash::store::tasks::parse(entry.id, &entry.body, entry.manual_tags());
+                                    hidden.iter().collect()
+                                } else {
+                                    app.tasks.for_entry(entry.id)
+                                };
+                                let marker = if app.filter.hidden() {
+                                    markdown::read_only(ui, &entry.body, &tasks);
+                                    None
+                                } else {
+                                    markdown::render(ui, &entry.body, &tasks)
+                                };
                                 if let Some(marker) = marker {
                                     toggle_task =
                                         tasks.into_iter().find(|t| t.marker == marker).cloned();
@@ -661,6 +736,24 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         for (i, file) in entry.files.iter().enumerate() {
                             if let Err(err) = attachment(ui, i, file, &mut app.previews, colors) {
                                 error = Some(err);
+                            }
+                            #[cfg(windows)]
+                            if is_image(&file.name) {
+                                match app.recognition.items.get(&i) {
+                                    Some(Ok(text)) if !text.trim().is_empty() => {
+                                        if compact_button(ui, "Скопировать текст с картинки").clicked() {
+                                            ui.ctx().copy_text(text.clone());
+                                        }
+                                    }
+                                    Some(Ok(_)) => { ui.label(small("Текст на картинке не найден")); }
+                                    Some(Err(err)) if entry.trashed_at.is_none() => {
+                                        if compact_button(ui, "Повторить распознавание").on_hover_text(err).clicked() {
+                                            retry = Some((entry.id, i));
+                                        }
+                                    }
+                                    None if entry.trashed_at.is_none() => { ui.label(small("Распознавание текста…")); }
+                                    _ => {}
+                                }
                             }
                         }
                         ui.add_space(14.);
@@ -680,10 +773,20 @@ pub fn detail(app: &mut App, ctx: &Context) {
     if let Some(err) = error {
         app.error(err);
     }
+    #[cfg(windows)]
+    if let Some((id, i)) = retry {
+        app.retry_ocr(id, i);
+        ctx.request_repaint();
+    }
     if let Some(task) = toggle_task {
         app.toggle_task(&task);
     }
     if let Some(query) = query {
+        if app.filter.hidden() {
+            if app.query == query { app.query.clear(); } else { app.query = query; }
+            app.filter_changed();
+            return;
+        }
         app.toggle_tag(query);
     }
 }

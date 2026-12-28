@@ -1,4 +1,5 @@
 //! Markdown preview. Only task checkboxes can request a change to the source.
+mod syntax;
 use super::{palette, Palette};
 use eframe::egui::{text::LayoutJob, *};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -150,6 +151,7 @@ struct Block<'a> {
     heading: Option<HeadingLevel>,
     language: Option<String>,
     raw_indented_code: bool,
+    read_only: bool,
     strong: usize,
     italic: usize,
     strike: usize,
@@ -226,6 +228,7 @@ impl Block<'_> {
     fn flush(&mut self, ui: &mut Ui, depth: usize, quotes: usize, colors: &Palette) {
         let block = std::mem::take(self);
         self.clicked = block.clicked;
+        self.read_only = block.read_only;
         if block.text.text.is_empty() && block.marker.is_none() && block.language.is_none() {
             self.previous = block.previous;
             return;
@@ -300,7 +303,7 @@ impl Block<'_> {
                 );
             }
             Some(Marker::Task(done, task)) => {
-                if let Some(task) = task {
+                if let Some(task) = task.filter(|_| !block.read_only) {
                     if checkbox(ui, center, task, colors) {
                         self.clicked = Some(task.marker);
                     }
@@ -436,17 +439,8 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
                 .id_salt(ui.next_auto_id())
                 .show(ui, |ui| {
                     let text = code.strip_suffix('\n').unwrap_or(code);
-                    ui.add(
-                        Label::new(
-                            RichText::new(text)
-                                .monospace()
-                                .size(14.)
-                                .line_height(Some(21.))
-                                .color(colors.ink),
-                        )
-                        .extend()
-                        .selectable(true),
-                    );
+                    let job = syntax::highlight(lang, text, colors);
+                    ui.add(Label::new(job).extend().selectable(true));
                 });
         });
 }
@@ -532,12 +526,19 @@ fn paragraph(
 pub(super) fn render(ui: &mut Ui, body: &str, tasks: &[&Task]) -> Option<usize> {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 0.;
-        render_blocks(ui, body, tasks)
+        render_blocks(ui, body, tasks, false)
     })
     .inner
 }
 
-fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task]) -> Option<usize> {
+pub(super) fn read_only(ui: &mut Ui, body: &str, tasks: &[&Task]) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.;
+        let _ = render_blocks(ui, body, tasks, true);
+    });
+}
+
+fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> Option<usize> {
     let colors = palette(ui.ctx());
     // Defer the hashtag parser until a plain text span actually contains '#'.
     let mut tags = std::iter::once(body)
@@ -545,7 +546,7 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task]) -> Option<usize> {
         .peekable();
     let mut lists = Vec::new();
     let mut quotes = 0;
-    let mut block = Block::default();
+    let mut block = Block { read_only, ..Block::default() };
     let mut hidden = 0..0;
     for (mut event, mut span) in parse(body).into_offset_iter() {
         // Clip the task suffix in the event stream. Parsing the original

@@ -2,6 +2,8 @@
 
 mod app;
 #[cfg(windows)]
+mod ocr;
+#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod desktop;

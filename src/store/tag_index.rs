@@ -97,7 +97,7 @@ impl Branch {
 }
 
 pub(super) fn catalog_tags(db: &Connection) -> Result<Vec<(String, usize)>> {
-    Ok(scan_tags(db)?.paths)
+    Ok(scan_tags(db, false)?.paths)
 }
 
 pub(super) struct Tagged {
@@ -105,9 +105,14 @@ pub(super) struct Tagged {
     pub paths: Vec<(String, usize)>,
 }
 
-pub(super) fn scan_tags(db: &Connection) -> Result<Tagged> {
+pub(super) fn scan_tags(db: &Connection, active: bool) -> Result<Tagged> {
     let mut tree = Branch::default();
-    let mut stmt = db.prepare("SELECT rowid,tags FROM content WHERE tags <> '' ORDER BY rowid")?;
+    let mut stmt = db.prepare(if active {
+        "SELECT rowid,tags FROM content WHERE tags <> ''
+         AND rowid NOT IN (SELECT entry_id FROM shelves) ORDER BY rowid"
+    } else {
+        "SELECT rowid,tags FROM content WHERE tags <> '' ORDER BY rowid"
+    })?;
     let mut rows = stmt.query([])?;
     let mut entries = 0;
     while let Some(row) = rows.next()? {

@@ -346,7 +346,8 @@ impl Store {
         let mut stmt = db.prepare(
             "SELECT e.id,c.body,c.tags,e.manual_tag_count FROM content c
              JOIN entries e ON e.id=c.rowid
-             WHERE instr(c.body, '[ ]')>0 OR instr(c.body, '[x]')>0 OR instr(c.body, '[X]')>0
+             WHERE e.id NOT IN (SELECT entry_id FROM shelves)
+             AND (instr(c.body, '[ ]')>0 OR instr(c.body, '[x]')>0 OR instr(c.body, '[X]')>0)
              ORDER BY c.rowid DESC",
         )?;
         let mut rows = stmt.query([])?;
