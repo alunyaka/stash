@@ -63,6 +63,17 @@ fn sidebar_header(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
             row = ui.allocate_space(vec2(ui.available_width(), size.y)).1;
         }
     }
+    if !narrow
+        && row.width() > 120.
+        && button(
+            ui,
+            row.right_center() - vec2(82., 0.),
+            icon::COMMAND,
+            "Команды · Ctrl+K",
+        )
+    {
+        app.commands(ui.ctx());
+    }
     let settings = if narrow {
         row.center()
     } else {

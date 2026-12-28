@@ -84,6 +84,7 @@ impl Edit {
 pub struct App {
     autosave: autosave::Autosave,
     undo: Option<Undo>,
+    pub(crate) commands: Option<ui::commands::Menu>,
     pub(crate) db: Arc<Mutex<Store>>,
     location: Location,
     root: PathBuf,
@@ -176,6 +177,7 @@ impl App {
         let mut app = Self {
             autosave: Default::default(),
             undo: None,
+            commands: None,
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
             folded: location.sidebar_sections(),
@@ -1780,6 +1782,13 @@ impl App {
         }
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, k));
+        if self.commands.is_some() {
+            return;
+        }
+        if self.confirm.is_none() && ctrl(Key::K) {
+            self.commands(ctx);
+            return;
+        }
         if key(Key::Escape) {
             if ctx.memory(|m| m.any_popup_open()) {
                 ctx.memory_mut(|m| m.close_popup());

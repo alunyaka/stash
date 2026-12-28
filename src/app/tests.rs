@@ -2829,3 +2829,40 @@ fn ctrl_z_undoes_bulk_tag_and_archive_but_does_not_intercept_text_edits() {
     s.app.undo_action();
     assert_eq!(s.app.rows.len(), 3);
 }
+
+#[test]
+fn command_palette_filters_opens_and_inserts_only_raw_snippet_text() {
+    let mut s = Session::new();
+    resize_main_window(&mut s, 1200., 730.);
+    let id = s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: "print(42)".into(),
+            tags: vec!["snippets/python".into()],
+            snippet_title: "Космос".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    s.app.changed();
+    s.key(CTRL, Key::K);
+    assert!(s.app.commands.is_some());
+    s.event(Event::Text("Космос".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(s.app.filter, Filter::Snippets);
+    assert_eq!(s.app.rows[s.app.selected].id, id);
+    s.app.select_filter(Filter::Notes);
+    s.app.navigate(Page::Compose);
+    s.frame(RawInput::default());
+    s.event(Event::Text("Тест ".into()));
+    s.key(CTRL, Key::K);
+    s.event(Event::Text("космос".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert_eq!(s.app.draft.body, "Тест print(42)");
+    s.key(CTRL, Key::K);
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.commands.is_none());
+    assert!(s.app.page == Page::Compose);
+}

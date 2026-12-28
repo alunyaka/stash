@@ -8,6 +8,9 @@ pub(super) enum Undo {
 }
 
 impl App {
+    pub(crate) fn can_undo(&self) -> bool {
+        self.undo.is_some()
+    }
     pub(crate) fn undo_action(&mut self) {
         let Some(command) = self.undo.take() else {
             return;

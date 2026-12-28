@@ -1,5 +1,6 @@
 #[cfg(windows)]
 pub(crate) mod cleartype;
+pub(crate) mod commands;
 mod controls;
 mod editor;
 mod files;
@@ -244,6 +245,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     versions::show(app, ctx);
     files::tools::show(app, ctx);
     links::process(app, ctx);
+    commands::show(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {
         tasks::dialog(app, ctx);
     }
