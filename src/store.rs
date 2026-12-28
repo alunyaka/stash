@@ -4,6 +4,7 @@ mod versions;
 pub use versions::Version;
 mod file_library;
 mod gallery;
+pub mod global_search;
 pub mod links;
 pub use file_library::{file_format, valid_file_name};
 mod note_syntax;

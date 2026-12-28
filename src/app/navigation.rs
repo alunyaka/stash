@@ -4,6 +4,7 @@ use stash::store::links::Target;
 #[derive(Clone)]
 pub(crate) enum Origin {
     Tag(String, bool),
+    Search(String),
     Item(Target, String),
 }
 
@@ -99,6 +100,8 @@ impl App {
         let mut trail = std::mem::take(&mut self.trail);
         if self.page == Page::Tag {
             trail.push(Origin::Tag(self.query.clone(), self.include_nested));
+        } else if self.page == Page::Search {
+            trail.push(Origin::Search(self.library_search.query.clone()));
         } else if let Some(item) = source
             .filter(|s| *s != target)
             .and_then(|s| self.links.get(s))
@@ -170,6 +173,7 @@ impl App {
         while let Some(previous) = from.pop() {
             match previous {
                 Origin::Tag(query, nested) => self.show_tag(query, nested),
+                Origin::Search(query) => self.open_search(query),
                 Origin::Item(target, label) => {
                     let Some(item) = self.links.get(target) else {
                         continue;

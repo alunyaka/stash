@@ -117,7 +117,7 @@ pub(super) fn trail(app: &App, ctx: &Context) {
         return;
     };
     let label = match last {
-        Origin::Tag(q, _) | Origin::Item(_, q) => q,
+        Origin::Tag(q, _) | Origin::Search(q) | Origin::Item(_, q) => q,
     };
     let c = palette(ctx);
     TopBottomPanel::top("link-trail")

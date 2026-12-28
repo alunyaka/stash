@@ -25,6 +25,7 @@ pub enum Page {
     Compose,
     Detail,
     Tag,
+    Search,
     Tasks,
     Gallery,
     Files,
@@ -130,6 +131,7 @@ pub struct App {
     pub quick: ui::Quick,
     pub quick_minutes: u32,
     pub finder: ui::Finder,
+    pub(crate) library_search: ui::search::LibrarySearch,
     pub catalog: Catalog,
     pub(crate) tag_rows: Vec<ui::TagRow>,
     #[cfg(windows)]
@@ -223,6 +225,7 @@ impl App {
             quick,
             quick_minutes,
             finder: ui::Finder::default(),
+            library_search: Default::default(),
             catalog: Catalog::default(),
             tag_rows: vec![],
             #[cfg(windows)]
@@ -289,6 +292,7 @@ impl App {
     }
 
     pub(crate) fn reload_links(&mut self) {
+        self.library_search.invalidate();
         let snapshot = self.db.lock().unwrap().links();
         self.links = match snapshot {
             Ok(links) => Arc::new(links),
@@ -524,7 +528,7 @@ impl App {
         let query = match self.page {
             Page::Tasks => return (!self.tasks.tag.is_empty()).then_some(self.tasks.tag.as_str()),
             Page::Files => &self.file_browser.query,
-            Page::Gallery => return None,
+            Page::Gallery | Page::Search => return None,
             _ if self.filter.hidden() => return None,
             _ => &self.query,
         };
@@ -710,6 +714,9 @@ impl App {
         }
         self.viewer = None;
         self.note_menu.take();
+        if self.page == Page::Search && page != Page::Search {
+            self.library_search.invalidate();
+        }
         if self.page == Page::Files && page != Page::Files {
             self.file_browser = ui::Files::default();
         }
@@ -1652,6 +1659,7 @@ impl App {
         let Some(target) = self.settings.destination.take() else {
             return;
         };
+        self.library_search.invalidate();
         let db = self.db.clone();
         let location = self.location.clone();
         self.settings.error = None;
@@ -1746,6 +1754,18 @@ impl App {
             self.next_link();
         } else if ctrl(Key::Num0) {
             self.open_settings();
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F)) {
+            if self.page == Page::Search {
+                self.focus = true;
+            } else {
+                self.open_search(String::new());
+            }
+        } else if self.page == Page::Search {
+            if ctrl(Key::N) {
+                self.navigate(Page::Compose);
+            } else if ctrl(Key::F) {
+                self.focus = true;
+            }
         } else if self.page == Page::Tasks {
             if ctrl(Key::N) {
                 self.tasks.new_task(ctx);
@@ -1899,8 +1919,15 @@ impl eframe::App for App {
                 &mut self.thumbnails,
                 blocked,
             );
-            if let Some((query, id)) = chosen {
-                self.open_result(ctx, query, id);
+            match chosen {
+                Some(ui::FinderChoice::Entry(query, id)) => self.open_result(ctx, query, id),
+                Some(ui::FinderChoice::Search(query)) => {
+                    self.open_search(query);
+                    #[cfg(windows)]
+                    self.show(ctx, self.page);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                None => {}
             }
         } else if ui::quick_window(
             &mut self.quick,

@@ -28,6 +28,12 @@ fn enter_action(modifiers: Modifiers) -> Option<Action> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FinderChoice {
+    Entry(String, i64),
+    Search(String),
+}
+
 #[derive(Default)]
 pub struct Finder {
     visible: bool,
@@ -164,14 +170,14 @@ impl Finder {
         }
     }
 
-    pub fn show(
+    pub(crate) fn show(
         &mut self,
         ctx: &Context,
         db: &Store,
         tags: &[(String, usize)],
         thumbs: &mut Thumbnails,
         blocked: bool,
-    ) -> Option<(String, i64)> {
+    ) -> Option<FinderChoice> {
         let builder = ViewportBuilder::default()
             .with_title("Stash — Поиск")
             .with_taskbar(false)
@@ -193,7 +199,7 @@ impl Finder {
         tags: &[(String, usize)],
         thumbs: &mut Thumbnails,
         blocked: bool,
-    ) -> Option<(String, i64)> {
+    ) -> Option<FinderChoice> {
         let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if ctx.input(|i| i.viewport().close_requested()) || (escape && !self.preview) {
             self.dismiss(ctx);
@@ -280,6 +286,8 @@ impl Finder {
             )
         });
         let mut close = false;
+        let mut advanced =
+            ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F));
         let mut choose = action.is_some();
         CentralPanel::default()
             .frame(popup_frame(ctx, colors))
@@ -289,11 +297,13 @@ impl Finder {
                     vec2(ui.available_width(), BAR - 26.),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.label(
-                            RichText::new(icon::MAGNIFYING_GLASS)
-                                .size(27.)
-                                .color(colors.accent),
-                        );
+                        advanced |= tool(
+                            ui,
+                            icon::MAGNIFYING_GLASS,
+                            "Поиск по всей библиотеке · Ctrl+Shift+F",
+                            colors.accent,
+                        )
+                        .clicked();
                         let input = ui.add_sized(
                             [ui.available_width() - 62., 37.],
                             TextEdit::singleline(&mut self.query)
@@ -441,6 +451,14 @@ impl Finder {
             } else {
                 self.dismiss(ctx);
             }
+        } else if advanced {
+            if blocked {
+                self.error = Some("Сначала завершите правки в библиотеке Stash".to_owned());
+            } else {
+                let query = self.query.trim().to_owned();
+                self.dismiss(ctx);
+                return Some(FinderChoice::Search(query));
+            }
         } else if choose {
             if !self.tags.is_empty() {
                 self.complete(ctx);
@@ -467,7 +485,7 @@ impl Finder {
                 } else if blocked {
                     self.error = Some("Сначала завершите правки в библиотеке Stash".to_owned());
                 } else {
-                    let result = (self.query.trim().to_owned(), entry.id);
+                    let result = FinderChoice::Entry(self.query.trim().to_owned(), entry.id);
                     self.dismiss(ctx);
                     return Some(result);
                 }
@@ -819,7 +837,17 @@ mod tests {
         );
         assert!(ignored.is_none() && finder.visible());
         let (result, _) = key(&mut finder, Key::Enter, Modifiers::NONE, false);
-        assert_eq!(result, Some(("зад".to_owned(), 1)));
+        assert_eq!(result, Some(FinderChoice::Entry("зад".to_owned(), 1)));
+        assert!(!finder.visible());
+        finder.visible = true;
+        finder.query = "ext:log задача".to_owned();
+        let (result, _) = key(
+            &mut finder,
+            Key::F,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            false,
+        );
+        assert_eq!(result, Some(FinderChoice::Search("ext:log задача".into())));
         assert!(!finder.visible());
         finder.visible = true;
         finder.query = "задача".to_owned();

@@ -71,6 +71,21 @@ fn sidebar_header(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     if button(ui, settings, icon::SLIDERS_HORIZONTAL, "Настройки") {
         app.open_settings();
     }
+    let search = if narrow {
+        ui.allocate_space(vec2(ui.available_width(), size.y))
+            .1
+            .center()
+    } else {
+        row.right_center() - vec2(48., 0.)
+    };
+    if button(
+        ui,
+        search,
+        icon::MAGNIFYING_GLASS,
+        "Поиск по всей библиотеке · Ctrl+Shift+F",
+    ) {
+        app.open_search(String::new());
+    }
 }
 
 pub(super) fn rail_highlight(
@@ -233,7 +248,7 @@ fn nav(
 fn note_filters(app: &mut App, ui: &mut Ui, level: Level) {
     let notes = !matches!(
         app.page,
-        Page::Tasks | Page::Gallery | Page::Files | Page::Tag
+        Page::Tasks | Page::Gallery | Page::Files | Page::Tag | Page::Search
     );
     for (filter, glyph, title, count) in [
         (Filter::Starred, icon::STAR, "Важные", app.catalog.starred),
@@ -307,7 +322,7 @@ fn children(app: &mut App, ui: &mut Ui, row: Rect, mask: u8, id: &'static str) {
 
 fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     ui.spacing_mut().item_spacing.y = 1.;
-    ui.spacing_mut().interact_size.y = if narrow && ui.available_height() >= 395. {
+    ui.spacing_mut().interact_size.y = if narrow && ui.available_height() >= 455. {
         34.
     } else if !narrow && ui.available_height() < 490. {
         23.
@@ -319,7 +334,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     let level = if narrow { Level::Rail } else { Level::Section };
     let list_page = !matches!(
         app.page,
-        Page::Tasks | Page::Gallery | Page::Files | Page::Tag
+        Page::Tasks | Page::Gallery | Page::Files | Page::Tag | Page::Search
     );
     let notes = nav(
         ui,
@@ -413,7 +428,7 @@ pub(super) fn library_links(app: &mut App, ui: &mut Ui, narrow: bool) {
     ] {
         let active = !matches!(
             app.page,
-            Page::Tasks | Page::Gallery | Page::Files | Page::Tag
+            Page::Tasks | Page::Gallery | Page::Files | Page::Tag | Page::Search
         ) && app.filter == filter;
         if nav(ui, glyph, title, count, active, level).clicked() {
             app.select_filter(filter);
@@ -796,7 +811,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         });
     if matches!(
         app.page,
-        Page::Tasks | Page::Gallery | Page::Files | Page::Tag
+        Page::Tasks | Page::Gallery | Page::Files | Page::Tag | Page::Search
     ) {
         return;
     }

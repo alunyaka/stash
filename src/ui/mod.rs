@@ -24,6 +24,7 @@ mod list;
 mod markdown;
 mod note_syntax;
 mod quick;
+pub(crate) mod search;
 mod settings;
 mod suggest;
 mod tag_actions;
@@ -44,6 +45,7 @@ pub use editor::Previews;
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
 pub use finder::Finder;
+pub(crate) use finder::FinderChoice;
 pub(crate) use icon_picker::IconPicker;
 pub use quick::{quick_window, Quick};
 pub use settings::{settings_window, Settings};
@@ -214,7 +216,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     list::show(app, ctx);
     links::trail(app, ctx);
     match app.page {
-        Page::Tag => {
+        Page::Tag | Page::Search => {
             CentralPanel::default()
                 .frame(
                     Frame::new()
@@ -222,7 +224,12 @@ pub fn render(app: &mut App, ctx: &Context) {
                         .inner_margin(Margin::symmetric(24, 18)),
                 )
                 .show(ctx, |ui| {
-                    if !app.moving() {
+                    if app.moving() {
+                        return;
+                    }
+                    if app.page == Page::Search {
+                        search::show(app, ui);
+                    } else {
                         tag_overview::show(app, ui);
                     }
                 });
