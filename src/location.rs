@@ -17,6 +17,32 @@ fn valid_path(line: &str) -> bool {
     Path::new(line).is_absolute() && !line.contains(['\0', '\n', '\r'])
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupPolicy {
+    pub enabled: bool,
+    pub hours: u32,
+    pub keep: usize,
+}
+
+impl Default for BackupPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hours: 24,
+            keep: 7,
+        }
+    }
+}
+
+impl BackupPolicy {
+    pub const MAX_HOURS: u32 = 720;
+    pub const MAX_KEEP: usize = 100;
+
+    fn valid(self) -> bool {
+        (1..=Self::MAX_HOURS).contains(&self.hours) && (1..=Self::MAX_KEEP).contains(&self.keep)
+    }
+}
+
 /// Only an explicit profile setting enables network access at startup.
 #[derive(Debug, Default, PartialEq, Eq, Clone)]
 pub enum UpdatePolicy {
@@ -143,6 +169,33 @@ impl Location {
 
     pub fn save_fonts(&self, fonts: &crate::typography::Fonts) -> Result<()> {
         self.write_setting(&self.default_dir.join("fonts.txt"), &fonts.encode()?)
+    }
+
+    pub fn backup_policy(&self) -> BackupPolicy {
+        let read = || -> Option<BackupPolicy> {
+            let path = self.default_dir.join("backups.txt");
+            let info = fs::symlink_metadata(&path).ok()?;
+            if !info.is_file() || info.len() > 64 {
+                return None;
+            }
+            let text = fs::read_to_string(path).ok()?;
+            let mut fields = text.split_whitespace();
+            let plan = BackupPolicy {
+                enabled: fields.next()?.parse().ok()?,
+                hours: fields.next()?.parse().ok()?,
+                keep: fields.next()?.parse().ok()?,
+            };
+            (fields.next().is_none() && plan.valid()).then_some(plan)
+        };
+        read().unwrap_or_default()
+    }
+
+    pub fn save_backup_policy(&self, plan: BackupPolicy) -> Result<()> {
+        ensure!(plan.valid(), "Некорректный интервал или число копий.");
+        self.write_setting(
+            &self.default_dir.join("backups.txt"),
+            &format!("{} {} {}", plan.enabled, plan.hours, plan.keep),
+        )
     }
 
     pub fn update_policy(&self) -> UpdatePolicy {
@@ -302,6 +355,29 @@ fn check_store(target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_schedule_is_opt_in_atomic_and_bounded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let location = Location::new(dir.path())?;
+        assert!(!location.backup_policy().enabled);
+        let plan = BackupPolicy {
+            enabled: true,
+            hours: 6,
+            keep: 3,
+        };
+        location.save_backup_policy(plan)?;
+        assert_eq!(location.backup_policy(), plan);
+        assert!(location
+            .save_backup_policy(BackupPolicy { keep: 0, ..plan })
+            .is_err());
+        assert_eq!(location.backup_policy(), plan);
+        for bad in ["true 0 0", "true 9999 1", "true 24 500", "true 1 4 broken"] {
+            fs::write(dir.path().join("backups.txt"), bad)?;
+            assert!(!location.backup_policy().enabled);
+        }
+        Ok(())
+    }
 
     fn populate(dir: &Path) -> Result<()> {
         fs::create_dir_all(dir.join("attachments"))?;

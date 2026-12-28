@@ -1,18 +1,20 @@
 //! Storage checks and snapshots run outside the UI thread, against a separate
 //! connection. Closing Settings neither cancels work nor discards its result.
 use super::*;
+use stash::location::BackupPolicy;
 use stash::store::backup::{self, Report, Snapshot};
 
 pub(crate) enum Operation {
     Inspect,
     Create,
+    Automatic(usize),
     Verify(PathBuf),
     Restore { source: PathBuf, parent: PathBuf },
 }
 
 enum Outcome {
     Inspected(Report),
-    Created(Snapshot),
+    Created(Snapshot, Option<String>),
     Verified(PathBuf),
     Restored,
 }
@@ -22,6 +24,7 @@ impl Operation {
         match self {
             Self::Inspect => "Проверяем базу и вложения…",
             Self::Create => "Копируем базу и вложения…",
+            Self::Automatic(_) => "Создаём автоматическую копию…",
             Self::Verify(_) => "Проверяем резервную копию…",
             Self::Restore { .. } => "Проверяем и восстанавливаем копию…",
         }
@@ -30,7 +33,11 @@ impl Operation {
     fn run(self, root: &Path, directory: &Path, location: &Location) -> anyhow::Result<Outcome> {
         match self {
             Self::Inspect => backup::inspect(root).map(Outcome::Inspected),
-            Self::Create => backup::create(root, directory, false).map(Outcome::Created),
+            Self::Create => {
+                backup::create(root, directory, false).map(|s| Outcome::Created(s, None))
+            }
+            Self::Automatic(keep) => backup::automatic(root, directory, keep)
+                .map(|(snapshot, warning)| Outcome::Created(snapshot, warning)),
             Self::Restore { source, parent } => {
                 backup::restore(location, root, &source, &parent)?;
                 Ok(Outcome::Restored)
@@ -47,6 +54,11 @@ impl Operation {
 pub(crate) struct Backups {
     job: Option<JoinHandle<anyhow::Result<Outcome>>>,
     restoring: bool,
+    automatic: bool,
+    last_auto: Option<i64>,
+    retry_at: i64,
+    pub policy: BackupPolicy,
+    pub edited: BackupPolicy,
     pub(super) close_after_restore: bool,
     pub directory: PathBuf,
     pub snapshots: Vec<Snapshot>,
@@ -59,8 +71,11 @@ pub(crate) struct Backups {
 impl Backups {
     pub fn new(location: &Location) -> Self {
         let directory = location.default_dir().join("backups");
+        let policy = location.backup_policy();
         let mut result = Self {
             directory,
+            policy,
+            edited: policy,
             ..Default::default()
         };
         result.refresh();
@@ -79,6 +94,7 @@ impl Backups {
         match backup::list(&self.directory) {
             Ok(items) => {
                 self.selected = items.first().map(|s| s.path.clone());
+                self.last_auto = items.iter().find(|s| s.automatic).map(|s| s.created);
                 self.snapshots = items;
                 self.error = None;
             }
@@ -88,11 +104,52 @@ impl Backups {
 }
 
 impl App {
+    pub(crate) fn save_backup_policy(&mut self) {
+        let plan = self.backups.edited;
+        if let Err(err) = self.location.save_backup_policy(plan) {
+            self.backups.error = Some(format!("Расписание не сохранено. {err:#}"));
+            return;
+        }
+        self.backups.policy = plan;
+        self.backups.retry_at = 0;
+        self.backups.error = None;
+        self.backups.status = "Расписание сохранено.".into();
+    }
+
+    fn schedule_backup(&mut self, ctx: &Context, now: i64) {
+        let state = &self.backups;
+        if !state.policy.enabled
+            || self.moving()
+            || state.running()
+            || state.close_after_restore
+            || self.settings.restore_copy.is_some()
+        {
+            return;
+        }
+        let interval = i64::from(state.policy.hours) * 3600;
+        let due = state
+            .last_auto
+            .filter(|&t| t <= now)
+            .map_or(now, |last| last.saturating_add(interval))
+            .max(state.retry_at);
+        if due > now {
+            // Re-evaluate the wall clock on wake or after a time-zone change.
+            ctx.request_repaint_after(Duration::from_secs((due - now).min(60) as u64));
+            return;
+        }
+        // Avoid a tight retry loop on a missing drive or a full disk.
+        let keep = state.policy.keep;
+        self.backups.retry_at = now.saturating_add(15 * 60);
+        self.storage_operation(Operation::Automatic(keep));
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
     pub(crate) fn storage_operation(&mut self, operation: Operation) {
         if self.moving() || self.backups.running() {
             return;
         }
         let restoring = matches!(operation, Operation::Restore { .. });
+        let automatic = matches!(operation, Operation::Automatic(_));
         if restoring && self.any_draft() {
             self.backups.error = Some("Сохраните или отмените незавершённые правки и быстрые записи перед восстановлением.".into());
             return;
@@ -110,6 +167,7 @@ impl App {
             Ok(job) => {
                 self.backups.job = Some(job);
                 self.backups.restoring = restoring;
+                self.backups.automatic = automatic;
             }
             Err(err) => {
                 self.backups.status.clear();
@@ -120,6 +178,7 @@ impl App {
 
     pub(super) fn poll_backups(&mut self, ctx: &Context) {
         let Some(job) = self.backups.job.as_ref() else {
+            self.schedule_backup(ctx, chrono::Utc::now().timestamp());
             return;
         };
         if !job.is_finished() {
@@ -127,6 +186,7 @@ impl App {
             return;
         }
         self.backups.restoring = false;
+        let automatic = std::mem::take(&mut self.backups.automatic);
         let job = self.backups.job.take().unwrap();
         let result = job
             .join()
@@ -134,8 +194,15 @@ impl App {
         self.backups.status.clear();
         match result {
             Ok(Outcome::Inspected(report)) => self.backups.report = Some(report),
-            Ok(Outcome::Created(snapshot)) => {
+            Ok(Outcome::Created(snapshot, warning)) => {
                 self.backups.refresh();
+                if automatic {
+                    self.backups.last_auto = Some(snapshot.created);
+                    self.backups.retry_at = 0;
+                }
+                if let Some(message) = warning {
+                    self.backups.error = Some(message);
+                }
                 self.backups.status =
                     format!("Резервная копия создана. {}", snapshot.path.display());
                 self.backups.selected = Some(snapshot.path);
@@ -152,8 +219,21 @@ impl App {
                     path.display()
                 );
             }
-            Err(err) => self.backups.error = Some(format!("Ошибка операции с хранилищем. {err:#}")),
+            Err(err) => {
+                let message = if automatic {
+                    format!("Автокопия не создана. Повторим через 15 минут. {err:#}")
+                } else {
+                    format!("Ошибка операции с хранилищем. {err:#}")
+                };
+                self.backups.error = Some(message);
+            }
         }
+        if automatic {
+            if let Some(message) = self.backups.error.clone() {
+                self.error(message);
+            }
+        }
+        ctx.request_repaint();
     }
 }
 
@@ -196,6 +276,60 @@ mod tests {
         assert!(app.backups.close_after_restore);
         assert_ne!(profile.resolve().unwrap(), app.root);
         assert!(backup::inspect(&app.root).is_ok());
+    }
+
+    #[test]
+    fn schedule_is_opt_in_survives_restart_and_waits_until_a_period_elapses() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let profile = Location::new(dir.path()).unwrap();
+        let mut app = App::new(&cc, Store::open_profile(&profile).unwrap(), profile.clone());
+        let now = chrono::Utc::now().timestamp();
+        app.schedule_backup(&ctx, now);
+        assert!(!app.backups.running());
+        app.backups.edited = BackupPolicy {
+            enabled: true,
+            hours: 2,
+            keep: 1,
+        };
+        app.save_backup_policy();
+        app.schedule_backup(&ctx, now);
+        wait(&mut app, &ctx);
+        let first = app.backups.snapshots[0].clone();
+        assert!(first.automatic);
+        app.backups = Backups::new(&profile);
+        app.schedule_backup(&ctx, first.created + 7199);
+        assert!(!app.backups.running());
+        app.schedule_backup(&ctx, first.created + 7200);
+        wait(&mut app, &ctx);
+        assert!(!first.path.exists());
+        assert_eq!(app.backups.snapshots.len(), 1);
+        app.backups.edited.enabled = false;
+        app.save_backup_policy();
+        app.schedule_backup(&ctx, first.created + 7201);
+        assert!(!app.backups.running());
+    }
+
+    #[test]
+    fn an_unavailable_backup_folder_does_not_trigger_a_busy_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let profile = Location::new(dir.path()).unwrap();
+        let mut app = App::new(&cc, Store::open_profile(&profile).unwrap(), profile);
+        std::fs::write(&app.backups.directory, b"file").unwrap();
+        app.backups.edited.enabled = true;
+        app.save_backup_policy();
+        let now = chrono::Utc::now().timestamp();
+        app.schedule_backup(&ctx, now);
+        wait(&mut app, &ctx);
+        assert!(app.backups.error.is_some());
+        app.schedule_backup(&ctx, now + 60);
+        assert!(!app.backups.running());
+        app.schedule_backup(&ctx, now + 900);
+        assert!(app.backups.running());
+        wait(&mut app, &ctx);
     }
 
     #[test]

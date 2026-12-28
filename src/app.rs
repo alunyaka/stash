@@ -1721,6 +1721,7 @@ impl App {
         if self.applying_keys || self.editing() || self.moving() {
             return;
         }
+        self.backups.edited = self.backups.policy;
         self.settings = ui::Settings {
             open: true,
             keys: self.hotkeys,

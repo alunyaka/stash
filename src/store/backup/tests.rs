@@ -194,3 +194,36 @@ fn restore_rejects_bad_paths_and_a_damaged_snapshot_before_switching_profiles() 
     assert_eq!(inspect(store.root())?.files, 2);
     Ok(())
 }
+
+#[test]
+fn rotation_keeps_the_new_copy_and_never_touches_manual_or_unrelated_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, store) = fixture(dir.path())?;
+    let parent = store.root().join("backups");
+    let manual = create(store.root(), &parent, false)?;
+    let oldest = create(store.root(), &parent, true)?;
+    let extra = create(store.root(), &parent, true)?;
+    fs::write(extra.path.join("своё.txt"), "keep")?;
+    let (newest, warning) = automatic(store.root(), &parent, 1)?;
+    assert!(warning.unwrap().contains("посторонние"));
+    assert!(!oldest.path.exists());
+    verify(&newest.path)?;
+    verify(&manual.path)?;
+    verify(&extra.path)?;
+    assert_eq!(fs::read(extra.path.join("своё.txt"))?, b"keep");
+    assert_eq!(list(&parent)?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn failed_automatic_backup_never_expires_previous_snapshots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, store) = fixture(dir.path())?;
+    let parent = store.root().join("backups");
+    let previous = create(store.root(), &parent, true)?;
+    fs::remove_file(first_file(&store)?)?;
+    assert!(automatic(store.root(), &parent, 1).is_err());
+    verify(&previous.path)?;
+    assert_eq!(list(&parent)?.len(), 1);
+    Ok(())
+}

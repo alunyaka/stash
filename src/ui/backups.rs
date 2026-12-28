@@ -47,6 +47,7 @@ pub(crate) fn show(app: &mut App, ui: &mut Ui) {
                 .selectable(true),
         );
         choose(app, ui);
+        schedule(app, ui);
     });
     if !app.backups.status.is_empty() {
         ui.horizontal_wrapped(|ui| {
@@ -225,5 +226,35 @@ fn restore_form(app: &mut App, ui: &mut Ui) {
     } else if cancel {
         app.settings.restore_copy = None;
         app.backups.error = None;
+    }
+}
+
+fn schedule(app: &mut App, ui: &mut Ui) {
+    use stash::location::BackupPolicy;
+    ui.horizontal_wrapped(|ui| {
+        let draft = &mut app.backups.edited;
+        ui.checkbox(&mut draft.enabled, "Автокопии");
+        ui.add_enabled_ui(draft.enabled, |ui| {
+            ui.label("каждые");
+            ui.add(
+                DragValue::new(&mut draft.hours)
+                    .range(1..=BackupPolicy::MAX_HOURS)
+                    .suffix(" ч"),
+            );
+            ui.label("хранить");
+            ui.add(
+                DragValue::new(&mut draft.keep)
+                    .range(1..=BackupPolicy::MAX_KEEP)
+                    .suffix(" шт."),
+            );
+        });
+        if *draft != app.backups.policy && compact_button(ui, "Сохранить расписание").clicked()
+        {
+            app.save_backup_policy();
+            ui.ctx().request_repaint();
+        }
+    });
+    if app.backups.edited.enabled || app.backups.policy.enabled {
+        ui.label(small("Расписание действует, пока Stash запущен. После проверки новой копии удаляются только старые автокопии. Ручные сохраняются."));
     }
 }

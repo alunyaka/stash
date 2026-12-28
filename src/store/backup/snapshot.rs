@@ -242,3 +242,76 @@ pub fn restore(
     location.save(path)?;
     Ok(folder.keep())
 }
+
+/// Only retire completed, automatic copies. A folder with an extra file or
+/// a changed checksum is left alone. There is deliberately no recursive delete.
+fn retire(snapshot: &Snapshot, active: &Path) -> Result<()> {
+    let path = &snapshot.path;
+    let current = Snapshot::load(path)?;
+    ensure!(
+        current.automatic
+            && current.checksum == snapshot.checksum
+            && current.created == snapshot.created
+            && !active.canonicalize()?.starts_with(path.canonicalize()?),
+        "Папка автокопии изменилась."
+    );
+    let copy = checked(path)?;
+    let mut files = vec![path.join("stash.sqlite3"), path.join(MANIFEST)];
+    let mut dirs = HashSet::from([path.to_owned(), copy.attachments.clone()]);
+    visit_files(&copy, |file, _, _| {
+        dirs.insert(file.parent().unwrap().to_owned());
+        files.push(file.to_owned());
+        Ok(())
+    })?;
+    drop(copy);
+    let known: HashSet<_> = files.iter().chain(&dirs).collect();
+    for dir in &dirs {
+        ensure!(real_dir(dir)?, "Папка автокопии содержит ссылку.");
+        for entry in fs::read_dir(dir)? {
+            ensure!(
+                known.contains(&entry?.path()),
+                "В папке автокопии есть посторонние файлы."
+            );
+        }
+    }
+    drop(known);
+    let mut dirs: Vec<_> = dirs.into_iter().collect();
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    for file in files {
+        fs::remove_file(file)?;
+    }
+    for dir in dirs {
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
+pub fn automatic(root: &Path, parent: &Path, keep: usize) -> Result<(Snapshot, Option<String>)> {
+    ensure!(
+        (1..=crate::location::BackupPolicy::MAX_KEEP).contains(&keep),
+        "Неверное число автокопий."
+    );
+    let newest = create(root, parent, true)?;
+    let older = list(parent)?;
+    let mut expired = older
+        .iter()
+        .filter(|s| s.automatic && s.path != newest.path)
+        .skip(keep - 1)
+        .peekable();
+    if expired.peek().is_some() {
+        // Never rotate on a failed or incomplete backup.
+        verify(&newest.path)?;
+    }
+    let mut warning = None;
+    for snapshot in expired {
+        if let Err(err) = retire(snapshot, root) {
+            warning.get_or_insert_with(|| {
+                format!(
+                    "Копия создана. Не удалось удалить старую автокопию {}. {err:#}",
+                    snapshot.path.display()
+                )
+            });
+        }
+    }
+    Ok((newest, warning))
+}
