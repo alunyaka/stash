@@ -3,6 +3,7 @@ pub(crate) mod cleartype;
 pub(crate) mod commands;
 mod controls;
 mod editor;
+mod export;
 mod files;
 mod finder;
 mod font_catalog;

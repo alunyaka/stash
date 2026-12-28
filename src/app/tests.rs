@@ -2764,6 +2764,7 @@ fn file_page_rename_uses_name_without_extension_and_refreshes_library() {
     assert_eq!(s.app.rows[s.app.selected].id, id);
 }
 
+mod export;
 mod links;
 mod search;
 mod sections;

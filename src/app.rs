@@ -1711,7 +1711,7 @@ impl App {
     }
 
     pub fn open_settings(&mut self) {
-        if self.applying_keys || self.editing() {
+        if self.applying_keys || self.editing() || self.moving() {
             return;
         }
         self.settings = ui::Settings {
@@ -1793,7 +1793,7 @@ impl App {
     }
 
     pub fn moving(&self) -> bool {
-        self.move_job.is_some()
+        self.move_job.is_some() || self.settings.export.running()
     }
 
     pub fn start_move(&mut self) {

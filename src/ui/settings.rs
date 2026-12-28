@@ -31,6 +31,7 @@ pub struct Settings {
     pub faces: typefaces::Picker,
     pub preview: Option<&'static Preset>,
     pub destination: Option<PathBuf>,
+    pub(crate) export: export::Export,
     pub error: Option<String>,
 }
 
@@ -68,18 +69,20 @@ fn folder(ui: &mut Ui, label: &str, path: &Path) {
         });
 }
 
+pub(super) fn open_folder(path: &Path) -> std::io::Result<()> {
+    let opener = if cfg!(windows) {
+        "explorer.exe"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener).arg(path).spawn()?;
+    Ok(())
+}
+
 fn actions(ui: &mut Ui, app: &mut App) {
     ui.horizontal(|ui| {
         if button(ui, format!("{}  Открыть папку", icon::FOLDER_OPEN)).clicked() {
-            let opener = if cfg!(windows) {
-                "explorer.exe"
-            } else {
-                "xdg-open"
-            };
-            if let Err(err) = std::process::Command::new(opener)
-                .arg(app.storage_path())
-                .spawn()
-            {
+            if let Err(err) = open_folder(app.storage_path()) {
                 app.settings.error = Some(format!("Не удалось открыть папку. {err}"));
             }
         }
@@ -228,6 +231,10 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
             let appearance = !moving && !app.applying_keys && !confirming && app.settings.section == Section::Appearance;
             let width = (ctx.screen_rect().width()-84.).clamp(500.,800.);
             ui.set_width(if appearance {width} else {width.min(738.)});
+            if app.settings.export.running() {
+                export::progress(&mut app.settings, ui);
+                return;
+            }
             if moving || app.applying_keys {
                 ui.horizontal(|ui| {
                     ui.add(Spinner::new().color(colors.accent));
@@ -316,6 +323,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
             if !confirming && app.settings.section == Section::Storage {
                 ScrollArea::vertical().id_salt("storage-tools").auto_shrink([false,true])
                     .max_height((ctx.screen_rect().height()-350.).max(105.)).show(ui, |ui| {
+                        export::show(app, ui);
                         backups::show(app, ui);
                     });
             }

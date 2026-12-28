@@ -5,6 +5,7 @@ pub use undo::Change;
 
 mod versions;
 pub use versions::Version;
+pub mod export;
 mod file_library;
 mod gallery;
 pub mod global_search;
