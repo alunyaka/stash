@@ -2954,3 +2954,38 @@ fn editing_tags_blocks_storage_switches() {
     assert!(s.app.backups.error.is_some());
     assert_eq!(s.app.detail_tags, "новый тег");
 }
+
+#[test]
+fn recent_items_include_standalone_objects_opened_from_finder() {
+    use stash::store::links::Target;
+    let mut s = Session::new();
+    let path = s.dir.path().join("one.log");
+    std::fs::write(&path, "hello").unwrap();
+    let file = s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            files: vec![Incoming::File(path)],
+            ..Default::default()
+        })
+        .unwrap();
+    let task = s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: "- [ ] Проверка".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    s.app.changed();
+    s.app.open_result(&s.ctx, "".into(), file);
+    s.app.open_result(&s.ctx, "".into(), task);
+    let recent = s.app.db.lock().unwrap().recent_items().unwrap().0;
+    assert!(
+        matches!(recent.as_slice(),[Target::Task(t,_),Target::File(f,0)] if *t==task&&*f==file)
+    );
+}

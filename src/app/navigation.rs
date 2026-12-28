@@ -77,13 +77,23 @@ impl App {
 
     pub(crate) fn current_target(&self) -> Option<Target> {
         if matches!(self.page, Page::List | Page::Detail) {
-            self.rows.get(self.selected).map(|row| {
-                if row.syntax.is_some() {
-                    Target::Snippet(row.id)
-                } else {
-                    Target::Note(row.id)
-                }
-            })
+            let row = self.rows.get(self.selected)?;
+            let id = row.id;
+            let primary = if row.syntax.is_some() {
+                Target::Snippet(id)
+            } else {
+                Target::Note(id)
+            };
+            if self.links.get(primary).is_some() {
+                return Some(primary);
+            }
+            // The quick picker also shows standalone files and checklists.
+            // Attribute the visit only if this row identifies a single object.
+            match (row.files.len(), self.tasks.for_entry(id).as_slice()) {
+                (1, []) => Some(Target::File(id, 0)),
+                (0, [task]) => Some(Target::Task(id, task.marker)),
+                _ => None,
+            }
         } else if self.page == Page::Files {
             self.file_browser.current_file()
         } else {
