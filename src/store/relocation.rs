@@ -52,6 +52,15 @@ impl Store {
         }))
     }
 
+    /// The caller owns a fresh staging directory and an immutable SQLite snapshot.
+    /// Use its file inventory, even if the live library changes during the copy.
+    pub(super) fn copy_snapshot_files(&self, source: &Path) -> Result<()> {
+        let mut created = Copies::new(self.root());
+        self.copy_attachments(source, &mut created)?;
+        created.paths.clear();
+        Ok(())
+    }
+
     fn copy_attachments(&self, source: &Path, created: &mut Copies) -> Result<()> {
         let mut rows = self.db.prepare(
             "SELECT e.folder, f.position, f.name, f.size FROM files f

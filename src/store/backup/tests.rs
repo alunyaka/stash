@@ -82,3 +82,61 @@ fn borrowed_files_and_symlinks_are_never_followed() -> Result<()> {
     assert!(inspect(store.root()).is_err());
     Ok(())
 }
+
+#[test]
+fn manual_snapshot_roundtrips_and_rejects_same_length_corruption() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_, mut store) = fixture(tmp.path())?;
+    let parent = store.root().join("backups");
+    let copy = create(store.root(), &parent, false)?;
+    verify(&copy.path)?;
+    store.insert(&Draft {
+        body: "Изменения после копии".into(),
+        ..Draft::default()
+    })?;
+    assert_eq!(inspect(&copy.path)?.entries, 2);
+    assert_eq!(inspect(store.root())?.entries, 3);
+    let saved = list(&parent)?;
+    assert_eq!(saved.len(), 1);
+    assert!(!saved[0].automatic);
+    assert_eq!(saved[0].path, copy.path);
+    let file = first_file(&reader(&copy.path)?)?;
+    fs::write(file, "changed")?;
+    assert!(verify(&copy.path)
+        .unwrap_err()
+        .to_string()
+        .contains("сумма"));
+    assert_eq!(fs::read(first_file(&store)?)?, b"example");
+    Ok(())
+}
+
+#[test]
+fn partial_or_missing_copies_are_not_listed_or_accepted() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (_, store) = fixture(tmp.path())?;
+    let parent = tmp.path().join("копии");
+    let fake = parent.join("Stash-auto-partial");
+    fs::create_dir_all(&fake)?;
+    fs::remove_file(first_file(&store)?)?;
+    assert!(create(store.root(), &parent, false).is_err());
+    assert_eq!(fs::read_dir(&parent)?.count(), 1);
+    assert!(list(&parent)?.is_empty());
+    assert!(verify(&fake).is_err());
+    assert!(verify(store.root()).is_err());
+    Ok(())
+}
+
+#[test]
+fn active_wal_pages_are_included_in_a_self_contained_snapshot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, mut store) = fixture(dir.path())?;
+    store.db.pragma_update(None, "journal_mode", "WAL")?;
+    store.insert(&Draft {
+        body: "Из журнала SQLite".into(),
+        ..Draft::default()
+    })?;
+    let saved = create(store.root(), &dir.path().join("copies"), false)?;
+    verify(&saved.path)?;
+    assert_eq!(inspect(&saved.path)?.entries, 3);
+    Ok(())
+}

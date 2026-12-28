@@ -1,5 +1,5 @@
 mod autosave;
-mod backups;
+pub(crate) mod backups;
 mod undo;
 use undo::Undo;
 mod navigation;
@@ -196,6 +196,7 @@ impl App {
             file_browser: ui::Files::default(),
             viewer: None,
             reader_images: ui::Thumbnails::reader(),
+            backups: backups::Backups::new(&location),
             location,
             history: None,
             settings: ui::Settings::default(),
@@ -206,7 +207,6 @@ impl App {
             theme,
             fonts: ui::fonts::current(&cc.egui_ctx).as_ref().clone(),
             move_job: None,
-            backups: Default::default(),
             page: Page::List,
             tasks: ui::TaskView::default(),
             overview: Default::default(),
