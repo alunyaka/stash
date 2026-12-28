@@ -464,7 +464,11 @@ fn empty(app: &mut App, ctx: &Context) {
                         app.select_filter(Filter::All);
                     }
                 } else {
-                    ui.label(small("Перетащите файл сюда или нажмите Ctrl+Alt+Space."));
+                    let hint = app.active_keys.get(Command::Compose).map_or_else(
+                        || "Перетащите файл сюда.".to_owned(),
+                        |key| format!("Перетащите файл сюда или нажмите {key}."),
+                    );
+                    ui.label(small(hint));
                     ui.add_space(6.);
                     if primary(ui, "Создать запись").clicked() {
                         app.navigate(Page::Compose);

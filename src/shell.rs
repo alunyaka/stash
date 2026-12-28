@@ -2,15 +2,20 @@
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::{mpsc, LazyLock};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread;
 
 use eframe::egui;
+use stash::hotkeys::{
+    registry::{Backend, Registry},
+    Bindings, Chord, Command,
+};
+use stash::location::Location;
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, SetFocus, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_SPACE,
+    RegisterHotKey, SetFocus, UnregisterHotKey, MOD_NOREPEAT,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -22,6 +27,8 @@ pub enum Action {
     Capture(Result<crate::store::Draft, String>),
     Quit,
     Warning(String),
+    Registered(Bindings),
+    Rebound(Result<Bindings, String>),
     Unavailable(String),
     Available,
     ReminderTick,
@@ -32,21 +39,16 @@ pub struct Shell {
     pub rx: mpsc::Receiver<Action>,
     hwnd: isize,
     balloons: mpsc::Sender<String>,
+    request: Arc<Mutex<Option<Bindings>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 const COMPOSE: usize = 1;
 // Earlier EXEs also post command 2 when launching a second instance.
 const LIBRARY: usize = 2;
-const CAPTURE: usize = 3;
 const QUIT: usize = 4;
-const SEARCH: usize = 5;
 const NOTIFICATION: usize = 6;
-const HOTKEYS: [(usize, u32, &str); 3] = [
-    (COMPOSE, VK_SPACE as u32, "Ctrl+Alt+Space"),
-    (SEARCH, b'F' as u32, "Ctrl+Alt+F"),
-    (CAPTURE, b'C' as u32, "Ctrl+Alt+C"),
-];
+const REBIND: u32 = WM_APP + 6;
 const TRAY: u32 = WM_APP + 1;
 const MENU: u32 = WM_APP + 2;
 const RESTART: u32 = WM_APP + 3;
@@ -64,7 +66,15 @@ pub fn show_running_instance() -> bool {
 static TASKBAR_CREATED: LazyLock<u32> =
     LazyLock::new(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
 
-pub fn start(ctx: egui::Context, icon: egui::IconData, main_hwnd: isize) -> io::Result<Shell> {
+pub fn start(
+    ctx: egui::Context,
+    icon: egui::IconData,
+    main_hwnd: isize,
+    location: Location,
+    saved: Bindings,
+) -> io::Result<Shell> {
+    let request = Arc::new(Mutex::new(None));
+    let pending = Arc::clone(&request);
     let (tx, rx) = mpsc::channel();
     let (balloons, messages) = mpsc::channel();
     let (ready, wait) = mpsc::sync_channel(1);
@@ -97,7 +107,7 @@ pub fn start(ctx: egui::Context, icon: egui::IconData, main_hwnd: isize) -> io::
                 }
             };
             if ready.send(Ok(hwnd as isize)).is_ok() {
-                run(hwnd, icon, messages, send);
+                run(hwnd, icon, messages, send, location, saved, pending);
             }
             unsafe {
                 DestroyWindow(hwnd);
@@ -109,11 +119,26 @@ pub fn start(ctx: egui::Context, icon: egui::IconData, main_hwnd: isize) -> io::
         rx,
         hwnd,
         balloons,
+        request,
         worker: Some(worker),
     })
 }
 
 impl Shell {
+    pub fn rebind(&self, keys: Bindings) -> io::Result<()> {
+        // Keep the payload out of window messages. A failed post must not
+        // leave a stale request for the next Apply click.
+        let mut slot = self.request.lock().unwrap();
+        if slot.is_some() {
+            return Err(io::Error::other("Дождитесь применения настроек"));
+        }
+        if unsafe { PostMessageW(self.hwnd as HWND, REBIND, 0, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        *slot = Some(keys);
+        Ok(())
+    }
+
     /// Arm one wakeup on the existing tray thread, even when winit is hidden.
     pub fn schedule(&self, delay_ms: u32) {
         unsafe {
@@ -257,19 +282,38 @@ unsafe fn menu(hwnd: HWND) -> usize {
     id as usize
 }
 
-fn run(hwnd: HWND, icon: egui::IconData, balloons: mpsc::Receiver<String>, send: impl Fn(Action)) {
-    let mut conflicts = Vec::new();
-    let modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-    for (id, key, label) in HOTKEYS {
-        if unsafe { RegisterHotKey(hwnd, id as i32, modifiers, key) } == 0 {
-            conflicts.push(label);
+struct WindowsKeys(HWND);
+
+impl Backend for WindowsKeys {
+    fn register(&mut self, chord: Chord) -> io::Result<()> {
+        let flags = u32::from(chord.modifiers) | MOD_NOREPEAT;
+        if unsafe { RegisterHotKey(self.0, chord.id() as i32, flags, chord.key.into()) } == 0 {
+            return Err(io::Error::last_os_error());
         }
+        Ok(())
     }
-    if !conflicts.is_empty() {
-        send(Action::Warning(format!(
-            "Не удалось включить {}. Возможно, сочетание уже занято.",
-            conflicts.join(", ")
-        )));
+
+    fn unregister(&mut self, chord: Chord) -> io::Result<()> {
+        if unsafe { UnregisterHotKey(self.0, chord.id() as i32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+fn run(
+    hwnd: HWND,
+    icon: egui::IconData,
+    balloons: mpsc::Receiver<String>,
+    send: impl Fn(Action),
+    location: Location,
+    saved: Bindings,
+    pending: Arc<Mutex<Option<Bindings>>>,
+) {
+    let mut keys = Registry::new(WindowsKeys(hwnd));
+    match keys.start(saved) {
+        Ok(active) => send(Action::Registered(active)),
+        Err(err) => send(Action::Warning(err.to_string())),
     }
 
     let tray = NOTIFYICONDATAW {
@@ -304,19 +348,36 @@ fn run(hwnd: HWND, icon: egui::IconData, balloons: mpsc::Receiver<String>, send:
     let mut msg: MSG = unsafe { zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
         match msg.message {
-            WM_HOTKEY | MENU if msg.hwnd == hwnd => match msg.wParam {
+            REBIND if msg.hwnd == hwnd => {
+                let request = pending.lock().unwrap().take();
+                if let Some(next) = request {
+                    let (result, warnings) = keys.apply(next, |set| location.save_hotkeys(set));
+                    send(Action::Rebound(result.map_err(|err| format!("{err:#}"))));
+                    for message in warnings {
+                        send(Action::Warning(message));
+                    }
+                }
+            }
+            WM_HOTKEY if msg.hwnd == hwnd => {
+                if let Some((cmd, chord)) = keys.lookup(msg.wParam) {
+                    send(match cmd {
+                        Command::Compose => Action::Compose,
+                        Command::Search => Action::Search,
+                        Command::Capture => {
+                            Action::Capture(crate::capture::selection(chord.key.into()))
+                        }
+                    });
+                }
+            }
+            MENU if msg.hwnd == hwnd => match msg.wParam {
                 COMPOSE => send(Action::Compose),
-                SEARCH if msg.message == WM_HOTKEY => send(Action::Search),
-                LIBRARY if msg.message == MENU => send(Action::Library),
-                NOTIFICATION if msg.message == MENU => send(if reminder {
+                LIBRARY => send(Action::Library),
+                NOTIFICATION => send(if reminder {
                     Action::NotificationClick
                 } else {
                     Action::Library
                 }),
-                CAPTURE if msg.message == WM_HOTKEY => {
-                    send(Action::Capture(crate::capture::selection()))
-                }
-                QUIT if msg.message == MENU => send(Action::Quit),
+                QUIT => send(Action::Quit),
                 _ => {}
             },
             RESTART => install(),
@@ -360,9 +421,6 @@ fn run(hwnd: HWND, icon: egui::IconData, balloons: mpsc::Receiver<String>, send:
     }
 
     unsafe {
-        for (id, _, _) in HOTKEYS {
-            UnregisterHotKey(hwnd, id as i32);
-        }
         Shell_NotifyIconW(NIM_DELETE, &tray);
         if !tray.hIcon.is_null() {
             DestroyIcon(tray.hIcon);

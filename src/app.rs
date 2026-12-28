@@ -3,6 +3,7 @@ use crate::{
     ui,
 };
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
+use stash::hotkeys::Bindings;
 use stash::location::Location;
 use std::{
     collections::HashSet,
@@ -71,6 +72,10 @@ pub struct App {
     root: PathBuf,
     move_job: Option<JoinHandle<anyhow::Result<Option<String>>>>,
     pub settings: ui::Settings,
+    pub hotkeys: Bindings,
+    pub active_keys: Bindings,
+    pub applying_keys: bool,
+    key_warnings: Vec<String>,
     pub theme: &'static ui::Preset,
     pub page: Page,
     pub tasks: ui::TaskView,
@@ -125,11 +130,16 @@ impl App {
         #[cfg(windows)]
         let hwnd = crate::desktop::hwnd(cc);
         let library = db.custom_icons();
+        let keys = location.hotkeys();
         let mut app = Self {
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
             location,
             settings: ui::Settings::default(),
+            hotkeys: keys.as_ref().copied().unwrap_or_default(),
+            active_keys: Bindings::OFF,
+            applying_keys: false,
+            key_warnings: vec![],
             theme,
             move_job: None,
             page: Page::List,
@@ -174,10 +184,21 @@ impl App {
             #[cfg(windows)]
             shell: None,
         };
+        if let Err(err) = keys {
+            app.warn_keys(format!(
+                "Не удалось прочитать hotkeys.txt. Используются стандартные сочетания. {err:#}"
+            ));
+        }
         #[cfg(windows)]
         if hwnd != 0 {
             crate::desktop::init(hwnd);
-            match crate::shell::start(cc.egui_ctx.clone(), ui::logo(), hwnd) {
+            match crate::shell::start(
+                cc.egui_ctx.clone(),
+                ui::logo(),
+                hwnd,
+                app.location.clone(),
+                app.hotkeys,
+            ) {
                 Ok(shell) => {
                     app.shell = Some(shell);
                     app.tray = true;
@@ -974,6 +995,8 @@ impl App {
                     }
                     self.say(&message);
                 }
+                Action::Registered(active) => self.registered(active),
+                Action::Rebound(result) => self.finish_rebind(result),
                 Action::Warning(message) => self.error(message),
                 Action::Unavailable(message) => {
                     self.tray = false;
@@ -1005,12 +1028,78 @@ impl App {
         &self.root
     }
 
+    fn warn_keys(&mut self, message: String) {
+        self.error(&message);
+        self.key_warnings.push(message);
+    }
+
+    #[cfg(any(windows, test))]
+    fn registered(&mut self, active: Bindings) {
+        self.active_keys = active;
+        let unavailable = self
+            .hotkeys
+            .enabled()
+            .filter(|&(cmd, chord)| active.get(cmd) != Some(chord))
+            .map(|(cmd, chord)| format!("{} ({chord})", cmd.label()))
+            .collect::<Vec<_>>();
+        if !unavailable.is_empty() {
+            self.warn_keys(format!(
+                "Не удалось включить {}. Проверьте раздел «Клавиши» в настройках.",
+                unavailable.join(", ")
+            ));
+        }
+    }
+
+    pub fn apply_hotkeys(&mut self) {
+        if self.applying_keys {
+            return;
+        }
+        let next = self.settings.keys;
+        if let Err(err) = next.validate() {
+            self.settings.error = Some(err.to_string());
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(shell) = &self.shell {
+            match shell.rebind(next) {
+                Ok(()) => {
+                    self.settings.error = None;
+                    self.applying_keys = true;
+                }
+                Err(err) => {
+                    self.settings.error = Some(format!("Не удалось отправить настройки. {err}"))
+                }
+            }
+            return;
+        }
+        self.settings.error = Some("Глобальные клавиши требуют запущенного трея Windows.".into());
+    }
+
+    #[cfg(any(windows, test))]
+    fn finish_rebind(&mut self, result: Result<Bindings, String>) {
+        self.applying_keys = false;
+        match result {
+            Ok(keys) => {
+                self.hotkeys = keys;
+                self.active_keys = keys;
+                for warning in self.key_warnings.drain(..) {
+                    self.errors.retain(|message| message != &warning);
+                }
+                self.settings = ui::Settings::default();
+                self.say("Горячие клавиши сохранены");
+            }
+            Err(err) if self.settings.open => self.settings.error = Some(err),
+            Err(err) => self.error(err),
+        }
+    }
+
     pub fn open_settings(&mut self) {
-        if self.editing() {
+        if self.applying_keys || self.editing() {
             return;
         }
         self.settings = ui::Settings {
             open: true,
+            keys: self.hotkeys,
             ..Default::default()
         };
         self.focus = false;

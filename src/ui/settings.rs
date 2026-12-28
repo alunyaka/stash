@@ -1,10 +1,20 @@
 use super::*;
+use stash::hotkeys::{key_name, keys, MODIFIERS};
 use std::path::{Path, PathBuf};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    Appearance,
+    Keys,
+    Storage,
+}
 
 #[derive(Default)]
 pub struct Settings {
     pub open: bool,
-    pub storage: bool,
+    pub section: Section,
+    pub keys: Bindings,
     pub expanded: bool,
     pub preview: Option<&'static Preset>,
     pub destination: Option<PathBuf>,
@@ -212,6 +222,83 @@ fn appearance(ui: &mut Ui, app: &mut App, colors: Palette) {
         });
 }
 
+fn shortcuts(ui: &mut Ui, app: &mut App, colors: Palette) {
+    ui.label(small("Сочетания действуют во всех приложениях Windows. Изменения вступят в силу после применения."));
+    let before = app.settings.keys;
+    Grid::new("global_keys").spacing([12., 10.]).show(ui, |ui| {
+        for cmd in COMMANDS {
+            let slot = &mut app.settings.keys.0[cmd as usize];
+            let mut chord = slot.unwrap_or_else(|| cmd.default_chord());
+            let mut enabled = slot.is_some();
+            ui.checkbox(&mut enabled, cmd.label());
+            ui.add_enabled_ui(enabled, |ui| {
+                ComboBox::from_id_salt(("mods", cmd as usize))
+                    .width(135.)
+                    .selected_text(chord.prefix())
+                    .show_ui(ui, |ui| {
+                        for (bits, label) in MODIFIERS {
+                            ui.selectable_value(&mut chord.modifiers, bits, label);
+                        }
+                    });
+            });
+            ui.add_enabled_ui(enabled, |ui| {
+                ComboBox::from_id_salt(("key", cmd as usize))
+                    .width(80.)
+                    .selected_text(key_name(chord.key))
+                    .show_ui(ui, |ui| {
+                        for vk in keys() {
+                            ui.selectable_value(&mut chord.key, vk, key_name(vk));
+                        }
+                    });
+            });
+            *slot = enabled.then_some(chord);
+            ui.end_row();
+        }
+    });
+    if app.settings.keys != before {
+        app.settings.error = None;
+    }
+    let missing = app
+        .hotkeys
+        .enabled()
+        .filter(|&(cmd, chord)| app.active_keys.get(cmd) != Some(chord))
+        .map(|(_, chord)| chord.to_string())
+        .collect::<Vec<_>>();
+    if !cfg!(windows) {
+        ui.label(small("Регистрация доступна только в Windows."));
+    } else if !missing.is_empty() {
+        ui.colored_label(
+            colors.red,
+            format!(
+                "Сейчас недоступны {}. Измените их или повторите попытку.",
+                missing.join(", ")
+            ),
+        );
+    }
+}
+
+fn key_actions(ui: &mut Ui, app: &mut App) -> bool {
+    let mut close = false;
+    ui.separator();
+    ui.horizontal(|ui| {
+        if button(ui, "По умолчанию").clicked() {
+            app.settings.keys = Bindings::default();
+            app.settings.error = None;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_enabled_ui(cfg!(windows), |ui| primary(ui, "Применить"))
+                .inner
+                .clicked()
+            {
+                app.apply_hotkeys();
+            }
+            close = button(ui, "Отмена").clicked();
+        });
+    });
+    close
+}
+
 pub fn settings_window(app: &mut App, ctx: &Context) {
     let moving = app.moving();
     if !app.settings.open && !moving {
@@ -225,10 +312,10 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
         .frame(Frame::new().fill(colors.panel).stroke(Stroke::new(1_f32, colors.line)).corner_radius(14).inner_margin(20))
         .show(ctx, |ui| {
             ui.set_width(500.);
-            if moving {
+            if moving || app.applying_keys {
                 ui.horizontal(|ui| {
                     ui.add(Spinner::new().color(colors.accent));
-                    ui.label(bold("Переносим записи и вложения…", 17.));
+                    ui.label(bold(if moving { "Переносим записи и вложения…" } else { "Применяем сочетания…" }, 17.));
                 });
                 return;
             }
@@ -241,17 +328,24 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
             });
             if !confirming {
                 ui.horizontal(|ui| {
-                    let storage = app.settings.storage;
-                    let looks = tab_button(ui, &format!("{}  Оформление", icon::PALETTE), !storage).clicked();
-                    let files = tab_button(ui, &format!("{}  Хранилище", icon::FOLDER), storage).clicked();
-                    if (looks && storage) || (files && !storage) {
-                        app.settings.storage = files;
-                        app.settings.preview = None;
-                        app.settings.error = None;
+                    for (section, glyph, name) in [
+                        (Section::Appearance, icon::PALETTE, "Оформление"),
+                        (Section::Keys, icon::KEYBOARD, "Клавиши"),
+                        (Section::Storage, icon::FOLDER, "Хранилище"),
+                    ] {
+                        let active = app.settings.section == section;
+                        if tab_button(ui, &format!("{glyph}  {name}"), active).clicked() && !active {
+                            app.settings.section = section;
+                            app.settings.preview = None;
+                            app.settings.keys = app.hotkeys;
+                            app.settings.error = None;
+                        }
                     }
                 });
             }
-            if !confirming && !app.settings.storage {
+            if !confirming && app.settings.section == Section::Keys {
+                shortcuts(ui, app, colors);
+            } else if !confirming && app.settings.section == Section::Appearance {
                 appearance(ui, app, colors);
             } else {
                 folder(ui, if confirming { "Текущая папка" } else { "Папка хранилища" }, app.storage_path());
@@ -278,7 +372,9 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                     }
                     cancel = button(ui, "Отмена").clicked();
                 });
-            } else if app.settings.storage {
+            } else if app.settings.section == Section::Keys {
+                close |= key_actions(ui, app);
+            } else if app.settings.section == Section::Storage {
                 actions(ui, app);
             } else {
                 ui.separator();
@@ -290,12 +386,12 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                 });
             }
         });
-    if !app.moving() {
+    if !app.moving() && !app.applying_keys {
         let dismiss = response.should_close();
         if close || (dismiss && !confirming) {
             app.settings = Settings::default();
         } else if cancel || dismiss {
-            app.settings.storage = true;
+            app.settings.section = Section::Storage;
             app.settings.destination = None;
             app.settings.error = None;
         }

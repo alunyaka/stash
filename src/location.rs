@@ -1,4 +1,5 @@
 //! A profile always keeps its storage pointer in its original directory.
+use crate::hotkeys::Bindings;
 use anyhow::{ensure, Context, Result};
 use std::{
     env, fs,
@@ -117,6 +118,21 @@ impl Location {
             "Неизвестная тема"
         );
         self.write_setting(&self.default_dir.join("theme.txt"), id)
+    }
+
+    pub fn hotkeys(&self) -> Result<Bindings> {
+        let file = match fs::File::open(self.default_dir.join("hotkeys.txt")) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Bindings::default()),
+            result => result?,
+        };
+        let mut text = String::new();
+        file.take(257).read_to_string(&mut text)?;
+        ensure!(text.len() <= 256, "Слишком большой файл hotkeys.txt");
+        Bindings::decode(&text)
+    }
+
+    pub fn save_hotkeys(&self, keys: Bindings) -> Result<()> {
+        self.write_setting(&self.default_dir.join("hotkeys.txt"), &keys.encode()?)
     }
 
     fn write_setting(&self, pointer: &Path, value: &str) -> Result<()> {

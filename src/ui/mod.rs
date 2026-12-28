@@ -27,6 +27,7 @@ pub use finder::Finder;
 pub(crate) use icon_picker::IconPicker;
 pub use quick::{quick_window, Quick};
 pub use settings::{settings_window, Settings};
+use stash::hotkeys::{Bindings, Command, COMMANDS};
 use std::time::Instant;
 pub(crate) use suggest::dismiss_suggestions;
 pub(crate) use tag_icons::{IconChange, TagIcons};
@@ -240,13 +241,20 @@ pub fn render(app: &mut App, ctx: &Context) {
             ui.heading("Горячие клавиши");
             ui.add_space(6.);
             Grid::new("shortcuts").spacing([28., if compact { 4. } else { 12. }]).show(ui, |ui| {
+                for cmd in COMMANDS {
+                    let keys = match (app.hotkeys.get(cmd), app.active_keys.get(cmd)) {
+                        (_, Some(key)) => key.to_string(),
+                        (Some(_), None) => "Недоступно".into(),
+                        _ => "Выключено".into(),
+                    };
+                    ui.monospace(keys);
+                    ui.label(cmd.label());
+                    ui.end_row();
+                }
                 for (keys, action) in [
-                    ("Ctrl + Alt + Space", "Быстрая запись"),
-                    ("Ctrl + Alt + C", "Скопировать и сохранить"),
-                    ("Ctrl + Alt + F", "Быстрый поиск"),
                     ("Ctrl + N", "Новая запись или задача"),
                     ("Ctrl + E", "Редактировать запись"),
-                    ("Ctrl + 0", "Оформление"),
+                    ("Ctrl + 0", "Настройки"),
                     ("Ctrl + Enter", "Сохранить"),
                     ("Ctrl + щелчок", "Поставить или снять отметку"),
                     ("Shift + щелчок", "Выделить диапазон"),

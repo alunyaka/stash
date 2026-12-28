@@ -25,7 +25,7 @@ use windows_sys::{
     },
 };
 
-const MANUAL: &str = "Здесь быстрый захват недоступен. Откройте Ctrl+Alt+Space и вставьте вручную.";
+const MANUAL: &str = "Здесь быстрый захват недоступен. Откройте быструю запись и вставьте вручную.";
 const UNCHANGED: &str = "Не удалось подтвердить копирование. Ничего не сохранено.";
 const BUSY: &str = "Буфер обмена недоступен. Попробуйте ещё раз.";
 
@@ -162,7 +162,7 @@ fn is_fresh(before: u32, now: u32, pid: u32, owner: u32) -> bool {
     before != 0 && now != 0 && before != now && pid != 0 && pid == owner
 }
 
-pub fn selection() -> Result<Draft, String> {
+pub fn selection(trigger: u16) -> Result<Draft, String> {
     let window = unsafe { GetForegroundWindow() };
     let pid = process_id(window);
     let name = executable(pid).ok_or(MANUAL)?;
@@ -173,9 +173,11 @@ pub fn selection() -> Result<Draft, String> {
             && focused_control() == Some(focus)
     };
     let started = Instant::now();
-    while [VK_C, VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-        .iter()
-        .any(|&vk| unsafe { GetAsyncKeyState(vk.into()) } < 0)
+    while [
+        trigger, VK_C, VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN,
+    ]
+    .iter()
+    .any(|&vk| unsafe { GetAsyncKeyState(vk.into()) } < 0)
     {
         if !still_focused() || started.elapsed() > Duration::from_millis(1500) {
             return Err(UNCHANGED.into());

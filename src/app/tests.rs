@@ -1649,3 +1649,71 @@ fn pending_series_rearms_at_the_next_clock_time_after_a_weekend_and_after_reload
     assert_eq!(s.app.reminders.len(), 4);
     assert_eq!(s.app.next_reminder, Some(next + TimeDelta::days(2)));
 }
+
+#[test]
+fn hotkey_draft_reset_and_escape_leave_the_profile_and_live_keys_alone() {
+    let mut s = Session::new();
+    let mut custom = Bindings::default();
+    custom.0.swap(0, 1);
+    s.app.location.save_hotkeys(custom).unwrap();
+    s.app.hotkeys = custom;
+    s.app.registered(custom);
+    s.key(CTRL, Key::Num0);
+    s.frame(RawInput::default());
+    click_label(&mut s, "Клавиши");
+    click_label(&mut s, "Ctrl+Alt");
+    click_label(&mut s, "Ctrl+Shift");
+    assert_eq!(s.app.settings.keys.0[0].unwrap().prefix(), "Ctrl+Shift");
+    click_label(&mut s, "Скопировать и сохранить");
+    assert_eq!(s.app.settings.keys.0[2], None);
+    click_label(&mut s, "По умолчанию");
+    assert_eq!(s.app.settings.keys, Bindings::default());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(!s.app.settings.open);
+    assert_eq!(s.app.active_keys, custom);
+    assert_eq!(s.app.location.hotkeys().unwrap(), custom);
+    s.app.open_settings();
+    assert_eq!(s.app.settings.keys, custom);
+}
+
+#[test]
+fn hotkey_apply_requires_confirmation_from_the_tray() {
+    let mut s = Session::new();
+    let mut partial = Bindings::default();
+    partial.0[1] = None;
+    s.app.registered(partial);
+    assert!(s.app.errors.iter().any(|e| e.contains("Ctrl+Alt+F")));
+    s.app.open_settings();
+    s.app.settings.keys.0[0] = s.app.settings.keys.0[1];
+    s.app.apply_hotkeys();
+    assert!(s.app.settings.error.as_ref().unwrap().contains("дважды"));
+    assert!(!s.app.applying_keys);
+    s.app.settings.keys = Bindings::OFF;
+    s.app.applying_keys = true;
+    s.app.finish_rebind(Err("Нет места".into()));
+    assert!(s.app.settings.open && !s.app.applying_keys);
+    assert_eq!(s.app.settings.error.as_deref(), Some("Нет места"));
+    assert_eq!(s.app.settings.keys, Bindings::OFF);
+    assert_eq!(s.app.active_keys, partial);
+    assert_eq!(s.app.hotkeys, Bindings::default());
+    s.app.finish_rebind(Ok(Bindings::OFF));
+    assert!(!s.app.settings.open && s.app.errors.is_empty());
+    assert_eq!(s.app.hotkeys, Bindings::OFF);
+    assert_eq!(s.app.active_keys, Bindings::OFF);
+}
+
+#[test]
+fn invalid_hotkey_profile_does_not_block_startup_or_overwrite_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hotkeys.txt");
+    std::fs::write(&path, "broken").unwrap();
+    let cc = eframe::CreationContext::_new_kittest(Context::default());
+    let app = App::new(
+        &cc,
+        Store::open(dir.path()).unwrap(),
+        Location::new(dir.path()).unwrap(),
+    );
+    assert_eq!(app.hotkeys, Bindings::default());
+    assert!(app.errors.iter().any(|e| e.contains("hotkeys.txt")));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "broken");
+}
