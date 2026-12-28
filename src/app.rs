@@ -23,6 +23,7 @@ pub enum Page {
     Compose,
     Detail,
     Tasks,
+    Gallery,
 }
 
 #[derive(PartialEq, Eq, Clone)]
@@ -118,9 +119,13 @@ pub struct App {
     pub(crate) recognition: recognition::Recognition,
     pub(crate) icons: ui::TagIcons,
     pub thumbnails: ui::Thumbnails,
+    pub(crate) gallery: ui::Gallery,
+    pub(crate) viewer: Option<ui::Viewer>,
+    pub(crate) reader_images: ui::Thumbnails,
     pub edit_tags: bool,
     pub raw_view: bool,
     pub collapsed: bool,
+    pub(crate) folded: u8,
     tray: bool,
     #[cfg(windows)]
     hwnd: isize,
@@ -140,6 +145,10 @@ impl App {
         let mut app = Self {
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
+            folded: location.sidebar_sections(),
+            gallery: ui::Gallery::default(),
+            viewer: None,
+            reader_images: ui::Thumbnails::reader(),
             location,
             settings: ui::Settings::default(),
             hotkeys: keys.as_ref().copied().unwrap_or_default(),
@@ -241,6 +250,7 @@ impl App {
     }
 
     fn reload_catalog(&mut self) {
+        self.gallery.dirty = true;
         self.finder.invalidate();
         let result = self.db.lock().unwrap().tasks();
         match result {
@@ -333,6 +343,59 @@ impl App {
         }
     }
 
+    pub(crate) fn toggle_section(&mut self, bit: u8) {
+        self.folded ^= bit;
+        if let Err(err) = self.location.save_sidebar_sections(self.folded) {
+            self.error(err);
+        }
+    }
+
+    pub(crate) fn open_gallery(&mut self) {
+        if !self.editing() && !self.edit_tags && !self.moving() {
+            self.end_selection();
+            self.gallery = ui::Gallery::default();
+            self.navigate(Page::Gallery);
+        }
+    }
+
+    pub(crate) fn refresh_gallery(&mut self) {
+        if self.moving() || !self.gallery.dirty {
+            return;
+        }
+        let result = self.db.lock().unwrap().gallery(
+            &self.gallery.query,
+            self.gallery.archive,
+            self.gallery.limit + 1,
+        );
+        self.gallery.dirty = false;
+        match result {
+            Ok(mut items) => {
+                self.gallery.more = items.len() > self.gallery.limit;
+                items.truncate(self.gallery.limit);
+                self.gallery.items = items.into();
+            }
+            Err(e) => {
+                self.gallery.items = Default::default();
+                self.gallery.more = false;
+                self.error(e);
+            }
+        }
+    }
+
+    pub(crate) fn resize_image(&mut self, index: usize, width: Option<u8>) {
+        let entry = &mut self.rows[self.selected];
+        let file = &mut entry.files[index];
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .set_image_width(entry.id, index, &file.path, width);
+        match result {
+            Ok(()) => file.width_pct = width,
+            Err(e) => self.error(e),
+        }
+    }
+
     pub fn select_filter(&mut self, filter: Filter) {
         if self.editing() {
             return;
@@ -350,7 +413,8 @@ impl App {
         if self.editing() {
             return;
         }
-        if self.filter != Filter::Untagged
+        if self.page != Page::Gallery
+            && self.filter != Filter::Untagged
             && self.query.trim().to_lowercase() == query.to_lowercase()
         {
             self.query.clear();
@@ -405,6 +469,10 @@ impl App {
     pub fn navigate(&mut self, page: Page) {
         if self.editing() {
             return;
+        }
+        self.viewer = None;
+        if self.page == Page::Gallery && page != Page::Gallery {
+            self.gallery = ui::Gallery::default();
         }
         self.confirm = None;
         self.help = false;
@@ -725,16 +793,28 @@ impl App {
     }
 
     pub(crate) fn open_task_note(&mut self, entry_id: i64) {
-        self.select_filter(Filter::All);
+        self.open_parent_note(entry_id, false);
+    }
+
+    pub(crate) fn open_parent_note(&mut self, entry_id: i64, archive: bool) {
+        self.select_filter(if archive {
+            Filter::Archive
+        } else {
+            Filter::All
+        });
         if self.more && !self.rows.iter().any(|e| e.id == entry_id) {
-            self.limit = self.catalog.count;
+            self.limit = if archive {
+                self.catalog.archived
+            } else {
+                self.catalog.count
+            };
             self.refresh();
         }
         if let Some(index) = self.rows.iter().position(|row| row.id == entry_id) {
             self.selected = index;
             self.navigate(Page::Detail);
         } else {
-            self.error("Заметка с этой задачей больше не найдена");
+            self.error("Исходная заметка больше не найдена");
         }
     }
 
@@ -1187,6 +1267,7 @@ impl App {
                 self.settings = ui::Settings::default();
                 self.previews.clear();
                 self.thumbnails.clear();
+                self.reader_images.clear();
                 self.changed();
                 self.say("Хранилище перенесено");
                 if let Some(warning) = warning {
@@ -1197,7 +1278,8 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &Context) {
-        if self.settings.open
+        if self.viewer.is_some()
+            || self.settings.open
             || self.tag_menu.is_some()
             || (self.tasks.editing() && self.confirm.is_none())
         {
@@ -1229,6 +1311,12 @@ impl App {
                 self.tasks.new_task(ctx);
             } else if ctrl(Key::F) {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("task-search")));
+            }
+        } else if self.page == Page::Gallery {
+            if ctrl(Key::N) {
+                self.navigate(Page::Compose);
+            } else if ctrl(Key::F) {
+                self.focus = true;
             }
         } else if ctrl(Key::E) {
             self.edit_selected();
@@ -1283,6 +1371,7 @@ impl eframe::App for App {
             return;
         }
         if ctx.input(|i| i.viewport().close_requested()) {
+            self.viewer = None;
             self.settings = ui::Settings::default();
             if self.tray {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -1300,12 +1389,23 @@ impl eframe::App for App {
         if self.next_reminder.is_some() {
             self.poll_reminders(ctx, chrono::Local::now().naive_local());
         }
-        if self.confirm.is_none() && !self.settings.open && !self.tasks.editing() {
+        if self.viewer.is_none()
+            && self.confirm.is_none()
+            && !self.settings.open
+            && !self.tasks.editing()
+        {
+            #[cfg(windows)]
+            let own_drag = ui::recent_drag(ctx);
+            #[cfg(not(windows))]
+            let own_drag: Option<PathBuf> = None;
             let files = ctx.input(|i| {
                 i.raw
                     .dropped_files
                     .iter()
-                    .filter_map(|f| f.path.clone().map(Incoming::File))
+                    .filter_map(|f| f.path.as_ref())
+                    .filter(|path| Some(*path) != own_drag.as_ref())
+                    .cloned()
+                    .map(Incoming::File)
                     .collect()
             });
             self.attach(files);
@@ -1313,6 +1413,8 @@ impl eframe::App for App {
         self.keyboard(ctx);
         ui::render(self, ctx);
         ui::settings_window(self, ctx);
+        #[cfg(windows)]
+        ui::finish_drag(self, ctx);
         // Closing the modal, including via Esc or the tray, drops the preview.
         self.settings.preview.unwrap_or(self.theme).apply(ctx);
         if self.moving() {

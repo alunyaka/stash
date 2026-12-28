@@ -1,11 +1,14 @@
 use super::thumbnails::preview;
 use super::*;
 use crate::store::{Attachment, Filter, Incoming, ShelfAction, TRASH_LIFETIME};
-use std::{collections::HashMap, path::Path};
+use std::collections::HashMap;
 
 pub type Previews = HashMap<usize, Option<TextureHandle>>;
 
-pub fn is_image(name: &str) -> bool {
+pub use crate::store::is_image;
+
+#[cfg(windows)]
+fn ocr_supported(name: &str) -> bool {
     matches!(
         name.rsplit('.')
             .next()
@@ -308,126 +311,6 @@ fn file_label(ui: &mut Ui, name: &str, space_for_actions: f32) {
     });
 }
 
-fn size(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} МБ", bytes as f64 / 1048576.)
-    } else if bytes >= 1024 {
-        format!("{:.1} КБ", bytes as f64 / 1024.)
-    } else {
-        format!("{bytes} Б")
-    }
-}
-
-fn attachment(
-    ui: &mut Ui,
-    i: usize,
-    file: &Attachment,
-    previews: &mut Previews,
-    colors: Palette,
-) -> std::io::Result<()> {
-    let mut result = Ok(());
-    let image = if i < 8 && is_image(&file.name) {
-        previews
-            .entry(i)
-            .or_insert_with(|| preview(ui.ctx(), &Incoming::File(file.path.clone()), 1024))
-            .as_ref()
-    } else {
-        None
-    };
-    if let Some(texture) = image {
-        ui.add(
-            Image::new(texture)
-                .max_width(ui.available_width())
-                .max_height(400.)
-                .maintain_aspect_ratio(true)
-                .corner_radius(10),
-        );
-    }
-    let frame = if image.is_some() {
-        Frame::new()
-    } else {
-        Frame::new()
-            .fill(colors.pale)
-            .inner_margin(9)
-            .corner_radius(10)
-    };
-    frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.;
-            ui.label(
-                RichText::new(if image.is_some() {
-                    icon::IMAGE
-                } else {
-                    icon::FILE_TEXT
-                })
-                .size(18.)
-                .color(colors.muted),
-            );
-            let with_size = ui.available_width() > 330.;
-            let reserve = if with_size { 165. } else { 80. };
-            let room = (ui.available_width() - reserve).max(1.);
-            ui.allocate_ui_with_layout(
-                vec2(room, 32.),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.set_min_width(room);
-                    ui.add(
-                        Label::new(
-                            RichText::new(&file.name)
-                                .size(14.)
-                                .color(if image.is_some() {
-                                    colors.muted
-                                } else {
-                                    colors.ink
-                                }),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&file.name);
-                },
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                #[cfg(windows)]
-                if tool(
-                    ui,
-                    icon::ARROW_LINE_DOWN,
-                    "Сохранить копию как…",
-                    colors.muted,
-                )
-                .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new().set_file_name(&file.name).save_file()
-                    {
-                        result = std::fs::copy(&file.path, path).map(|_| ());
-                    }
-                }
-                if tool(ui, icon::FOLDER_OPEN, "Показать в папке", colors.muted).clicked()
-                {
-                    result = reveal(&file.path);
-                }
-                if with_size {
-                    ui.label(small(size(file.size)).color(colors.muted));
-                }
-            });
-        });
-    });
-    result
-}
-
-fn reveal(path: &Path) -> std::io::Result<()> {
-    // Reveal the containing folder, never execute a saved attachment.
-    #[cfg(windows)]
-    std::process::Command::new("explorer.exe")
-        .arg("/select,")
-        .arg(path)
-        .spawn()?;
-    #[cfg(not(windows))]
-    std::process::Command::new("xdg-open")
-        .arg(path.parent().unwrap_or(path))
-        .spawn()?;
-    Ok(())
-}
-
 fn empty(app: &mut App, ctx: &Context) {
     let colors = palette(ctx);
     CentralPanel::default()
@@ -681,7 +564,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
     if let Some(id) = app
         .rows
         .get(app.selected)
-        .filter(|entry| !app.moving() && entry.files.iter().any(|file| is_image(&file.name)))
+        .filter(|entry| !app.moving() && entry.files.iter().any(|file| ocr_supported(&file.name)))
         .map(|entry| entry.id)
     {
         app.load_ocr(id);
@@ -694,6 +577,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
     let mut error = None;
     let mut query = None;
     let mut toggle_task = None;
+    let mut file_action = None;
     CentralPanel::default()
         .frame(
             Frame::new()
@@ -768,12 +652,24 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         if !entry.files.is_empty() && !entry.body.is_empty() {
                             ui.add_space(12.);
                         }
+                        let mut images = thumbnails::ReaderImages::new(
+                            &mut app.reader_images,
+                            &mut app.thumbnails,
+                        );
                         for (i, file) in entry.files.iter().enumerate() {
-                            if let Err(err) = attachment(ui, i, file, &mut app.previews, colors) {
-                                error = Some(err);
+                            match attachment::show(
+                                ui,
+                                file,
+                                &mut images,
+                                entry.trashed_at.is_none(),
+                                colors,
+                            ) {
+                                Ok(Some(action)) => file_action = Some((i, action)),
+                                Ok(None) => {}
+                                Err(err) => error = Some(err),
                             }
                             #[cfg(windows)]
-                            if is_image(&file.name) {
+                            if ocr_supported(&file.name) {
                                 match app.recognition.items.get(&i) {
                                     Some(Ok(text)) if !text.trim().is_empty() => {
                                         if compact_button(ui, "Скопировать текст с картинки")
@@ -814,6 +710,12 @@ pub fn detail(app: &mut App, ctx: &Context) {
                     });
                 });
         });
+    if let Some((i, action)) = file_action {
+        match action {
+            attachment::Action::View => app.viewer = Viewer::note(ctx, entry, i),
+            attachment::Action::Width(width) => app.resize_image(i, width),
+        }
+    }
     if let Some(err) = error {
         app.error(err);
     }

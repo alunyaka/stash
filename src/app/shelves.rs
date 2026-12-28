@@ -62,6 +62,7 @@ impl App {
                 self.end_selection();
                 self.navigate(Page::List);
                 self.thumbnails.clear();
+                self.reader_images.clear();
                 self.changed();
                 self.say(match action {
                     ShelfAction::Archive => "Перемещено в архив",
@@ -91,6 +92,7 @@ impl App {
         match result {
             Ok(_) => {
                 if self.filter == Filter::Trash {
+                    self.viewer = None;
                     self.previews.clear();
                     self.confirm = self
                         .confirm
@@ -98,6 +100,7 @@ impl App {
                         .filter(|c| !matches!(c, Confirm::Delete(..)));
                 }
                 self.thumbnails.clear();
+                self.reader_images.clear();
                 self.changed();
             }
             Err(err) => self.error(err),

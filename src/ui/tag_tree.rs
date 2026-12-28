@@ -98,52 +98,60 @@ fn can_change(app: &App) -> bool {
         && !app.moving()
 }
 
-pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
+pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette, footer: f32) {
     let moving_tag = matches!(
         DragAndDrop::payload::<Drag>(ui.ctx()).as_deref(),
         Some(Drag::Tag(_))
     );
     let assigning = dragging_notes(ui.ctx()).is_some();
-    ui.add_space(9.);
-    let (header, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
     let mut target = None;
-    if moving_tag {
-        if ui.rect_contains_pointer(header) {
-            target = Some(Target {
-                row: None,
-                rect: header,
-            });
-        }
-        ui.painter().rect_filled(header, 7, colors.rail_hover);
-        ui.painter().text(
-            header.center(),
-            Align2::CENTER_CENTER,
-            format!("{}  В корень", icon::ARROW_BEND_UP_LEFT),
-            FontId::proportional(14.),
-            colors.rail_title,
+    // Unfold immediately for drops, including fast drags released on this frame.
+    // Leave the user's choice intact when the operation ends.
+    let openness = if moving_tag || assigning {
+        let (header, _) = ui.allocate_exact_size(
+            vec2(ui.available_width(), list::SECTION_HEIGHT),
+            Sense::hover(),
         );
+        if moving_tag {
+            if ui.rect_contains_pointer(header) {
+                target = Some(Target {
+                    row: None,
+                    rect: header,
+                });
+            }
+            ui.painter().rect_filled(header, 7, colors.rail_hover);
+            ui.painter().text(
+                header.center(),
+                Align2::CENTER_CENTER,
+                format!("{}  В корень", icon::ARROW_BEND_UP_LEFT),
+                FontId::proportional(14.),
+                colors.rail_title,
+            );
+        } else {
+            ui.painter().text(
+                header.left_center() + vec2(10., 0.),
+                Align2::LEFT_CENTER,
+                "ДОБАВИТЬ ТЕГ",
+                bold_font(11.5),
+                colors.rail_muted,
+            );
+        }
+        1.
     } else {
-        ui.painter().text(
-            header.left_center() + vec2(10., 1.),
-            Align2::LEFT_CENTER,
-            if assigning {
-                "ДОБАВИТЬ ТЕГ"
-            } else {
-                "ТЕГИ"
-            },
-            bold_font(11.5),
-            colors.rail_muted,
-        );
-        if !assigning {
-            response.on_hover_text("Перетащите вложенный тег сюда, чтобы вернуть его в корень");
-        }
+        list::section_header(app, ui, list::TAGS, "ТЕГИ")
+    };
+    let height = (ui.available_height() - footer) * openness;
+    if height < 1. {
+        app.tag_menu.take();
+        return;
     }
     let tag = ScrollArea::vertical()
         .id_salt("tags")
-        .max_height((ui.available_height() - 92.).max(20.))
+        .min_scrolled_height(0.)
+        .max_height(height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.multiply_opacity(openness);
             if app.catalog.tags.is_empty() {
                 ui.add_space(4.);
                 Frame::new().inner_margin(9).show(ui, |ui| {
@@ -203,11 +211,13 @@ fn rows(
         let parent = app.catalog.has_children(index);
         let expanded = app.expanded_tags.contains(&path);
         hidden_under = (parent && !expanded).then_some(depth);
-        let selected = (app.page == Page::Tasks
-            || (!app.filter.hidden() && app.filter != crate::store::Filter::Untagged))
+        let selected = app.page != Page::Gallery
+            && (app.page == Page::Tasks
+                || (!app.filter.hidden() && app.filter != crate::store::Filter::Untagged))
             && current.strip_prefix('#') == Some(&path);
         let indent = depth.min(5) as f32 * 13.;
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 33.), Sense::hover());
+        let height = ui.spacing().interact_size.y.min(33.);
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         if reveal.as_ref() == Some(&path) {
             ui.scroll_to_rect(area, None);
         }
@@ -248,12 +258,9 @@ fn rows(
             }
             arrow_response = Some(arrow);
         }
+        let id = Id::new(("filter-tag", name));
         let row = ui
-            .interact(
-                label,
-                Id::new(("filter-tag", name)),
-                Sense::click_and_drag(),
-            )
+            .interact(label, id, Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand);
         if row.drag_started_by(PointerButton::Primary) && enabled {
             begin(ui.ctx(), Drag::Tag(name.clone()));
@@ -289,14 +296,7 @@ fn rows(
             }
         }
         let p = ui.painter();
-        if selected || menu_here || hovered {
-            let fill = match (selected, hovered || menu_here) {
-                (true, true) => theme::mix(colors.rail_active, colors.rail_title, 10),
-                (true, false) => colors.rail_active,
-                _ => colors.rail_hover,
-            };
-            p.rect_filled(area, 8, fill);
-        }
+        list::rail_highlight(ui, id, area, selected, hovered || menu_here, colors);
         let icon_color = if selected {
             colors.rail_accent
         } else if hovered {

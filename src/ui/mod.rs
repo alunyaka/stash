@@ -1,6 +1,13 @@
 mod controls;
 mod editor;
 mod finder;
+mod gallery;
+mod viewer;
+pub(crate) use gallery::Gallery;
+pub(crate) use viewer::Viewer;
+mod attachment;
+#[cfg(windows)]
+pub(crate) use attachment::{finish_drag, recent_drag};
 mod icon_catalog;
 mod icon_picker;
 mod list;
@@ -221,9 +228,11 @@ pub fn render(app: &mut App, ctx: &Context) {
     list::show(app, ctx);
     match app.page {
         Page::Tasks => tasks::board(app, ctx),
+        Page::Gallery => gallery::board(app, ctx),
         Page::Compose => editor::compose(app, ctx),
         _ => editor::detail(app, ctx),
     }
+    viewer::show(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {
         tasks::dialog(app, ctx);
     }

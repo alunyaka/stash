@@ -120,6 +120,17 @@ impl Location {
         self.write_setting(&self.default_dir.join("theme.txt"), id)
     }
 
+    pub fn sidebar_sections(&self) -> u8 {
+        fs::read_to_string(self.default_dir.join("sidebar.txt"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_sidebar_sections(&self, folded: u8) -> Result<()> {
+        self.write_setting(&self.default_dir.join("sidebar.txt"), &folded.to_string())
+    }
+
     pub fn hotkeys(&self) -> Result<Bindings> {
         let file = match fs::File::open(self.default_dir.join("hotkeys.txt")) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Bindings::default()),

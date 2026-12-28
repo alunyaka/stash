@@ -69,6 +69,7 @@ impl App {
                 }
                 if searchable {
                     self.finder.image_indexed();
+                    self.gallery.dirty |= !self.gallery.query.trim().is_empty();
                     if !self.query.trim().is_empty()
                         && self.confirm.is_none()
                         && !self.edit_tags

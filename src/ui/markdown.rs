@@ -407,6 +407,8 @@ fn draw_check(p: &Painter, center: Pos2, done: bool, color: Color32, panel: Colo
 }
 
 fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
+    let text = code.strip_suffix('\n').unwrap_or(code);
+    let language = syntax::label(lang, text);
     Frame::new()
         .fill(colors.pale)
         .stroke(Stroke::new(1_f32, colors.line))
@@ -423,13 +425,7 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
                     }
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(
-                            Label::new(
-                                RichText::new(lang)
-                                    .monospace()
-                                    .size(13.)
-                                    .color(colors.muted),
-                            )
-                            .truncate(),
+                            Label::new(super::bold(language, 13.).color(colors.muted)).truncate(),
                         );
                     });
                 },
@@ -438,8 +434,7 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette) {
             ScrollArea::horizontal()
                 .id_salt(ui.next_auto_id())
                 .show(ui, |ui| {
-                    let text = code.strip_suffix('\n').unwrap_or(code);
-                    let job = syntax::highlight(lang, text, colors);
+                    let job = syntax::highlight(language, text, colors);
                     ui.add(Label::new(job).extend().selectable(true));
                 });
         });
@@ -616,7 +611,7 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
             Event::Start(Tag::CodeBlock(kind)) => {
                 let lang = match kind {
                     CodeBlockKind::Fenced(ref info) => {
-                        info.split_whitespace().next().unwrap_or("Код")
+                        info.split_whitespace().next().unwrap_or_default()
                     }
                     CodeBlockKind::Indented => {
                         // CommonMark drops four spaces from every indented line.
@@ -626,7 +621,7 @@ fn render_blocks(ui: &mut Ui, body: &str, tasks: &[&Task], read_only: bool) -> O
                             let start = body[..span.start].rfind('\n').map_or(0, |i| i + 1);
                             block.text.text.push_str(&body[start..span.end]);
                         }
-                        "Код"
+                        ""
                     }
                 };
                 block.language = Some(lang.chars().take(32).collect());
@@ -884,6 +879,28 @@ mod tests {
         };
         assert_eq!(style("#код").font_id.family, FontFamily::Monospace);
         assert!(style("#ссылка").underline.width > 0.);
+    }
+
+    #[test]
+    fn detected_code_stays_selectable_as_one_monospace_block_in_both_themes() {
+        let code = "$logs = Get-ChildItem -Path $env:TEMP # отчёт";
+        for theme in ["paper", "dark"] {
+            let colors = crate::ui::by_id(theme).colors(None);
+            let output = paint(&format!("~~~\n{code}\n~~~"), theme);
+            galley(&output, "PowerShell");
+            let job = &galley(&output, code).job;
+            assert!(job.sections.iter().all(|s| {
+                s.format.font_id == FontId::monospace(14.) && s.format.line_height == Some(21.)
+            }));
+            for token in ["Get-ChildItem", "-Path", "$env:TEMP", "# отчёт"] {
+                assert!(
+                    job.sections.iter().any(|s| {
+                        &job.text[s.byte_range.clone()] == token && s.format.color != colors.ink
+                    }),
+                    "{theme} {token}"
+                );
+            }
+        }
     }
 
     #[test]

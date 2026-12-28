@@ -1,9 +1,11 @@
 //! Local SQLite store. External files are imported only on explicit saves.
 
+mod gallery;
 mod recognition;
 mod relocation;
 mod shelves;
 
+pub use gallery::{is_image, GalleryItem};
 pub use recognition::OcrJob;
 pub use shelves::{ShelfAction, TRASH_LIFETIME};
 mod reminders;
@@ -62,6 +64,7 @@ pub struct Attachment {
     pub path: PathBuf,
     pub name: String,
     pub size: u64,
+    pub width_pct: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +105,7 @@ impl Filter {
 #[derive(Default)]
 pub struct Catalog {
     pub count: usize,
+    pub images: usize,
     pub starred: usize,
     pub untagged: usize,
     pub archived: usize,
@@ -165,6 +169,7 @@ impl Store {
         )?;
         shelves::init(&db)?;
         recognition::init(&db)?;
+        gallery::init(&db)?;
         tag_icons::init(&db)?;
         Ok(Self { db, attachments })
     }
@@ -190,6 +195,7 @@ impl Store {
         tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
         shelves::init(&db)?;
         recognition::init(&db)?;
+        gallery::init(&db)?;
         tag_icons::init(&db)?;
         let store = Self { db, attachments };
         store.retry_removals()?;
@@ -278,6 +284,12 @@ impl Store {
                 "INSERT INTO files(entry_id,position,name,size) VALUES (?,?,?,?)",
                 params![id, i, file.name, file.size],
             )?;
+            if let Some(width) = file.width_pct {
+                tx.execute(
+                    "INSERT INTO image_layout VALUES(?,?,?)",
+                    params![id, i, width],
+                )?;
+            }
         }
         tx.commit()?;
         if let Some(dir) = staged.dir {
@@ -296,7 +308,9 @@ impl Store {
         };
         let dir = self.folder_path(folder)?;
         let mut files = self.db.prepare_cached(
-            "SELECT position,name,size FROM files WHERE entry_id=? ORDER BY position",
+            "SELECT f.position,f.name,f.size,l.width_pct FROM files f
+             LEFT JOIN image_layout l USING(entry_id,position)
+             WHERE f.entry_id=? ORDER BY f.position",
         )?;
         let mut items = files.query([id])?;
         let mut attachments = Vec::new();
@@ -306,6 +320,7 @@ impl Store {
                 path: copy_path(&dir, item.get(0)?, &name),
                 name,
                 size: item.get(2)?,
+                width_pct: item.get(3)?,
             });
         }
         Ok(attachments)
@@ -348,36 +363,7 @@ impl Store {
              LEFT JOIN shelves s ON s.entry_id=e.id WHERE 1",
         );
         let mut args = Vec::<Value>::new();
-        let mut words = Vec::new();
-        if !filter.hidden() {
-            sql.push_str(" AND s.entry_id IS NULL");
-        }
-        match filter {
-            Filter::Archive => sql.push_str(" AND s.archived=1 AND s.trashed_at IS NULL"),
-            Filter::Trash => sql.push_str(" AND s.trashed_at IS NOT NULL"),
-            Filter::All => {}
-            Filter::Starred => sql.push_str(" AND e.starred=1"),
-            Filter::Untagged => sql.push_str(" AND c.tags=''"),
-        }
-        for token in q.split_whitespace() {
-            if let Some(tag) = token.strip_prefix('#').filter(|t| !t.is_empty()) {
-                let tag = tag.to_lowercase();
-                args.push(format!("\n{tag}\n").into());
-                if include_nested {
-                    sql.push_str(" AND (instr(c.tag_keys, ?) > 0 OR instr(c.tag_keys, ?) > 0)");
-                    args.push(format!("\n{tag}/").into());
-                } else {
-                    sql.push_str(" AND instr(c.tag_keys, ?) > 0");
-                }
-            } else {
-                // Do not interpret snippets or user text as FTS5 expressions.
-                words.push(format!("\"{}\"*", token.replace('"', "\"\"")));
-            }
-        }
-        if !words.is_empty() {
-            sql.push_str(" AND content MATCH ?");
-            args.push(words.join(" AND ").into());
-        }
+        append_search(&mut sql, &mut args, q, filter, include_nested);
         sql.push_str(if filter == Filter::Trash {
             " ORDER BY s.trashed_at DESC, e.id DESC LIMIT ?"
         } else {
@@ -423,6 +409,7 @@ impl Store {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         Ok(Catalog {
+            images: gallery::count(&self.db)?,
             count,
             starred,
             archived,
@@ -551,6 +538,45 @@ impl Store {
     }
 }
 
+fn append_search(
+    sql: &mut String,
+    args: &mut Vec<Value>,
+    q: &str,
+    filter: Filter,
+    include_nested: bool,
+) {
+    let mut words = Vec::new();
+    if !filter.hidden() {
+        sql.push_str(" AND s.entry_id IS NULL");
+    }
+    match filter {
+        Filter::Archive => sql.push_str(" AND s.archived=1 AND s.trashed_at IS NULL"),
+        Filter::Trash => sql.push_str(" AND s.trashed_at IS NOT NULL"),
+        Filter::All => {}
+        Filter::Starred => sql.push_str(" AND e.starred=1"),
+        Filter::Untagged => sql.push_str(" AND c.tags=''"),
+    }
+    for token in q.split_whitespace() {
+        if let Some(tag) = token.strip_prefix('#').filter(|t| !t.is_empty()) {
+            let tag = tag.to_lowercase();
+            args.push(format!("\n{tag}\n").into());
+            if include_nested {
+                sql.push_str(" AND (instr(c.tag_keys, ?) > 0 OR instr(c.tag_keys, ?) > 0)");
+                args.push(format!("\n{tag}/").into());
+            } else {
+                sql.push_str(" AND instr(c.tag_keys, ?) > 0");
+            }
+        } else {
+            // Do not interpret snippets or user text as FTS5 expressions.
+            words.push(format!("\"{}\"*", token.replace('"', "\"\"")));
+        }
+    }
+    if !words.is_empty() {
+        sql.push_str(" AND content MATCH ?");
+        args.push(words.join(" AND ").into());
+    }
+}
+
 // Original names are display data. An extension may be copied but never a user path.
 fn copy_path(dir: &Path, position: usize, name: &str) -> PathBuf {
     let mut path = dir.join(position.to_string());
@@ -640,7 +666,12 @@ fn save_file(
         ensure!(size == old.size, "Изменился размер вложения «{name}»");
         dest.sync_all()?;
     }
-    Ok(Attachment { name, path, size })
+    Ok(Attachment {
+        name,
+        path,
+        size,
+        width_pct: original.and_then(|f| f.width_pct),
+    })
 }
 
 fn index_file(path: &Path, budget: &mut usize, text: &mut String) -> Result<()> {

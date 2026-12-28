@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::{Entry, Filter};
+use crate::store::{is_image, Entry, Filter};
 use chrono::{DateTime, Local};
 use theme::mix;
 
@@ -17,14 +17,17 @@ pub fn date(ts: i64) -> String {
     }
 }
 
-fn sidebar_header(ui: &mut Ui, narrow: bool, can_expand: bool) -> bool {
+fn sidebar_header(ui: &mut Ui, narrow: bool, can_expand: bool, compact: bool) -> bool {
     let colors = palette(ui.ctx());
     let sense = if can_expand {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), sense);
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), if compact { 35. } else { 48. }),
+        sense,
+    );
     let hovered = can_expand && (response.hovered() || response.has_focus());
     let p = ui.painter();
     let center = if narrow {
@@ -32,9 +35,14 @@ fn sidebar_header(ui: &mut Ui, narrow: bool, can_expand: bool) -> bool {
     } else {
         rect.left_center() + vec2(19., 0.)
     };
-    if hovered {
-        p.rect_filled(rect.shrink2(vec2(0., 5.)), 9, colors.rail_hover);
-    }
+    rail_highlight(
+        ui,
+        response.id,
+        rect.shrink2(vec2(0., 2.)),
+        false,
+        hovered,
+        colors,
+    );
     // Keep the tray and library marks identical. Upload the icon once per context.
     if !narrow || !hovered {
         let id = Id::new("stash-logo");
@@ -99,6 +107,80 @@ fn sidebar_header(ui: &mut Ui, narrow: bool, can_expand: bool) -> bool {
         .clicked()
 }
 
+pub(super) fn rail_highlight(
+    ui: &Ui,
+    id: Id,
+    rect: Rect,
+    selected: bool,
+    hovered: bool,
+    colors: Palette,
+) {
+    let t = hover_amount(ui, id, hovered);
+    if selected || t > 0. {
+        let fill = if selected {
+            mix(
+                colors.rail_active,
+                colors.rail_title,
+                (10. * t).round() as u32,
+            )
+        } else {
+            colors.rail_hover.gamma_multiply(t)
+        };
+        ui.painter().rect_filled(rect, 8, fill);
+    }
+}
+
+const LIBRARY: u8 = 1;
+pub(super) const TAGS: u8 = 2;
+pub(super) const SECTION_HEIGHT: f32 = 26.;
+
+pub(super) fn section_header(app: &mut App, ui: &mut Ui, mask: u8, title: &str) -> f32 {
+    let colors = palette(ui.ctx());
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), SECTION_HEIGHT));
+    let id = ui.make_persistent_id(("section", mask));
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
+    if response.clicked() {
+        app.toggle_section(mask);
+    }
+    let expanded = app.folded & mask == 0;
+    let openness = ui.ctx().animate_bool_with_time_and_easing(
+        id.with("open"),
+        expanded,
+        0.14,
+        emath::easing::quadratic_in_out,
+    );
+    let hot = response.hovered() || response.has_focus();
+    rail_highlight(ui, id, rect, false, hot, colors);
+    let ink = if hot {
+        colors.rail_title
+    } else {
+        colors.rail_muted
+    };
+    ui.painter().text(
+        rect.left_center() + vec2(10., 0.),
+        Align2::LEFT_CENTER,
+        title,
+        bold_font(11.5),
+        ink,
+    );
+    let center = rect.right_center() - vec2(15., 0.);
+    let turn = emath::Rot2::from_angle(openness * std::f32::consts::FRAC_PI_2);
+    let points = [vec2(-2., -4.), vec2(2., 0.), vec2(-2., 4.)].map(|v| center + turn * v);
+    ui.painter()
+        .add(Shape::line(points.to_vec(), Stroke::new(1.5_f32, ink)));
+    response.on_hover_text(if !expanded {
+        "Развернуть раздел"
+    } else if mask == TAGS {
+        "Свернуть раздел. Перетащите вложенный тег сюда, чтобы вернуть его в корень"
+    } else {
+        "Свернуть раздел"
+    });
+    openness
+}
+
 fn nav(
     ui: &mut Ui,
     glyph: &str,
@@ -108,7 +190,10 @@ fn nav(
     narrow: bool,
 ) -> bool {
     let colors = palette(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 35.), Sense::click());
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ui.spacing().interact_size.y));
+    let id = ui.make_persistent_id(("navigation", title));
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
     let p = ui.painter();
     let hovered = response.hovered() || response.has_focus();
     let text = if on || hovered {
@@ -116,14 +201,7 @@ fn nav(
     } else {
         colors.rail_text
     };
-    if on || hovered {
-        let fill = match (on, hovered) {
-            (true, true) => mix(colors.rail_active, colors.rail_title, 10),
-            (true, _) => colors.rail_active,
-            _ => colors.rail_hover,
-        };
-        p.rect_filled(rect, 8, fill);
-    }
+    rail_highlight(ui, id, rect, on, hovered, colors);
     p.text(
         if narrow {
             rect.center()
@@ -174,13 +252,8 @@ fn nav(
     }
 }
 
-fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
-    let colors = palette(ui.ctx());
-    ui.spacing_mut().item_spacing.y = 4.;
-    if sidebar_header(ui, narrow, can_expand) {
-        app.collapsed = !app.collapsed;
-    }
-    ui.add_space(10.);
+fn library(app: &mut App, ui: &mut Ui, narrow: bool) {
+    let notes = !matches!(app.page, Page::Tasks | Page::Gallery);
     let is_tag = app.filter != Filter::Untagged && app.query.starts_with('#');
     for (filter, glyph, title, count) in [
         (Filter::All, icon::NOTEBOOK, "Все записи", app.catalog.count),
@@ -192,7 +265,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
             app.catalog.untagged,
         ),
     ] {
-        let active = app.page != Page::Tasks && app.filter == filter && !is_tag;
+        let active = notes && app.filter == filter && !is_tag;
         if nav(ui, glyph, title, Some(count), active, narrow) {
             app.select_filter(filter);
         }
@@ -210,6 +283,16 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         app.tasks.reset_filters();
         app.navigate(Page::Tasks);
     }
+    if nav(
+        ui,
+        icon::IMAGES,
+        "Галерея",
+        Some(app.catalog.images),
+        app.page == Page::Gallery,
+        narrow,
+    ) {
+        app.open_gallery();
+    }
     for (filter, glyph, title, count) in [
         (
             Filter::Archive,
@@ -219,15 +302,52 @@ fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         ),
         (Filter::Trash, icon::TRASH, "Корзина", app.catalog.trashed),
     ] {
-        let active = app.page != Page::Tasks && app.filter == filter;
+        let active = notes && app.filter == filter;
         if nav(ui, glyph, title, Some(count), active, narrow) {
             app.select_filter(filter);
         }
     }
-    if narrow || ui.available_height() < 152. {
+}
+
+fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
+    let colors = palette(ui.ctx());
+    let compact = ui.available_height() < 530.;
+    let gap = if compact { 2. } else { 4. };
+    // Leave room for at least one tag on short windows, even with a notice.
+    let row = if !compact {
+        35.
+    } else if !narrow && ui.available_height() < 395. {
+        22.
+    } else {
+        26.
+    };
+    ui.spacing_mut().item_spacing.y = gap;
+    ui.spacing_mut().interact_size.y = row;
+    if sidebar_header(ui, narrow, can_expand, compact) {
+        app.collapsed = !app.collapsed;
+    }
+    ui.add_space(if compact { 2. } else { 4. });
+    // Keep all shortcuts accessible on the icon-only rail.
+    if narrow {
+        library(app, ui, true);
         app.tag_menu.take();
     } else {
-        tag_tree::show(app, ui, colors);
+        let openness = section_header(app, ui, LIBRARY, "БИБЛИОТЕКА");
+        if openness > 0. {
+            let height = 7. * (row + gap) - gap;
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height * openness));
+            let mut body = ui.new_child(UiBuilder::new().id_salt("library").max_rect(rect));
+            body.shrink_clip_rect(rect);
+            body.multiply_opacity(openness);
+            library(app, &mut body, false);
+        }
+        ui.add_space(if compact { 4. } else { 9. });
+        let footer = 2. * (row + gap) + if compact { 10. } else { 14. };
+        if ui.available_height() >= footer + SECTION_HEIGHT {
+            tag_tree::show(app, ui, colors, footer);
+        } else {
+            app.tag_menu.take();
+        }
     }
     ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
         if nav(ui, icon::KEYBOARD, "Горячие клавиши", None, false, narrow) {
@@ -347,8 +467,13 @@ fn checkmark(ui: &Ui, hit: Rect, id: Id, checked: bool, mixed: bool, hint: &str)
     let c = palette(ui.ctx());
     let p = ui.painter();
     let hot = response.hovered() || response.has_focus();
-    if hot {
-        p.rect_filled(rect.expand(4.), 8, mix(c.list, c.accent, 15));
+    let hover = hover_amount(ui, id, hot);
+    if hover > 0. {
+        p.rect_filled(
+            rect.expand(4.),
+            8,
+            mix(c.list, c.accent, 15).gamma_multiply(hover),
+        );
     }
     if checked || mixed {
         p.rect_filled(rect, 5, c.fill);
@@ -391,8 +516,9 @@ fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
     let button = ui.interact(action, Id::new("select-notes"), Sense::click());
     button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     let p = ui.painter();
-    if button.hovered() || button.has_focus() {
-        p.rect_filled(action, 7, colors.tint);
+    let hover = hover_amount(ui, button.id, button.hovered() || button.has_focus());
+    if hover > 0. {
+        p.rect_filled(action, 7, colors.tint.gamma_multiply(hover));
     }
     if !selecting {
         p.text(
@@ -531,7 +657,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                 .inner_margin(10)
                 .show(ui, |ui| sidebar(app, ui, narrow, width >= 910.));
         });
-    if app.page == Page::Tasks {
+    if matches!(app.page, Page::Tasks | Page::Gallery) {
         return;
     }
     if narrow && tag_tree::peek_sidebar(app, ctx, rail) {
@@ -759,7 +885,7 @@ fn row(
     state: RowState,
     cache: &mut Thumbnails,
 ) -> (Response, Response, Option<Response>) {
-    let photo = item.files.iter().find(|f| editor::is_image(&f.name));
+    let photo = item.files.iter().find(|f| is_image(&f.name));
     let body = item.body.trim();
     let width = ui.available_width();
     // Size rows without parsing offscreen Markdown or waiting for thumbnail decoding.
@@ -806,11 +932,12 @@ fn row(
     let selected = state.checked.unwrap_or(state.current);
     let left = card.left() + if state.checked.is_some() { 40. } else { 13. };
     let right = card.right() - 13.;
-    if selected || hovered {
-        let fill = match (selected, hovered) {
-            (true, true) => mix(colors.selected, colors.ink, 5),
-            (true, _) => colors.selected,
-            _ => colors.hover,
+    let hover = hover_amount(ui, row.id, hovered);
+    if selected || hover > 0. {
+        let fill = if selected {
+            mix(colors.selected, colors.ink, (5. * hover).round() as u32)
+        } else {
+            colors.hover.gamma_multiply(hover)
         };
         p.rect_filled(card, 8, fill);
         if selected && state.checked.is_none() {
@@ -877,7 +1004,7 @@ fn row(
         FontId::proportional(12.),
         colors.muted,
     );
-    if item.trashed_at.is_none() && (item.starred || hovered) {
+    if item.trashed_at.is_none() && (item.starred || hover > 0.) {
         if star_hot {
             let strength = if star.is_pointer_button_down_on() {
                 36
@@ -894,7 +1021,7 @@ fn row(
             if item.starred || star_hot {
                 colors.gold
             } else {
-                colors.muted
+                colors.muted.gamma_multiply(hover)
             },
         );
     }

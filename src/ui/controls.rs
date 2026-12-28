@@ -2,6 +2,10 @@
 use super::*;
 use theme::mix;
 
+pub(super) fn hover_amount(ui: &Ui, id: Id, hot: bool) -> f32 {
+    ui.ctx().animate_bool_with_time(id.with("hover"), hot, 0.10)
+}
+
 fn icon_button(ui: &mut Ui, glyph: &str, hint: &str, ink: Color32, side: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
@@ -17,12 +21,14 @@ fn icon_button(ui: &mut Ui, glyph: &str, hint: &str, ink: Color32, side: f32) ->
         let pressed = response.is_pointer_button_down_on();
         let hot = response.hovered() || response.has_focus() || pressed;
         let p = ui.painter();
-        if hot {
-            p.rect_filled(
-                rect,
-                (side * 0.30) as u8,
-                mix(c.panel, accent, if pressed { 31 } else { 16 }),
-            );
+        let hover = hover_amount(ui, response.id, hot);
+        if ui.is_enabled() && (pressed || hover > 0.) {
+            let fill = if pressed {
+                mix(c.panel, accent, 31)
+            } else {
+                mix(c.panel, accent, 16).gamma_multiply(hover)
+            };
+            p.rect_filled(rect, (side * 0.30) as u8, fill);
         }
         p.text(
             rect.center(),
@@ -311,7 +317,14 @@ mod tests {
                 );
                 let (_, up) = frame(&ctx, vec![click(false)]);
                 assert!(up[i].clicked());
-                let (away, _) = frame(&ctx, vec![Event::PointerMoved(pos2(2., 2.))]);
+                let (mut away, _) = frame(&ctx, vec![Event::PointerMoved(pos2(2., 2.))]);
+                if i < 3 {
+                    // Icon backgrounds fade out over 100 ms.
+                    assert_ne!(fill(&away, rect), fill(&rest, rect));
+                    for _ in 0..7 {
+                        away = frame(&ctx, vec![]).0;
+                    }
+                }
                 assert_eq!(fill(&away, rect), fill(&rest, rect));
             }
         }

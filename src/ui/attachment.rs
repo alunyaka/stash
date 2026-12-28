@@ -1,0 +1,303 @@
+use super::*;
+use crate::store::{is_image, Attachment};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
+
+fn size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} МБ", bytes as f64 / 1048576.)
+    } else if bytes >= 1024 {
+        format!("{:.1} КБ", bytes as f64 / 1024.)
+    } else {
+        format!("{bytes} Б")
+    }
+}
+
+fn reveal(path: &Path) -> std::io::Result<()> {
+    // Reveal the containing folder, never execute a saved attachment.
+    #[cfg(windows)]
+    std::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(path)
+        .spawn()?;
+    #[cfg(not(windows))]
+    std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn()?;
+    Ok(())
+}
+
+pub(super) enum Action {
+    View,
+    Width(Option<u8>),
+}
+
+pub(super) fn file_sense() -> Sense {
+    if cfg!(windows) {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    }
+}
+
+pub(super) fn hint(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}\nПеретащите в другое приложение, чтобы скопировать")
+    } else {
+        name.to_owned()
+    }
+}
+
+pub(super) fn drag(_response: &Response, _path: &Path) {
+    #[cfg(windows)]
+    if _response.drag_started_by(PointerButton::Primary) {
+        _response
+            .ctx
+            .data_mut(|d| d.insert_temp(Id::new("drag-out"), _path.to_owned()));
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn finish_drag(app: &mut App, ctx: &Context) {
+    // OLE runs a nested native message loop. Never enter it with an egui lock held.
+    let path = ctx.data_mut(|d| d.remove_temp::<PathBuf>(Id::new("drag-out")));
+    if let Some(path) = path {
+        ctx.stop_dragging();
+        if let Err(err) = crate::desktop::drag_file(&path) {
+            app.error(err);
+        }
+        ctx.data_mut(|d| d.insert_temp(Id::new("last-drag"), (path, Instant::now())));
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn recent_drag(ctx: &Context) -> Option<PathBuf> {
+    ctx.data(|d| d.get_temp::<(PathBuf, Instant)>(Id::new("last-drag")))
+        .filter(|(_, at)| at.elapsed().as_secs() < 1)
+        .map(|(path, _)| path)
+}
+
+fn displayed_size(source: Vec2, width: f32, percent: Option<u8>) -> Vec2 {
+    let scale = match percent {
+        Some(value) => width * f32::from(value) / 100. / source.x,
+        None => (width / source.x).min(400. / source.y).min(1.),
+    };
+    source * scale
+}
+
+fn image(
+    ui: &mut Ui,
+    file: &Attachment,
+    cache: &mut thumbnails::ReaderImages<'_>,
+    editable: bool,
+    colors: Palette,
+) -> Option<Action> {
+    let width = ui.available_width();
+    let id = Id::new(("reader-image", &file.path));
+    let resize = id.with("resize");
+    let pending = ui.data(|d| d.get_temp::<u8>(resize));
+    let source = ui
+        .data(|d| d.get_temp::<Vec2>(id))
+        .unwrap_or(vec2(400., 220.));
+    let size = displayed_size(source, width, pending.or(file.width_pct));
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let response = ui.interact(rect, id, file_sense());
+    if ui.is_rect_visible(rect) {
+        match cache.load(ui.ctx(), &file.path) {
+            Some(Some(loaded)) => {
+                let [w, h] = loaded.pixels;
+                let actual = vec2(w as f32, h as f32);
+                if source != actual {
+                    ui.data_mut(|d| d.insert_temp(id, actual));
+                    ui.ctx().request_repaint();
+                }
+                Image::new(&loaded.texture)
+                    .corner_radius(10)
+                    .paint_at(ui, rect);
+            }
+            state => {
+                ui.painter().rect_filled(rect, 10, colors.pale);
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    if state.is_none() {
+                        icon::IMAGE
+                    } else {
+                        icon::IMAGE_BROKEN
+                    },
+                    FontId::proportional(28.),
+                    colors.muted,
+                );
+            }
+        }
+    }
+    drag(&response, &file.path);
+    if response.clicked() {
+        return Some(Action::View);
+    }
+    let hovered = response.hovered();
+    response
+        .on_hover_cursor(CursorIcon::ZoomIn)
+        .on_hover_text(hint("Открыть изображение"));
+    if editable {
+        let corner = Rect::from_center_size(rect.right_bottom() - vec2(12., 12.), Vec2::splat(24.));
+        let grip = ui
+            .interact(corner, resize, Sense::drag())
+            .on_hover_cursor(CursorIcon::ResizeNwSe);
+        if hovered || grip.hovered() || grip.dragged() {
+            let p = ui.painter();
+            p.circle_filled(corner.center(), 10., colors.panel);
+            p.text(
+                corner.center(),
+                Align2::CENTER_CENTER,
+                icon::RESIZE,
+                FontId::proportional(15.),
+                colors.accent,
+            );
+        }
+        if grip.dragged_by(PointerButton::Primary) {
+            if let Some(pos) = grip.interact_pointer_pos() {
+                let pct = (((pos.x + 12. - rect.left()) / width) * 100.)
+                    .round()
+                    .clamp(15., 100.) as u8;
+                ui.data_mut(|d| d.insert_temp(resize, pct));
+                ui.ctx().request_repaint();
+            }
+        } else if grip.drag_stopped() {
+            let value = ui.data_mut(|d| d.remove_temp::<u8>(resize));
+            if value.is_some() {
+                return Some(Action::Width(value));
+            }
+        }
+        if let Some(value) = pending.filter(|_| grip.dragged()) {
+            let label = Rect::from_center_size(corner.center() - vec2(28., 26.), vec2(52., 24.));
+            ui.painter().rect_filled(label, 8, colors.panel);
+            ui.painter().text(
+                label.center(),
+                Align2::CENTER_CENTER,
+                format!("{value} %"),
+                bold_font(13.),
+                colors.ink,
+            );
+        }
+        grip.on_hover_text("Потяните за угол, чтобы изменить ширину");
+    }
+    None
+}
+
+fn size_menu(ui: &mut Ui, file: &Attachment, c: Palette) -> Option<Action> {
+    let button = tool(ui, icon::RESIZE, "Ширина в записи", c.muted);
+    let id = button.id.with("width");
+    if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    let mut result = None;
+    popup_below_widget(ui, id, &button, PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_min_width(130.);
+        ui.label(small("Ширина в записи").color(c.muted));
+        for (pct, name) in [
+            (None, "Авто"),
+            (Some(25), "25 %"),
+            (Some(50), "50 %"),
+            (Some(75), "75 %"),
+            (Some(100), "100 %"),
+        ] {
+            if ui.selectable_label(file.width_pct == pct, name).clicked() {
+                result = Some(Action::Width(pct));
+            }
+        }
+    });
+    result
+}
+
+pub(super) fn show(
+    ui: &mut Ui,
+    file: &Attachment,
+    cache: &mut thumbnails::ReaderImages<'_>,
+    editable: bool,
+    c: Palette,
+) -> std::io::Result<Option<Action>> {
+    let photo = is_image(&file.name);
+    let mut action = if photo {
+        image(ui, file, cache, editable, c)
+    } else {
+        None
+    };
+    let mut result = Ok(());
+    let frame = if photo {
+        Frame::new()
+    } else {
+        Frame::new().fill(c.pale).inner_margin(9).corner_radius(10)
+    };
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            let buttons = 1 + usize::from(cfg!(windows)) + usize::from(photo && editable);
+            let room = ui.available_width() - buttons as f32 * 36.;
+            let with_size = room > 205.;
+            let width = (room - if with_size { 80. } else { 0. }).max(8.);
+            let (name, response) = ui.allocate_exact_size(vec2(width, 32.), file_sense());
+            let fg = if response.hovered() {
+                c.accent
+            } else if photo {
+                c.muted
+            } else {
+                c.ink
+            };
+            ui.painter().text(
+                name.left_center() + vec2(10., 0.),
+                Align2::CENTER_CENTER,
+                if photo { icon::IMAGE } else { icon::FILE_TEXT },
+                FontId::proportional(18.),
+                fg,
+            );
+            if width > 28. {
+                list::line(
+                    ui.painter(),
+                    Rect::from_min_max(name.left_top() + vec2(25., 0.), name.max),
+                    &file.name,
+                    FontId::proportional(14.),
+                    fg,
+                );
+            }
+            drag(&response, &file.path);
+            if photo && response.clicked() {
+                action = Some(Action::View);
+            }
+            response
+                .on_hover_cursor(if cfg!(windows) {
+                    CursorIcon::Grab
+                } else if photo {
+                    CursorIcon::ZoomIn
+                } else {
+                    CursorIcon::Default
+                })
+                .on_hover_text(hint(&file.name));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                #[cfg(windows)]
+                if tool(ui, icon::ARROW_LINE_DOWN, "Сохранить копию как…", c.muted).clicked()
+                {
+                    if let Some(path) = rfd::FileDialog::new().set_file_name(&file.name).save_file()
+                    {
+                        result = std::fs::copy(&file.path, path).map(|_| ());
+                    }
+                }
+                if tool(ui, icon::FOLDER_OPEN, "Показать в папке", c.muted).clicked()
+                {
+                    result = reveal(&file.path);
+                }
+                if photo && editable {
+                    if let Some(resize) = size_menu(ui, file, c) {
+                        action = Some(resize);
+                    }
+                }
+                if with_size {
+                    ui.label(small(size(file.size)).color(c.muted));
+                }
+            });
+        });
+    });
+    result.map(|()| action)
+}

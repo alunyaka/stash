@@ -26,7 +26,9 @@ use winit::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
 };
 
+mod drag;
 mod insert;
+pub(crate) use drag::drag_file;
 pub(crate) use insert::PasteRequest;
 
 type Paste = Result<Vec<Incoming>, String>;

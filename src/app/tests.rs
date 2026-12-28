@@ -589,7 +589,7 @@ fn moving_tags_updates_the_active_filter_without_changing_selection_or_drafts() 
 }
 
 // Sidebar coordinates shared by the drag and context-menu scenarios.
-const FIRST_TAG_Y: f32 = 367.;
+const FIRST_TAG_Y: f32 = 425.;
 const SECOND_TAG_Y: f32 = FIRST_TAG_Y + 37.;
 
 fn insert_note(s: &mut Session, body: &str, tags: Vec<String>) {
@@ -739,6 +739,97 @@ fn note_drop_works_when_the_only_move_and_release_share_a_frame() {
     move_and_release(&mut s, egui::pos2(68., FIRST_TAG_Y));
     assert_eq!(s.app.rows[0].manual_tags(), ["блог"]);
     assert!(s.app.page == Page::List && s.app.query.is_empty());
+}
+
+fn finish_sidebar_animation(s: &mut Session) {
+    for _ in 0..12 {
+        s.frame(RawInput::default());
+    }
+}
+
+#[test]
+fn sidebar_headers_fold_independently_preserving_tags_and_preferences() {
+    let mut s = tag_session();
+    let arrow = widget_pos(&s, ("expand-tag", "блог"));
+    click(&mut s, arrow, egui::PointerButton::Primary);
+    let tag = ("filter-tag", "блог/макеты");
+    let start = widget_pos(&s, tag).y;
+    click_label(&mut s, "БИБЛИОТЕКА");
+    let intermediate = widget_pos(&s, tag).y;
+    finish_sidebar_animation(&mut s);
+    assert!(widget_pos(&s, tag).y < intermediate && intermediate < start);
+    assert_eq!(s.app.folded, 1);
+    click_label(&mut s, "ТЕГИ");
+    finish_sidebar_animation(&mut s);
+    assert!(s.ctx.read_response(egui::Id::new(tag)).is_none());
+    assert_eq!(s.app.location.sidebar_sections(), 3);
+    click_label(&mut s, "БИБЛИОТЕКА");
+    finish_sidebar_animation(&mut s);
+    assert_eq!(s.app.folded, 2);
+    click_label(&mut s, "ТЕГИ");
+    finish_sidebar_animation(&mut s);
+    assert_eq!(s.app.location.sidebar_sections(), 0);
+    assert_eq!(widget_pos(&s, tag).y, start);
+}
+
+#[test]
+fn sidebar_folded_tags_open_only_for_the_duration_of_a_note_drag() {
+    let mut s = tag_session();
+    let tag = ("filter-tag", "блог");
+    let target = widget_pos(&s, tag);
+    click_label(&mut s, "ТЕГИ");
+    finish_sidebar_animation(&mut s);
+    assert!(s.ctx.read_response(egui::Id::new(tag)).is_none());
+    let card = card_pos(&s, 0, "open");
+    press_at(&mut s, card);
+    s.event(Event::PointerMoved(target));
+    assert_eq!(widget_pos(&s, tag), target);
+    move_and_release(&mut s, target);
+    s.frame(RawInput::default());
+    assert_eq!(s.app.rows[0].manual_tags(), ["блог"]);
+    assert_eq!(s.app.folded, 2);
+    assert!(s.ctx.read_response(egui::Id::new(tag)).is_none());
+}
+
+#[test]
+fn sidebar_gallery_hides_results_and_reselecting_the_same_tag_returns_to_notes() {
+    let mut s = tag_session();
+    click_label(&mut s, "работа");
+    assert_eq!(s.app.query, "#работа");
+    click_label(&mut s, "Галерея");
+    s.frame(RawInput::default());
+    assert!(s.app.page == Page::Gallery);
+    assert!(s.ctx.read_response(egui::Id::new("query")).is_none());
+    click_label(&mut s, "работа");
+    assert!(s.app.page == Page::List);
+    assert_eq!(s.app.query, "#работа");
+    assert_eq!(s.app.rows.len(), 1);
+}
+
+#[test]
+fn short_sidebar_fits_tags_and_narrow_rail_keeps_gallery_and_help() {
+    let mut s = tag_session();
+    let resize = |s: &mut Session, width| {
+        for _ in 0..2 {
+            s.frame(RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 420.),
+                )),
+                ..Default::default()
+            });
+        }
+    };
+    s.app.say("Сохранено");
+    resize(&mut s, 1110.);
+    click_label(&mut s, "блог");
+    assert_eq!(s.app.query, "#блог");
+    s.app.folded = 3;
+    resize(&mut s, 680.);
+    click_label(&mut s, egui_phosphor::regular::IMAGES);
+    assert!(s.app.page == Page::Gallery);
+    click_label(&mut s, egui_phosphor::regular::KEYBOARD);
+    assert!(s.app.help);
 }
 
 #[test]
@@ -1074,7 +1165,7 @@ fn dragging_near_the_bottom_scrolls_beyond_the_initial_tag_rows() {
     for _ in 0..110 {
         s.frame(RawInput::default());
     }
-    let target = pos2(70., 417.);
+    let target = pos2(70., FIRST_TAG_Y + 50.);
     s.event(Event::PointerMoved(target));
     s.event(primary_button(target, false));
     let Some(Confirm::MoveOrMergeTag(plan)) = s.app.confirm else {
@@ -1788,4 +1879,109 @@ fn trash_cleanup_respects_a_draft_referring_to_the_saved_file() {
     s.app.poll_trash(&s.ctx);
     assert!(!file.exists());
     assert_eq!(s.app.catalog.trashed, 0);
+}
+
+fn gallery_session() -> Session {
+    let mut s = Session::new();
+    let photo = s.dir.path().join("Образец.bmp");
+    image::RgbImage::new(400, 220).save(&photo).unwrap();
+    for body in ["Первая #проект/весна", "Вторая #лето"] {
+        s.app
+            .db
+            .lock()
+            .unwrap()
+            .insert(&Draft {
+                files: vec![Incoming::File(photo.clone())],
+                body: body.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    s.app.changed();
+    for _ in 0..2 {
+        s.frame(RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1110., 690.),
+            )),
+            ..Default::default()
+        });
+    }
+    s
+}
+
+#[test]
+fn gallery_search_viewer_and_keyboard_navigation_open_the_matching_note() {
+    let mut s = gallery_session();
+    click_label(&mut s, "Галерея");
+    assert_eq!(s.app.gallery.items.len(), 2);
+    let path = s.app.gallery.items[0].file.path.clone();
+    let pos = widget_pos(&s, ("tile", &path));
+    click(&mut s, pos, egui::PointerButton::Primary);
+    assert!(s.app.viewer.is_some());
+    s.key(CTRL, Key::E);
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.viewer.is_none() && s.app.page == Page::Gallery);
+    s.key(CTRL, Key::F);
+    s.event(Event::Text("#проект".into()));
+    assert_eq!(s.app.gallery.items.len(), 1);
+    assert_eq!(s.app.gallery.items[0].entry_id, s.app.rows[1].id);
+    s.key(CTRL, Key::E);
+    assert!(!s.app.editing());
+    click_label(&mut s, egui_phosphor::regular::X);
+    assert_eq!(s.app.gallery.items.len(), 2);
+    click(&mut s, pos, egui::PointerButton::Primary);
+    s.key(Modifiers::NONE, Key::ArrowRight);
+    click_label(&mut s, "К записи");
+    assert!(s.app.viewer.is_none() && s.app.page == Page::Detail);
+    assert_eq!(s.app.rows[s.app.selected].body, "Первая #проект/весна");
+}
+
+#[test]
+fn reader_grip_saves_display_width_and_click_opens_viewer_without_changing_page() {
+    let mut s = gallery_session();
+    let file = s.app.rows[0].files[0].path.clone();
+    let id = egui::Id::new(("reader-image", &file));
+    let grip = s
+        .ctx
+        .read_response(id.with("resize"))
+        .unwrap()
+        .rect
+        .center();
+    drag_to(&mut s, grip, grip - egui::vec2(80., 40.), false);
+    assert!(s.app.viewer.is_none());
+    let width = s.app.rows[0].files[0].width_pct.unwrap();
+    assert!((15..100).contains(&width));
+    s.app.refresh();
+    assert_eq!(s.app.rows[0].files[0].width_pct, Some(width));
+    let pos = s.ctx.read_response(id).unwrap().rect.center();
+    click(&mut s, pos, egui::PointerButton::Primary);
+    assert!(s.app.viewer.is_some());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.viewer.is_none() && s.app.page == Page::List);
+}
+
+#[cfg(windows)]
+#[test]
+fn dropping_back_into_stash_skips_only_the_exported_file() {
+    let mut s = gallery_session();
+    let file = s.app.rows[0].files[0].path.clone();
+    let other = s.dir.path().join("trace.log");
+    s.ctx
+        .data_mut(|d| d.insert_temp(egui::Id::new("last-drag"), (file.clone(), Instant::now())));
+    let drop_file = |path| egui::DroppedFile {
+        path: Some(path),
+        ..Default::default()
+    };
+    s.frame(RawInput {
+        dropped_files: vec![drop_file(file.clone())],
+        ..Default::default()
+    });
+    assert!(s.app.page == Page::List && s.app.draft.files.is_empty());
+    s.frame(RawInput {
+        dropped_files: vec![drop_file(file), drop_file(other.clone())],
+        ..Default::default()
+    });
+    assert!(s.app.page == Page::Compose);
+    assert!(matches!(&s.app.draft.files[..],[Incoming::File(path)] if path==&other));
 }

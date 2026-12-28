@@ -15,35 +15,72 @@ use std::{
 };
 
 const SIDE: u32 = 224;
-const CAPACITY: usize = 32; // At most ~6 MiB of RGBA pixels.
+const READER_SLOTS: usize = 8;
+const CAPACITY: usize = 80; // At most ~15 MiB of RGBA pixels.
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 
 // Empty while queued. Cache failed decodes too, to avoid retrying every frame.
-type Slot = OnceLock<Option<TextureHandle>>;
+#[derive(Clone)]
+pub(super) struct Loaded {
+    pub texture: TextureHandle,
+    pub pixels: [u32; 2],
+}
+
+type Slot = OnceLock<Option<Loaded>>;
 type Job = (PathBuf, Weak<Slot>);
 
-#[derive(Default)]
 pub(crate) struct Thumbnails {
+    side: u32,
+    capacity: usize,
     worker: OnceLock<Option<SyncSender<Job>>>,
     recent: VecDeque<(PathBuf, Arc<Slot>)>,
 }
 
+impl Default for Thumbnails {
+    fn default() -> Self {
+        Self::new(SIDE, CAPACITY)
+    }
+}
+
 impl Thumbnails {
+    fn new(side: u32, capacity: usize) -> Self {
+        Self {
+            side,
+            capacity,
+            worker: OnceLock::new(),
+            recent: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn reader() -> Self {
+        Self::new(1024, READER_SLOTS)
+    }
+
+    pub(super) fn viewer(ctx: &Context) -> Self {
+        Self::new(ctx.input(|i| i.max_texture_side).min(4096) as u32, 1)
+    }
+
     pub(crate) fn texture(&mut self, ctx: &Context, path: &Path) -> Option<TextureHandle> {
+        self.load(ctx, path)?.map(|item| item.texture)
+    }
+
+    /// None means queued. Some(None) is a failed decode.
+    pub(super) fn load(&mut self, ctx: &Context, path: &Path) -> Option<Option<Loaded>> {
         if let Some(index) = self.recent.iter().position(|(key, _)| key == path) {
             let entry = self.recent.remove(index)?;
-            let handle = entry.1.get().cloned().flatten();
+            let handle = entry.1.get().cloned();
             self.recent.push_front(entry);
             return handle;
         }
 
-        let jobs = self.worker.get_or_init(|| worker(ctx.clone())).as_ref()?;
+        let jobs = self.worker.get_or_init(|| worker(ctx.clone(), self.side));
+        let Some(jobs) = jobs else { return Some(None) };
         let slot = Arc::new(Slot::new());
         // A full queue is fine. Each completion repaints the still-visible rows.
         jobs.try_send((path.to_owned(), Arc::downgrade(&slot)))
             .ok()?;
         self.recent.push_front((path.to_owned(), slot));
-        self.recent.truncate(CAPACITY);
+        self.recent.truncate(self.capacity);
         None
     }
 
@@ -53,14 +90,41 @@ impl Thumbnails {
     }
 }
 
-fn worker(ctx: Context) -> Option<SyncSender<Job>> {
+// Short images can stack densely. Keep the high-resolution working set
+// bounded and use gallery thumbnails for the rest to avoid cache churn.
+pub(super) struct ReaderImages<'a> {
+    large: &'a mut Thumbnails,
+    small: &'a mut Thumbnails,
+    visible: usize,
+}
+
+impl<'a> ReaderImages<'a> {
+    pub fn new(large: &'a mut Thumbnails, small: &'a mut Thumbnails) -> Self {
+        Self {
+            large,
+            small,
+            visible: 0,
+        }
+    }
+
+    pub fn load(&mut self, ctx: &Context, path: &Path) -> Option<Option<Loaded>> {
+        self.visible += 1;
+        if self.visible <= READER_SLOTS {
+            self.large.load(ctx, path)
+        } else {
+            self.small.load(ctx, path)
+        }
+    }
+}
+
+fn worker(ctx: Context, side: u32) -> Option<SyncSender<Job>> {
     let (tx, rx) = sync_channel::<Job>(4);
     thread::Builder::new()
         .name("stash-thumbnails".into())
         .spawn(move || {
             for (path, slot) in rx {
                 if slot.strong_count() > 0 {
-                    let pixels = decode(&Incoming::File(path), SIDE);
+                    let pixels = decode(&Incoming::File(path), side);
                     if let Some(slot) = slot.upgrade() {
                         let _ = slot.set(pixels.map(|image| upload(&ctx, image)));
                     }
@@ -73,14 +137,17 @@ fn worker(ctx: Context) -> Option<SyncSender<Job>> {
 }
 
 pub(super) fn preview(ctx: &Context, source: &Incoming, size: u32) -> Option<TextureHandle> {
-    Some(upload(ctx, decode(source, size)?))
+    Some(upload(ctx, decode(source, size)?).texture)
 }
 
-fn upload(ctx: &Context, image: ColorImage) -> TextureHandle {
-    ctx.load_texture("preview", image, TextureOptions::LINEAR)
+fn upload(ctx: &Context, (image, pixels): (ColorImage, [u32; 2])) -> Loaded {
+    Loaded {
+        texture: ctx.load_texture("preview", image, TextureOptions::LINEAR),
+        pixels,
+    }
 }
 
-fn decode(source: &Incoming, size: u32) -> Option<ColorImage> {
+fn decode(source: &Incoming, size: u32) -> Option<(ColorImage, [u32; 2])> {
     match source {
         Incoming::File(path) => {
             let meta = path.metadata().ok()?;
@@ -96,9 +163,19 @@ fn decode(source: &Incoming, size: u32) -> Option<ColorImage> {
     }
 }
 
-fn resize(input: impl BufRead + Seek, size: u32) -> Option<ColorImage> {
+fn resize(input: impl BufRead + Seek, size: u32) -> Option<(ColorImage, [u32; 2])> {
     let mut reader = ImageReader::new(input).with_guessed_format().ok()?;
-    if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {
+    if !matches!(
+        reader.format(),
+        Some(
+            ImageFormat::Png
+                | ImageFormat::Jpeg
+                | ImageFormat::Gif
+                | ImageFormat::WebP
+                | ImageFormat::Bmp
+                | ImageFormat::Tiff
+        )
+    ) {
         return None;
     }
     let mut limits = Limits::default();
@@ -107,10 +184,21 @@ fn resize(input: impl BufRead + Seek, size: u32) -> Option<ColorImage> {
     limits.max_image_height = Some(10_000);
     reader.limits(limits);
     let image = reader.decode().ok()?;
-    let size = size.min(image.width().max(image.height()));
-    let image = image.thumbnail(size, size).into_rgba8();
+    let pixels = [image.width(), image.height()];
+    if pixels.contains(&0) {
+        return None;
+    }
+    let image = if image.width().max(image.height()) > size {
+        image.thumbnail(size, size)
+    } else {
+        image
+    }
+    .into_rgba8();
     let dims = [image.width() as usize, image.height() as usize];
-    Some(ColorImage::from_rgba_unmultiplied(dims, image.as_raw()))
+    Some((
+        ColorImage::from_rgba_unmultiplied(dims, image.as_raw()),
+        pixels,
+    ))
 }
 
 #[cfg(test)]
@@ -125,10 +213,30 @@ mod tests {
             .write_to(&mut png, ImageFormat::Png)
             .unwrap();
         let source = Incoming::Png(png.into_inner());
-        assert_eq!(decode(&source, 16).unwrap().size, [16, 8]);
-        assert_eq!(decode(&source, 128).unwrap().size, [64, 32]);
+        assert_eq!(decode(&source, 16).unwrap().0.size, [16, 8]);
+        assert_eq!(decode(&source, 128).unwrap().0.size, [64, 32]);
         assert!(decode(&Incoming::Png(vec![0; 32]), SIDE).is_none());
         assert!(decode(&Incoming::File("missing.jpg".into()), SIDE).is_none());
+    }
+
+    #[test]
+    fn gallery_formats_decode_and_keep_original_dimensions() {
+        for format in [
+            ImageFormat::Png,
+            ImageFormat::Jpeg,
+            ImageFormat::Gif,
+            ImageFormat::WebP,
+            ImageFormat::Bmp,
+            ImageFormat::Tiff,
+        ] {
+            let mut bytes = Cursor::new(Vec::new());
+            image::RgbImage::new(80, 40)
+                .write_to(&mut bytes, format)
+                .unwrap();
+            let (view, source) = resize(Cursor::new(bytes.into_inner()), 20).unwrap();
+            assert_eq!(view.size, [20, 10]);
+            assert_eq!(source, [80, 40]);
+        }
     }
 
     #[test]
