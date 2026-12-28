@@ -4,7 +4,6 @@ use super::search::{display_text, Block};
 use crate::store::{Attachment, TextReader, TextRequest};
 use anyhow::{bail, ensure};
 use regex::{Regex, RegexBuilder};
-use std::ops::Range;
 
 const MAX_HITS: u64 = 1_000_000;
 pub(super) fn compile(query: &str, regex: bool) -> Result<Regex, String> {
@@ -101,6 +100,7 @@ pub(super) fn scan(
 ) -> anyhow::Result<()> {
     let mut total = 0;
     let mut truncated = false;
+    let mut overflow = false;
     let mut pending: Option<Block> = None;
     groups(file, |text, pages| {
         let mut blocks: Vec<_> = pages
@@ -130,14 +130,21 @@ pub(super) fn scan(
                     let limit = pages[i].end;
                     let origin = pages[i].origin;
                     let block = &mut blocks[i];
-                    let local: Range<usize> =
-                        origin + start.saturating_sub(base)..origin + end.min(limit) - base;
+                    // Positions are character indices, never UTF-8 byte
+                    // offsets in a transcoded page (e.g. Windows-1251).
+                    let (Ok(a), Ok(b)) = (
+                        u16::try_from(origin + start.saturating_sub(base)),
+                        u16::try_from(origin + (end.min(limit) - base)),
+                    ) else {
+                        overflow = true;
+                        return false;
+                    };
                     if i == first {
                         block.count += 1;
                     } else {
-                        block.leading = local.end;
+                        block.leading = usize::from(b);
                     }
-                    block.exact.push(local);
+                    block.exact.push(a..b);
                     if limit >= end {
                         break;
                     }
@@ -158,12 +165,18 @@ pub(super) fn scan(
             }
             if !segment.complete && !truncated {
                 pending = Some(block);
-            } else if !send(block) {
-                return false;
+            } else {
+                // A long-lived pinned expression should not retain spare
+                // capacity in each page of a dense scan.
+                block.exact.shrink_to_fit();
+                if !send(block) {
+                    return false;
+                }
             }
         }
         !truncated
     })?;
+    ensure!(!overflow, "Страница слишком велика для подсветки.");
     if truncated {
         bail!("Показан первый миллион совпадений. Уточните выражение.");
     }
@@ -175,6 +188,37 @@ mod tests {
     use super::*;
     use crate::ui::files::preview::search::Search;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn compact_offsets_cover_a_full_page_with_maximum_lookback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dense.log");
+        // The last newline is at the very start of the 4 KiB lookback.
+        // The following page can therefore be longer than 48 KiB.
+        let page = 48 * 1024;
+        let split = page - 4096 + 1;
+        let text = "a".repeat(split - 1) + "\n" + &"x".repeat(2 * page - split);
+        std::fs::write(&path, &text).unwrap();
+        let file = Attachment {
+            path,
+            name: "dense.log".into(),
+            size: text.len() as u64,
+            width_pct: None,
+        };
+        let mut pages = Vec::new();
+        scan(&file, &compile("x", true).unwrap(), |p| {
+            pages.push(p);
+            true
+        })
+        .unwrap();
+        assert_eq!(pages.len(), 2);
+        let matches = &pages[1].exact;
+        let n = 2 * page - split;
+        assert_eq!(matches.len(), n);
+        assert_eq!(std::mem::size_of_val(&matches[..]), 4 * n);
+        assert_eq!(matches[0], 0..1);
+        assert_eq!(matches[n - 1], (n as u16 - 1)..n as u16);
+    }
 
     #[test]
     fn long_records_that_split_every_page_do_not_exhaust_the_line_limit() {

@@ -73,7 +73,9 @@ impl Pattern {
 
 #[derive(Default, Debug)]
 pub(super) struct Block {
-    pub exact: Vec<Range<usize>>, // bounded regex results
+    // Regex hits are local to one 48 KiB page plus at most 4 KiB
+    // of lookback. Expand only the page currently being drawn.
+    pub exact: Vec<Range<u16>>,
     pub offset: u64,
     pub first: u64, // zero-based global ordinal of the first hit starting here
     pub count: u64,
@@ -214,7 +216,11 @@ impl Search {
             return Some(Ranges {
                 offset,
                 first: block.first - u64::from(block.leading > 0),
-                hits: block.exact.clone(),
+                hits: block
+                    .exact
+                    .iter()
+                    .map(|r| usize::from(r.start)..usize::from(r.end))
+                    .collect(),
             });
         }
         let mut hits = Vec::with_capacity(block.count as usize + 1);
