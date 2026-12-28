@@ -1,5 +1,6 @@
 mod autosave;
 pub(crate) mod backups;
+pub(crate) mod imports;
 mod undo;
 use undo::Undo;
 mod navigation;
@@ -9,7 +10,7 @@ mod shelves;
 pub(crate) use navigation::Origin;
 
 use crate::{
-    store::{Catalog, Draft, Entry, Filter, Incoming, ShelfAction, Store, TagMove},
+    store::{Catalog, Draft, Entry, Filter, Incoming, SaveTo, ShelfAction, Store, TagMove},
     ui,
 };
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
@@ -146,6 +147,7 @@ pub struct App {
     pub confirm: Option<Confirm>,
     pub notice: Option<(String, Instant)>,
     pub errors: Vec<String>,
+    import: Option<(imports::Source, imports::ImportJob)>,
     pub quick: ui::Quick,
     pub quick_minutes: u32,
     pub finder: ui::Finder,
@@ -256,6 +258,7 @@ impl App {
             confirm: None,
             notice: None,
             errors: vec![],
+            import: None,
             quick,
             quick_minutes,
             finder: ui::Finder::default(),
@@ -860,6 +863,11 @@ impl App {
                 chrono::Local::now().naive_local(),
             )
         };
+        if edit.files_changed() && !edit.draft.files.is_empty() {
+            let id = edit.original.id;
+            self.import_draft(ctx, prepared, SaveTo::Edit(id));
+            return;
+        }
         let section = entry_section(&prepared, &edit.draft.tags);
         let original = std::mem::replace(&mut edit.draft.body, prepared);
         let result = self
@@ -868,6 +876,10 @@ impl App {
             .unwrap()
             .update_checked(&edit.original, &edit.draft);
         edit.draft.body = original;
+        self.saved_edit(ctx, section, result);
+    }
+
+    fn saved_edit(&mut self, ctx: &Context, section: Filter, result: anyhow::Result<()>) {
         match result {
             Ok(()) => {
                 self.thumbnails.clear();
@@ -1375,6 +1387,9 @@ impl App {
     }
 
     pub fn save(&mut self, ctx: &Context) {
+        if self.moving() {
+            return;
+        }
         if self.editing() {
             self.save_edit(ctx);
             return;
@@ -1390,11 +1405,25 @@ impl App {
                 chrono::Local::now().naive_local(),
             )
         };
+        if !self.draft.files.is_empty() {
+            self.import_draft(ctx, prepared, SaveTo::New);
+            return;
+        }
         let original = std::mem::replace(&mut self.draft.body, prepared);
         let section = entry_section(&self.draft.body, &self.draft.tags);
         let file_only = self.draft.body.trim().is_empty();
         let result = self.db.lock().unwrap().insert(&self.draft);
         self.draft.body = original;
+        self.saved_note(ctx, section, file_only, result);
+    }
+
+    fn saved_note(
+        &mut self,
+        ctx: &Context,
+        section: Filter,
+        file_only: bool,
+        result: anyhow::Result<i64>,
+    ) {
         match result {
             Ok(id) => {
                 let keep_scope = self.snippet_scope().is_some_and(|scope| {
@@ -1677,23 +1706,19 @@ impl App {
                         self.select_filter(Filter::Notes);
                     }
                 }
+                Action::Capture(Ok(draft)) if !draft.files.is_empty() => {
+                    self.start_import(ctx, SaveTo::New, imports::Source::Capture, draft);
+                    if self.importing() {
+                        return;
+                    }
+                }
                 Action::Capture(data) => {
                     let result = data.and_then(|draft| {
                         self.db.lock().unwrap().insert(&draft).map_err(|_| {
                             "Не удалось сохранить запись. Проверьте место на диске.".to_owned()
                         })
                     });
-                    let message = match result {
-                        Ok(_) => {
-                            self.changed();
-                            "Сохранено в Stash".to_owned()
-                        }
-                        Err(e) => e,
-                    };
-                    if let Some(shell) = &self.shell {
-                        shell.notify(&message, false);
-                    }
-                    self.say(&message);
+                    self.capture_result(result);
                 }
                 Action::Registered(active) => self.registered(active),
                 Action::Rebound(result) => self.finish_rebind(result),
@@ -1880,7 +1905,10 @@ impl App {
     }
 
     pub fn moving(&self) -> bool {
-        self.move_job.is_some() || self.settings.export.running() || self.backups.restoring()
+        self.importing()
+            || self.move_job.is_some()
+            || self.settings.export.running()
+            || self.backups.restoring()
     }
 
     pub fn start_move(&mut self) {
@@ -1966,7 +1994,8 @@ impl App {
     }
 
     pub(crate) fn modal_open(&self) -> bool {
-        self.viewer.is_some()
+        self.importing()
+            || self.viewer.is_some()
             || self.commands.is_some()
             || self.history.is_some()
             || self.file_browser.dialog.is_some()
@@ -2160,6 +2189,10 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
+        if self.importing() {
+            self.poll_import(ctx);
+            return;
+        }
         if self.moving() {
             // Keep the modal responsive without blocking on the worker. Tray actions,
             // including captures, stay queued until we know which store is active.
@@ -2199,6 +2232,11 @@ impl eframe::App for App {
         self.poll_ocr();
         #[cfg(windows)]
         self.shell_events(ctx);
+        #[cfg(windows)]
+        if self.importing() {
+            self.poll_import(ctx);
+            return;
+        }
         if self.next_reminder.is_some() {
             self.poll_reminders(ctx, chrono::Local::now().naive_local());
         }
@@ -2220,7 +2258,14 @@ impl eframe::App for App {
             self.attach(files);
         }
         self.keyboard(ctx);
+        if self.importing() {
+            self.poll_import(ctx);
+            return;
+        }
         ui::render(self, ctx);
+        if self.importing() {
+            return;
+        }
         self.autosave(ctx, Instant::now());
         ui::settings_window(self, ctx);
         #[cfg(windows)]
@@ -2267,6 +2312,11 @@ impl eframe::App for App {
         ) {
             self.changed();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if self.importing() {
+            #[cfg(windows)]
+            crate::desktop::editor_window(0);
+            return;
         }
         #[cfg(windows)]
         crate::file_export::retire_copies(|file| self.draft_paths().any(|path| path == file));

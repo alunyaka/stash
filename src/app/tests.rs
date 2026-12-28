@@ -38,6 +38,15 @@ impl Session {
         })
     }
 
+    fn finish_import(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.app.importing() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+            self.frame(RawInput::default());
+        }
+    }
+
     fn event(&mut self, event: Event) -> FullOutput {
         self.frame(RawInput {
             events: vec![event],
@@ -92,15 +101,121 @@ fn failed_attachment_save_can_be_retried_without_losing_text() {
     });
     s.event(Event::Text("Описание".into()));
     s.key(CTRL, Key::Enter);
+    s.finish_import();
     assert!(s.app.page == Page::Compose && !s.app.errors.is_empty());
     assert!(s.app.rows.is_empty());
     assert_eq!(s.app.draft.body, "Описание");
     assert_eq!(s.app.draft.files.len(), 1);
     std::fs::write(path, "timeout").unwrap();
     s.key(CTRL, Key::Enter);
+    s.finish_import();
     assert_eq!(s.app.rows[0].files.len(), 1);
     assert!(s.app.errors.is_empty());
     assert!(!s.app.has_draft());
+}
+
+#[test]
+fn pending_import_blocks_move_duplicate_save_and_close_and_can_be_cancelled() {
+    let mut s = Session::new();
+    s.key(CTRL, Key::N);
+    s.app.draft.body = "завтра в 10:00 звонок".into();
+    s.app.draft.files = vec![Incoming::Png(vec![9, 8, 7])];
+    s.app.save(&s.ctx);
+    assert!(s.app.moving() && s.app.modal_open());
+    s.app.save(&s.ctx);
+    let dest = tempfile::tempdir().unwrap();
+    s.app.settings.destination = Some(dest.path().to_owned());
+    s.app.start_move();
+    assert!(s.app.move_job.is_none());
+    assert!(s
+        .app
+        .db
+        .try_lock()
+        .unwrap()
+        .search("", false, 1)
+        .unwrap()
+        .is_empty());
+    let mut raw = RawInput::default();
+    raw.viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    raw.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let out = s.frame(raw);
+    assert!(out.viewport_output[&ViewportId::ROOT]
+        .commands
+        .contains(&ViewportCommand::CancelClose));
+    s.finish_import();
+    assert!(!s.app.moving() && !s.app.modal_open());
+    assert_eq!(s.app.draft.body, "завтра в 10:00 звонок");
+    assert!(matches!(&s.app.draft.files[..], [Incoming::Png(bytes)] if bytes==&[9,8,7]));
+    assert!(s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .search("", false, 1)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        s.dir.path().join("attachments").read_dir().unwrap().count(),
+        0
+    );
+    s.app.save(&s.ctx);
+    s.finish_import();
+    assert_eq!(s.app.catalog.count, 1);
+    assert_eq!(s.app.catalog.files, 1);
+}
+
+#[test]
+fn failed_publish_keeps_both_the_original_text_and_the_screenshot_in_the_editor() {
+    let mut s = Session::new();
+    s.app.draft.body = "Исходная".into();
+    s.app.save(&s.ctx);
+    let id = s.app.rows[0].id;
+    s.key(CTRL, Key::E);
+    s.app.active_draft().body = "завтра в 18:00 встреча".into();
+    s.app.active_draft().files.push(Incoming::Png(vec![4, 5]));
+    s.app.save(&s.ctx);
+    assert!(s.app.importing());
+    s.app
+        .db
+        .try_lock()
+        .unwrap()
+        .append_quick(
+            id,
+            &Draft {
+                body: "Дополнение".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.finish_import();
+    assert!(s.app.editing());
+    assert_eq!(s.app.active_draft().body, "завтра в 18:00 встреча");
+    assert!(matches!(&s.app.active_draft().files[..], [Incoming::Png(bytes)] if bytes==&[4,5]));
+    let entry = s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .search("", false, 1)
+        .unwrap()
+        .remove(0);
+    assert_eq!(entry.body, "Исходная\nДополнение");
+    assert!(entry.files.is_empty());
+    assert!(s.app.errors.iter().any(|e| e.contains("изменилась")));
+    assert_eq!(
+        s.dir.path().join("attachments").read_dir().unwrap().count(),
+        0
+    );
 }
 
 #[test]
@@ -244,6 +359,7 @@ fn background_move_updates_rows_and_preserves_search_selection_and_draft() {
         ..Default::default()
     };
     s.app.save(&s.ctx);
+    s.finish_import();
     let id = s.app.rows[0].id;
     s.app.query = "фай".into();
     s.app.draft = Draft {
@@ -269,6 +385,7 @@ fn background_move_updates_rows_and_preserves_search_selection_and_draft() {
     assert!(s.app.rows[0].files[0].path.starts_with(dest.path()));
     assert_eq!(s.app.draft.body, "Черновик");
     s.app.save(&s.ctx);
+    s.finish_import();
     assert_eq!(s.app.catalog.count, 2);
     assert!(s.app.rows[0].files[0].path.is_file());
     assert!(s.app.errors.is_empty());
@@ -285,6 +402,7 @@ fn edit_updates_selected_entry_with_files_and_preserves_new_note_draft() {
         ..Default::default()
     };
     s.app.save(&s.ctx);
+    s.finish_import();
     let id = s.app.rows[0].id;
     std::fs::remove_file(original).unwrap();
     s.key(CTRL, Key::N);
@@ -304,6 +422,7 @@ fn edit_updates_selected_entry_with_files_and_preserves_new_note_draft() {
     edit.tags = "#работа, rust".into();
     s.app.attach(vec![Incoming::Png(vec![3, 4])]);
     s.key(CTRL, Key::Enter);
+    s.finish_import();
 
     assert!(!s.app.editing(), "{:?}", s.app.errors);
     assert!(s.app.page == Page::Detail);

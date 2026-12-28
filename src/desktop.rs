@@ -50,6 +50,10 @@ pub fn init(main_hwnd: isize) {
     MAIN.set(main_hwnd);
 }
 
+pub fn main_handle() -> isize {
+    MAIN.get()
+}
+
 pub fn hwnd(cc: &eframe::CreationContext<'_>) -> isize {
     match cc.window_handle().map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),

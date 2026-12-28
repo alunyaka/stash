@@ -2,13 +2,14 @@
 mod destination;
 use super::*;
 use crate::{
-    app::parse_tags,
-    store::{tasks, Draft, Incoming, Store},
+    app::{imports::ImportJob, parse_tags},
+    store::{tasks, Draft, Incoming, SaveTo, Store},
 };
 use std::borrow::Cow;
 
 #[derive(Default)]
 pub struct Quick {
+    import: Option<ImportJob>,
     visible: bool,
     activate: bool,
     as_task: bool,
@@ -39,14 +40,14 @@ impl QuickDraft {
             || !self.tags.is_empty()
     }
 
-    fn save(&mut self, db: &mut Store, as_task: bool, target: Option<i64>) -> bool {
+    fn prepare(&mut self, as_task: bool) -> Option<Draft> {
         let now = chrono::Local::now().naive_local();
         let tags = parse_tags(&self.tags);
         let body = if as_task {
             let source = task_markdown(self.draft.body.trim_start());
             if stash::snippets::language(&source, &tags).is_some() {
                 self.error = Some("Для задачи уберите тег #snippets или его вложенный тег.".into());
-                return false;
+                return None;
             }
             let body = task_input::prepare(&source, None, false, now);
             if tasks::parse(0, &body, &[])
@@ -54,7 +55,7 @@ impl QuickDraft {
                 .is_none_or(|t| t.title.is_empty())
             {
                 self.error = Some("Введите название задачи".into());
-                return false;
+                return None;
             }
             body
         } else if stash::snippets::language(&self.draft.body, &tags).is_some() {
@@ -62,24 +63,13 @@ impl QuickDraft {
         } else {
             task_input::prepare(&self.draft.body, None, !self.task_disabled, now)
         };
-        let saved = Draft {
+        Some(Draft {
             body,
             snippet_title: self.draft.snippet_title.clone(),
             tags,
             starred: self.draft.starred,
             files: std::mem::take(&mut self.draft.files),
-        };
-        let result = match target {
-            Some(id) => db.append_quick(id, &saved),
-            None => db.insert(&saved).map(|_| ()),
-        };
-        if let Err(err) = result {
-            self.draft.files = saved.files;
-            self.error = Some(format!("{err:#}"));
-            return false;
-        }
-        *self = Self::default();
-        true
+        })
     }
 }
 
@@ -97,8 +87,18 @@ impl Quick {
         self.note.draft.files.iter().chain(&self.task.draft.files)
     }
 
+    pub(crate) fn importing(&self) -> bool {
+        self.import.is_some()
+    }
+
+    pub(crate) fn import_progress(&self, ctx: &Context) {
+        if let Some(job) = &self.import {
+            job.progress(ctx);
+        }
+    }
+
     pub fn has_draft(&self) -> bool {
-        self.note.has_draft() || self.task.has_draft()
+        self.importing() || self.note.has_draft() || self.task.has_draft()
     }
 
     fn current(&mut self) -> &mut QuickDraft {
@@ -146,7 +146,7 @@ impl Quick {
     }
 
     pub fn dismiss(&mut self, ctx: &Context) {
-        if !self.visible {
+        if !self.visible || self.importing() {
             return;
         }
         self.current().confirm_clear = false;
@@ -158,6 +158,9 @@ impl Quick {
     }
 
     fn save(&mut self, db: &mut Store, ctx: &Context) -> bool {
+        if self.importing() {
+            return false;
+        }
         let as_task = self.as_task;
         let target =
             if !as_task && note_syntax::snippet(&self.note.draft.body, &self.note.tags).is_none() {
@@ -171,10 +174,46 @@ impl Quick {
             );
             return false;
         }
-        if !self.current().save(db, as_task, target) {
+        let Some(saved) = self.current().prepare(as_task) else {
+            return false;
+        };
+        if !saved.files.is_empty() {
+            let destination = target.map_or(SaveTo::New, SaveTo::Append);
+            match ImportJob::start(db, ctx, destination, saved) {
+                Ok(job) => self.import = Some(job),
+                Err((files, err)) => {
+                    self.current().draft.files = files;
+                    self.current().error = Some(format!("{err:#}"));
+                }
+            }
             return false;
         }
-        if target.is_some() {
+        let result = match target {
+            Some(id) => db.append_quick(id, &saved),
+            None => db.insert(&saved).map(|_| ()),
+        };
+        self.saved(ctx, target.is_some(), result)
+    }
+
+    fn poll_import(&mut self, db: &mut Store, ctx: &Context) -> bool {
+        let Some(result) = self.import.as_ref().and_then(|job| job.poll(db, None)) else {
+            return false;
+        };
+        let job = self.import.take().unwrap();
+        let appended = matches!(job.destination, SaveTo::Append(_));
+        if result.is_err() {
+            self.current().draft.files = job.files();
+        }
+        self.saved(ctx, appended, result.map(|_| ()))
+    }
+
+    fn saved(&mut self, ctx: &Context, appended: bool, result: anyhow::Result<()>) -> bool {
+        if let Err(err) = result {
+            self.current().error = Some(format!("{err:#}"));
+            return false;
+        }
+        *self.current() = QuickDraft::default();
+        if appended {
             self.destination.remember();
         }
         self.dismiss(ctx);
@@ -183,6 +222,12 @@ impl Quick {
     }
 
     fn draw(&mut self, ctx: &Context, db: &mut Store, tags: &[(String, usize)]) -> bool {
+        if self.importing() {
+            #[cfg(windows)]
+            let _ = crate::desktop::take_quick_paste();
+            self.import_progress(ctx);
+            return self.poll_import(db, ctx);
+        }
         let [body_id, tags_id] = self.fields();
         let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let close_picker = escape && ctx.memory(|m| m.any_popup_open());
@@ -538,6 +583,58 @@ pub fn quick_window(
 mod tests {
     use super::*;
 
+    fn save_with_files(quick: &mut Quick, store: &mut Store, ctx: &Context) -> bool {
+        assert!(!quick.save(store, ctx));
+        assert!(quick.importing() && quick.has_draft());
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let mut saved = false;
+        while quick.importing() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            saved = quick.poll_import(store, ctx);
+        }
+        saved
+    }
+
+    #[test]
+    fn quick_save_with_files_finishes_once_from_the_main_event_loop() {
+        use eframe::App as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        let mut app = crate::app::App::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            db,
+            stash::location::Location::new(tmp.path()).unwrap(),
+        );
+        app.quick.open_task();
+        app.quick.task.draft = Draft {
+            body: "Проверить".into(),
+            files: vec![Incoming::Png(vec![7])],
+            ..Default::default()
+        };
+        assert!(!app.quick.save(&mut app.db.lock().unwrap(), &ctx));
+        assert!(app.moving());
+        app.quick.dismiss(&ctx);
+        assert!(app.quick.visible);
+        assert!(!app.quick.save(&mut app.db.lock().unwrap(), &ctx));
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while app.quick.importing() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                app.update(ctx, &mut eframe::Frame::_new_kittest())
+            });
+        }
+        assert!(!app.quick.visible && !app.quick.has_draft());
+        assert_eq!(app.catalog.count, 1);
+        assert_eq!(app.catalog.files, 1);
+        assert_eq!(
+            app.db.lock().unwrap().tasks().unwrap()[0].title,
+            "Проверить"
+        );
+    }
+
     #[test]
     fn quick_task_keeps_the_original_draft_on_error_then_retries() {
         let tmp = tempfile::tempdir().unwrap();
@@ -559,7 +656,7 @@ mod tests {
             },
             ..Default::default()
         };
-        assert!(!quick.save(&mut store, &ctx));
+        assert!(!save_with_files(&mut quick, &mut store, &ctx));
         assert!(quick.visible && quick.note.draft.starred && quick.note.error.is_some());
         assert_eq!(quick.note.draft.body, text);
         assert_eq!(quick.note.tags, "#тест");
@@ -567,7 +664,7 @@ mod tests {
         assert!(store.search("", false, 1).unwrap().is_empty());
 
         std::fs::write(&path, "ok").unwrap();
-        assert!(quick.save(&mut store, &ctx));
+        assert!(save_with_files(&mut quick, &mut store, &ctx));
         let entries = store.search("#тест", true, 1).unwrap();
         let entry = &entries[0];
         assert_eq!(entry.files.len(), 1);
@@ -741,7 +838,7 @@ mod tests {
         quick.open();
         assert_eq!(quick.current().tags, "#заметка");
         assert_eq!(quick.current().draft.body, "черновик заметки");
-        assert!(quick.save(&mut store, &ctx));
+        assert!(save_with_files(&mut quick, &mut store, &ctx));
         assert_eq!(
             store.search("#заметка", false, 1).unwrap()[0].files.len(),
             1

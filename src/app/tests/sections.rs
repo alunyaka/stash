@@ -141,6 +141,7 @@ fn main_editor_routes_plain_attachments_and_tasks_to_their_sections() {
     s.key(CTRL, Key::N);
     s.app.draft.files.push(Incoming::Png(vec![1, 2, 3]));
     s.key(CTRL, Key::Enter);
+    s.finish_import();
     assert!(s.app.page == Page::Files);
     assert_eq!(s.app.catalog.notes, 0);
     assert_eq!(s.app.catalog.files, 1);
