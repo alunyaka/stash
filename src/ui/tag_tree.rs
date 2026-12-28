@@ -191,6 +191,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
         tag = language.or(tag);
     }
     list::library_links(app, ui, false);
+    search::pinned(app, ui, colors);
     ui.add_space(8.);
     // Unfold immediately for drops, including fast drags released on this frame.
     // Leave the user's choice intact when the operation ends.

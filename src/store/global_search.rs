@@ -1,5 +1,6 @@
 //! Search the active library without holding the UI's SQLite connection or
 //! retaining note bodies. Attachments are scanned *after* releasing SQLite.
+mod collections;
 mod query;
 use super::{
     file_format, is_image,
@@ -8,6 +9,8 @@ use super::{
 };
 use anyhow::Result;
 use chrono::{DateTime, Local, NaiveDateTime};
+pub(super) use collections::init;
+pub use collections::{Collection, SavedSearches, NAME_LIMIT};
 use query::Query;
 pub use query::QUERY_LIMIT;
 use rusqlite::{Connection, OpenFlags};

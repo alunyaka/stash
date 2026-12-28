@@ -2,7 +2,7 @@ use super::*;
 use crate::store::{Draft, Incoming, ShelfAction};
 use std::fs;
 
-fn search(store: &Store, q: &str) -> Result<Vec<Hit>> {
+pub(super) fn search(store: &Store, q: &str) -> Result<Vec<Hit>> {
     let mut result = Vec::new();
     run(
         store.root(),

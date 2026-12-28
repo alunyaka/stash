@@ -1,10 +1,12 @@
 //! A full-library search is independent of each section's local filter and of
 //! the quick picker. Only the worker opens files or executes a search query.
+mod collections;
 use super::*;
 use crate::store::{
     global_search::{self, Hit, Update, QUERY_LIMIT},
     links::{Links, Target},
 };
+pub(super) use collections::pinned;
 use std::{
     path::PathBuf,
     sync::{
@@ -254,9 +256,19 @@ pub(crate) struct LibrarySearch {
     results: Results,
     error: Option<String>,
     help: bool,
+    collections: collections::Panel,
 }
 
 impl LibrarySearch {
+    pub(crate) fn dismiss_panel(&mut self) -> bool {
+        if self.collections.opened {
+            self.collections.close();
+            true
+        } else {
+            std::mem::take(&mut self.help)
+        }
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.job = None;
         self.results = Results::default();
@@ -290,6 +302,8 @@ impl App {
             return;
         }
         self.end_selection();
+        self.library_search.collections.close();
+        self.library_search.help = false;
         self.library_search.query = query;
         self.library_search.invalidate();
         self.navigate(Page::Search);
@@ -327,6 +341,7 @@ fn field(search: &mut LibrarySearch, ui: &mut Ui, focus: &mut bool) -> Keys {
             {
                 search.help = !search.help;
             }
+            search.collections.header(ui, &search.query);
         });
     });
     ui.add_space(8.);
@@ -345,6 +360,7 @@ fn field(search: &mut LibrarySearch, ui: &mut Ui, focus: &mut bool) -> Keys {
             input.request_focus();
         }
         if input.changed() {
+            search.collections.close();
             search.invalidate();
             if let Some(due) = &mut search.due {
                 *due += Duration::from_millis(180);
@@ -353,6 +369,7 @@ fn field(search: &mut LibrarySearch, ui: &mut Ui, focus: &mut bool) -> Keys {
         if !search.query.is_empty() && tool(ui, icon::X, "Очистить запрос", c.muted).clicked()
         {
             search.query.clear();
+            search.collections.close();
             search.invalidate();
             input.request_focus();
         }
@@ -408,8 +425,22 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     let c = palette(ui.ctx());
     let keys = field(search, ui, &mut app.focus);
     ui.add_space(8.);
-    if search.query.trim().is_empty() {
-        suggestions(ui, search, &mut app.focus);
+    if search.collections.opened || search.query.trim().is_empty() {
+        search.poll(ui.ctx());
+        ScrollArea::vertical()
+            .id_salt("library-collections")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if !search.collections.opened {
+                    suggestions(ui, search, &mut app.focus);
+                }
+                if let Some(query) = search.collections.show(ui, &app.db) {
+                    search.query = query;
+                    search.invalidate();
+                    app.focus = true;
+                    ui.ctx().request_repaint();
+                }
+            });
         return;
     }
     if let Some(due) = search.due {
@@ -449,7 +480,14 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
             results.unreadable
         )));
     }
-    if let Some((target, line)) = results.list(ui, &app.links, keys) {
+    let entered = keys.enter;
+    let selected = results.list(ui, &app.links, keys);
+    if entered || selected.is_some() {
+        if let Err(e) = search.collections.remember(&app.db, &search.query) {
+            app.error(e);
+        }
+    }
+    if let Some((target, line)) = selected {
         app.open_target(target);
         if let Some(n) = line {
             app.file_browser.jump_to_line(n);

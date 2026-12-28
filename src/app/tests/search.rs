@@ -55,3 +55,62 @@ fn global_search_jumps_to_the_matching_file_line_past_the_preview() {
     s.key(Modifiers::NONE, Key::Enter);
     wait_for_file_text(&mut s, "WARN неисправность");
 }
+
+#[test]
+fn save_a_pinned_collection_and_rerun_it_from_the_sidebar() {
+    let mut s = Session::new();
+    resize_main_window(&mut s, 970., 660.);
+    s.key(CTRL | Modifiers::SHIFT, Key::F);
+    s.event(Event::Text("type:note важное".into()));
+    assert!(s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .saved_searches()
+        .unwrap()
+        .recent
+        .is_empty());
+    click_label(&mut s, "Сохранить");
+    s.frame(RawInput::default());
+    assert!(s
+        .ctx
+        .memory(|m| m.has_focus(egui::Id::new("collection-name"))));
+    s.event(Event::Text("Моя работа".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    let data = s.app.db.lock().unwrap().saved_searches().unwrap();
+    assert_eq!(data.collections[0].name, "Моя работа");
+    assert!(data.collections[0].pinned);
+    assert_eq!(data.collections[0].query, "type:note важное");
+    s.app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: "Событие очень важное".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    s.app.changed();
+    s.app.open_notes();
+    s.frame(RawInput::default());
+    click_label(&mut s, "Моя работа");
+    assert!(s.app.page == Page::Search);
+    wait_for_search(&mut s, "Событие очень важное");
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.page == Page::Detail);
+    let data = s.app.db.lock().unwrap().saved_searches().unwrap();
+    assert_eq!(data.recent, ["type:note важное"]);
+    s.key(CTRL | Modifiers::SHIFT, Key::F);
+    click_label(&mut s, "Подборки");
+    click_label(&mut s, "Очистить историю");
+    assert!(s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .saved_searches()
+        .unwrap()
+        .recent
+        .is_empty());
+}

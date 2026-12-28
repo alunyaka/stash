@@ -1361,6 +1361,8 @@ impl App {
             self.edit_tags = false;
         } else if self.selection.is_some() {
             self.end_selection();
+        } else if self.page == Page::Search && self.library_search.dismiss_panel() {
+            self.focus = true;
         } else if self.page == Page::Tag {
             self.select_filter(Filter::Notes);
         } else if self.page == Page::Files && self.file_browser.preview.is_some() {

@@ -221,6 +221,7 @@ impl Store {
         )?;
         links::init(&db)?;
         versions::init(&db)?;
+        global_search::init(&db)?;
         register_sections(&db)?;
         shelves::init(&db)?;
         recognition::init(&db)?;
@@ -253,6 +254,7 @@ impl Store {
         note_syntax::upgrade_titles(&mut db)?;
         links::init(&db)?;
         versions::init(&db)?;
+        global_search::init(&db)?;
         tag_index::upgrade(&mut db).context("Не удалось обновить индекс тегов")?;
         register_sections(&db)?;
         shelves::init(&db)?;
