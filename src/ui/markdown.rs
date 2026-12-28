@@ -7,19 +7,11 @@ pub(super) mod syntax;
 mod table;
 use super::{fonts, palette, Palette};
 use eframe::egui::{text::LayoutJob, *};
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Tag, TagEnd};
 use stash::store::tasks::Task;
 use std::{borrow::Cow, ops::Range, sync::Arc};
 
-fn parse(body: &str) -> Parser<'_> {
-    Parser::new_ext(
-        body,
-        Options::ENABLE_TASKLISTS
-            | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_WIKILINKS
-            | Options::ENABLE_TABLES,
-    )
-}
+use stash::markup::parse;
 
 // Keep the preview bounded. Omit only metadata attached to real list
 // markers, never similar text in a code sample or an ordinary paragraph.

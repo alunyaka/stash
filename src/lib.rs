@@ -1,5 +1,6 @@
 pub mod hotkeys;
 pub mod location;
+pub mod markup;
 pub mod natural;
 pub mod recurrence;
 pub mod snippets;

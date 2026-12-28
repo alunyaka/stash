@@ -56,12 +56,38 @@ pub(super) struct Matches {
     catalog: Arc<Links>,
     indices: Vec<usize>,
     alias: String,
+    headings: Vec<String>,
 }
 
 impl Matches {
     pub fn new(ctx: &Context, part: &Fragment<'_>) -> Option<Self> {
         let catalog = links::catalog(ctx);
         let items = catalog.items();
+        let mut headings = Vec::new();
+        if let Some((prefix, section)) = part.query.rsplit_once('#') {
+            if let Some(item) = catalog.resolve(prefix) {
+                let needle = section.trim().to_lowercase();
+                let mut unique = std::collections::HashSet::new();
+                headings = catalog
+                    .headings(item.target)
+                    .iter()
+                    .filter(|h| {
+                        let name = h.trim().to_lowercase();
+                        name.contains(&needle) && unique.insert(name)
+                    })
+                    .cloned()
+                    .collect();
+                if !headings.is_empty() {
+                    let index = items.iter().position(|i| i.target == item.target)?;
+                    return Some(Self {
+                        indices: vec![index; headings.len()],
+                        headings,
+                        catalog,
+                        alias: part.alias.to_owned(),
+                    });
+                }
+            }
+        }
         let indices: Vec<_> = if part.query.is_empty() {
             // Show one example of each available type immediately, even
             // when the first few hundred records are all notes.
@@ -111,6 +137,7 @@ impl Matches {
             catalog,
             indices,
             alias: part.alias.to_owned(),
+            headings,
         })
     }
 
@@ -120,7 +147,12 @@ impl Matches {
 
     pub fn replacement(&self, index: usize) -> String {
         let item = &self.catalog.items()[self.indices[index]];
-        format!("[[{}{}]]", item.label, self.alias)
+        let suffix = self
+            .headings
+            .get(index)
+            .map(|s| format!("#{}", s.trim()))
+            .unwrap_or_default();
+        format!("[[{}{}{}]]", item.label, suffix, self.alias)
     }
 
     pub fn draw(&self, ui: &Ui, row: Rect, index: usize, selected: bool, colors: Palette) {
@@ -143,7 +175,13 @@ impl Matches {
         line.min.x += 34.;
         line.max.x -= 8.;
         line.max.y = row.center().y + 3.;
-        list::line(p, line, &item.title, FontId::proportional(14.5), title);
+        list::line(
+            p,
+            line,
+            self.headings.get(index).unwrap_or(&item.title),
+            FontId::proportional(14.5),
+            title,
+        );
         // Keep the disambiguator visible even for two identically named
         // attachments in the same note.
         let mut detail = item
@@ -152,7 +190,9 @@ impl Matches {
             .and_then(|s| s.strip_prefix(" · "))
             .unwrap_or(kind)
             .to_owned();
-        if !item.context.is_empty() {
+        if !self.headings.is_empty() {
+            detail = format!("Заголовок · {}", item.label);
+        } else if !item.context.is_empty() {
             detail.push_str(" · ");
             detail.push_str(&item.context);
         }
@@ -174,7 +214,7 @@ mod tests {
         let mut store = Store::open(dir.path()).unwrap();
         for draft in [
             Draft {
-                body: "# План проекта".into(),
+                body: "# План проекта\n## **Итоги**\n## Риски".into(),
                 ..Draft::default()
             },
             Draft {
@@ -197,6 +237,16 @@ mod tests {
         let ctx = Context::default();
         links::install(&ctx, Arc::new(store.links().unwrap()));
         ctx
+    }
+
+    #[test]
+    fn heading_completions_keep_alias() {
+        let ctx = context();
+        let text = "[[план проекта#ито|туда]]";
+        let part = active(text, "[[план проекта#ито".chars().count(), Source::Body).unwrap();
+        let choices = Matches::new(&ctx, &part).unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices.replacement(0), "[[План проекта#Итоги|туда]]");
     }
 
     #[test]

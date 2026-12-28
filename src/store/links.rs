@@ -50,6 +50,7 @@ pub struct Links {
     reserved: HashSet<String>,
     excerpts: HashMap<(Target, String), String>,
     previews: HashMap<Target, String>,
+    headings: HashMap<Target, Vec<String>>,
     sentences: HashMap<(Target, Target), String>,
     from: HashMap<Target, Vec<Target>>,
     to: HashMap<Target, Vec<Target>>,
@@ -126,6 +127,9 @@ impl Links {
         self.sentences.get(&(source, dest)).map(String::as_str)
     }
 
+    pub fn headings(&self, t: Target) -> &[String] {
+        self.headings.get(&t).map_or(&[], Vec::as_slice)
+    }
     pub fn preview(&self, t: Target) -> Option<&str> {
         self.previews.get(&t).map(String::as_str)
     }
@@ -347,6 +351,18 @@ impl Links {
             let note = tasks::is_note(body).then_some(Target::Note(id));
             if let Some(t) = note {
                 self.add(t, heading(body), context);
+                if body.contains(['#', '-', '=']) {
+                    let titles = crate::markup::outline(body)
+                        .into_iter()
+                        .map(|section| section.title)
+                        .filter(|s| {
+                            !s.trim().is_empty() && !s.contains(['[', ']', '|', '\n', '\r'])
+                        })
+                        .collect::<Vec<_>>();
+                    if !titles.is_empty() {
+                        self.headings.insert(t, titles);
+                    }
+                }
                 self.previews
                     .insert(t, body.trim_start().chars().take(360).collect());
             }
@@ -478,11 +494,19 @@ impl Links {
         let mut edges = HashSet::new();
         for (source, label) in refs {
             let name = &key(label);
-            let Some(dest) = self.resolve(label).map(|item| item.target) else {
+            let destination = self
+                .destination(label)
+                .map(|(item, anchor)| (item.target, anchor));
+            let bad_heading=destination.as_ref().is_some_and(|(dest,a)|{
+                matches!(a, Anchor::Heading(h) if !self.headings(*dest).iter().any(|s|key(s)==key(h)))
+            });
+            if destination.is_none() || bad_heading {
                 let list = self.missing.entry(*source).or_default();
                 if !list.contains(label) {
                     list.push(label.clone());
                 }
+            }
+            let Some((dest, _)) = destination else {
                 continue;
             };
             if *source == dest {

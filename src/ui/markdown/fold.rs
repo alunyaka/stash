@@ -6,58 +6,11 @@ use stash::store::links::Target;
 #[derive(Default)]
 struct Outline;
 
-struct Section {
-    title: String,
-    level: HeadingLevel,
-    heading: Range<usize>,
-    end: usize,
-}
+use stash::markup::Section;
 
 impl cache::ComputerMut<&str, Arc<[Section]>> for Outline {
     fn compute(&mut self, body: &str) -> Arc<[Section]> {
-        let mut sections: Vec<Section> = Vec::new();
-        let mut stack: Vec<usize> = Vec::new();
-        let mut depth = 0usize;
-        let mut in_title = false;
-        for (event, span) in parse(body).into_offset_iter() {
-            match event {
-                Event::Start(Tag::List(_) | Tag::BlockQuote(_)) => depth += 1,
-                Event::End(TagEnd::List(_) | TagEnd::BlockQuote(_)) => depth -= 1,
-                Event::Start(Tag::Heading { level, .. }) if depth == 0 => {
-                    while let Some(&index) = stack.last() {
-                        if sections[index].level < level {
-                            break;
-                        }
-                        sections[index].end = span.start;
-                        stack.pop();
-                    }
-                    stack.push(sections.len());
-                    sections.push(Section {
-                        title: String::new(),
-                        level,
-                        heading: span,
-                        end: body.len(),
-                    });
-                    in_title = true;
-                }
-                Event::End(TagEnd::Heading(_)) => in_title = false,
-                _ if in_title => {
-                    let title = &mut sections.last_mut().unwrap().title;
-                    match event {
-                        Event::Text(s) if s.contains("==") && body[span.clone()] == *s => {
-                            mark::split(body, span, |r, _| title.push_str(&body[r]));
-                        }
-                        Event::Text(s) | Event::Code(s) | Event::InlineHtml(s) => {
-                            title.push_str(&s)
-                        }
-                        Event::SoftBreak | Event::HardBreak => title.push(' '),
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        }
-        sections.into()
+        stash::markup::outline(body).into()
     }
 }
 
