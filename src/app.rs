@@ -2313,8 +2313,8 @@ impl eframe::App for App {
             self.changed();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+        #[cfg(windows)]
         if self.importing() {
-            #[cfg(windows)]
             crate::desktop::editor_window(0);
             return;
         }
