@@ -1,4 +1,5 @@
 //! In-place tag and wikilink completion shared by the library and quick editor.
+mod lists;
 mod wiki;
 use super::*;
 use eframe::egui::{
@@ -397,6 +398,9 @@ pub(super) fn field(
         out.response.request_focus();
         out.response.mark_changed();
         ui.ctx().request_repaint();
+        return out.response;
+    }
+    if source == Source::Body && lists::continue_list(ui.ctx(), text, &mut out) {
         return out.response;
     }
     if let Some(range) = out.cursor_range.filter(|r| r.is_empty()) {
