@@ -170,8 +170,10 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, c: Palette) {
                 ui.push_id(role, |ui| row(ui, &mut s.faces, role, choice, c));
             }
             ui.separator();
+            ui.label(bold("Сглаживание", 15.));
             ui.horizontal_wrapped(|ui| {
-                ui.label(bold("Сглаживание", 15.));
+                // Move an entire option to the next line in compact windows.
+                ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
                 for (mode, label) in [
                     #[cfg(windows)]
                     (Smoothing::ClearType, "ClearType"),
