@@ -90,6 +90,8 @@ pub struct App {
     pub(crate) db: Arc<Mutex<Store>>,
     location: Location,
     pub(crate) backups: backups::Backups,
+    #[cfg(windows)]
+    pub(crate) updates: crate::update::Updates,
     root: PathBuf,
     move_job: Option<JoinHandle<anyhow::Result<Option<String>>>>,
     pub(crate) history: Option<ui::versions::History>,
@@ -197,6 +199,8 @@ impl App {
             viewer: None,
             reader_images: ui::Thumbnails::reader(),
             backups: backups::Backups::new(&location),
+            #[cfg(windows)]
+            updates: crate::update::Updates::new(&location),
             location,
             history: None,
             settings: ui::Settings::default(),
@@ -863,6 +867,37 @@ impl App {
                 self.say("Изменения сохранены");
             }
             Err(err) => self.error(format!("Изменения не сохранены. {err:#}")),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn update_blocked(&self) -> bool {
+        self.backups.running()
+            || self.any_draft()
+            || self.edit_tags
+            || self.moving()
+            || self.applying_keys
+            || self.confirm.is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn launch_update(&mut self, ctx: &Context) {
+        if self.update_blocked() {
+            self.updates.error =
+                Some("Перед запуском новой версии сохраните все черновики.".into());
+            return;
+        }
+        if let crate::update::State::Ready(package) = &self.updates.state {
+            match package.validate() {
+                Ok(launch) => {
+                    self.updates.launch = Some(launch);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                Err(err) => {
+                    self.updates.error =
+                        Some(format!("Проверка перед запуском не пройдена. {err:#}"))
+                }
+            }
         }
     }
 
@@ -1976,9 +2011,29 @@ impl eframe::App for App {
         if let (Some(renderer), Some(gl)) = (self.cleartype.take(), gl) {
             renderer.destroy(gl);
         }
+        if let Some(launch) = self.updates.launch.take() {
+            // The new instance normally reactivates our tray window. Release
+            // that window and its global shortcuts before asking Windows to start it.
+            drop(self.shell.take());
+            if let Err(e) = launch.open() {
+                rfd::MessageDialog::new()
+                    .set_title("Stash")
+                    .set_description(format!("{e:#}"))
+                    .show();
+            }
+        }
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if self.updates.launch.is_some() {
+            if !self.update_blocked() {
+                return;
+            }
+            self.updates.launch = None;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.updates.error = Some("Сначала сохраните черновики.".into());
+        }
         self.poll_move();
         self.poll_backups(ctx);
         if self.moving() {
@@ -2002,6 +2057,15 @@ impl eframe::App for App {
             } else if self.any_draft() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.confirm = Some(Confirm::Quit);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(message) = self.updates.poll(ctx) {
+            if !self.settings.open {
+                self.say(&message);
+                if let Some(shell) = &self.shell {
+                    shell.notify(&message, false);
+                }
             }
         }
         self.poll_trash(ctx);

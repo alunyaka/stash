@@ -17,6 +17,15 @@ fn valid_path(line: &str) -> bool {
     Path::new(line).is_absolute() && !line.contains(['\0', '\n', '\r'])
 }
 
+/// Only an explicit profile setting enables network access at startup.
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
+pub enum UpdatePolicy {
+    #[default]
+    Manual,
+    Check,
+    Download(PathBuf),
+}
+
 #[derive(Debug, Clone)]
 pub struct Location {
     default_dir: PathBuf,
@@ -134,6 +143,39 @@ impl Location {
 
     pub fn save_fonts(&self, fonts: &crate::typography::Fonts) -> Result<()> {
         self.write_setting(&self.default_dir.join("fonts.txt"), &fonts.encode()?)
+    }
+
+    pub fn update_policy(&self) -> UpdatePolicy {
+        let read = || -> Option<UpdatePolicy> {
+            let path = self.default_dir.join("updates.txt");
+            let info = fs::symlink_metadata(&path).ok()?;
+            if !info.is_file() || info.len() > MAX_POINTER_BYTES as u64 {
+                return None;
+            }
+            let data = fs::read_to_string(path).ok()?;
+            let value = data.trim_end_matches(['\r', '\n']);
+            if value == "check" {
+                return Some(UpdatePolicy::Check);
+            }
+            let folder = value.strip_prefix("download ")?;
+            valid_path(folder).then(|| UpdatePolicy::Download(folder.into()))
+        };
+        read().unwrap_or_default()
+    }
+
+    pub fn save_update_policy(&self, policy: &UpdatePolicy) -> Result<()> {
+        let value = match policy {
+            UpdatePolicy::Manual => "manual".to_owned(),
+            UpdatePolicy::Check => "check".to_owned(),
+            UpdatePolicy::Download(path) => {
+                let folder = path
+                    .to_str()
+                    .filter(|s| valid_path(s) && s.len() + 12 < MAX_POINTER_BYTES)
+                    .context("Выберите локальную папку для обновлений")?;
+                format!("download {folder}")
+            }
+        };
+        self.write_setting(&self.default_dir.join("updates.txt"), &value)
     }
 
     pub fn quick_minutes(&self) -> u32 {
@@ -264,6 +306,26 @@ mod tests {
     fn populate(dir: &Path) -> Result<()> {
         fs::create_dir_all(dir.join("attachments"))?;
         fs::write(dir.join("stash.sqlite3"), b"test data")?;
+        Ok(())
+    }
+
+    #[test]
+    fn update_network_access_requires_explicit_opt_in() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let location = Location::new(home.path())?;
+        assert_eq!(location.update_policy(), UpdatePolicy::Manual);
+        for bad in ["yes", "check\npath", "download relative", "download "] {
+            fs::write(home.path().join("updates.txt"), bad)?;
+            assert_eq!(location.update_policy(), UpdatePolicy::Manual);
+        }
+        for policy in [
+            UpdatePolicy::Check,
+            UpdatePolicy::Download(home.path().join("Свежая версия")),
+            UpdatePolicy::Manual,
+        ] {
+            location.save_update_policy(&policy)?;
+            assert_eq!(location.update_policy(), policy);
+        }
         Ok(())
     }
 

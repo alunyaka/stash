@@ -1,5 +1,7 @@
 mod appearance;
 mod typefaces;
+#[cfg(windows)]
+mod updates;
 
 use super::*;
 use stash::hotkeys::{key_name, keys, MODIFIERS};
@@ -13,6 +15,8 @@ pub enum Section {
     Keys,
     Quick,
     Storage,
+    #[cfg(windows)]
+    Updates,
 }
 
 #[derive(Default)]
@@ -31,6 +35,17 @@ pub struct Settings {
 }
 
 impl Settings {
+    fn updates_visible(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.section == Section::Updates
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn previewing_fonts(&self) -> bool {
         self.open && self.section == Section::Fonts
     }
@@ -238,6 +253,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                         (Section::Keys, icon::KEYBOARD, "Клавиши"),
                         (Section::Quick, icon::NOTE_PENCIL, "Быстрая запись"),
                         (Section::Storage, icon::FOLDER, "Хранилище"),
+                        #[cfg(windows)]
+                        (Section::Updates, icon::CLOUD_ARROW_DOWN, "Обновления"),
                     ] {
                         let active = app.settings.section == section;
                         let text = if compact { name.to_owned() } else { format!("{glyph}  {name}") };
@@ -262,6 +279,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                                 for (keys,label) in [
                                     ("Ctrl + N", "Новая запись или задача"),
                                     ("Ctrl + F", "Поиск в открытом файле или разделе"),
+                                    ("Ctrl + G", "Перейти к строке открытого файла"),
                                     ("Enter / Shift + Enter", "Следующее / предыдущее совпадение в файле"),
                                     ("Ctrl + E", "Редактировать запись"),
                                     ("Ctrl + 0", "Настройки"),
@@ -276,6 +294,9 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                             });
                         });
                     });
+            } else if !confirming && app.settings.updates_visible() {
+                #[cfg(windows)]
+                updates::show(ui, app, colors);
             } else if !confirming && app.settings.section == Section::Quick {
                 quick_settings(ui, &mut app.settings.quick_minutes, colors);
             } else if !confirming && app.settings.section == Section::Appearance {
@@ -344,7 +365,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                         }
                     });
                 });
-            } else {
+            } else if !app.settings.updates_visible() {
                 ui.separator();
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 35.), Layout::right_to_left(Align::Center), |ui| {
                     if primary(ui, "Применить").clicked() {

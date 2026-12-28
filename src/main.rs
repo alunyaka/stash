@@ -12,6 +12,8 @@ mod ocr;
 #[cfg(windows)]
 mod shell;
 mod ui;
+#[cfg(any(windows, test))]
+mod update;
 
 use eframe::egui;
 use stash::location::Location;
