@@ -1,6 +1,7 @@
 //! Read-only view of one saved attachment. Each request owns its result slot,
 //! so closing the pane or switching files also discards any late reply.
 mod expressions;
+mod filter;
 mod find;
 mod lines;
 mod search;
@@ -247,6 +248,13 @@ impl Preview {
             return false;
         };
 
+        if self
+            .find
+            .as_mut()
+            .is_some_and(|find| find.filtered(ui, &mut self.lines, c))
+        {
+            return false;
+        }
         if let Some(request) = self.find.as_ref().and_then(|find| find.jump(page.start)) {
             self.load(ui.ctx(), file, request);
             ui.ctx().request_repaint();

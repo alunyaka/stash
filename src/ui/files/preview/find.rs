@@ -23,6 +23,11 @@ const COLORS: [Color32; 4] = [
 pub(super) struct Find {
     query: String,
     regex: bool,
+    filtering: bool,
+    before: usize,
+    after: usize,
+    skip: usize,
+    filter: Option<filter::Filter>,
     invalid: Option<String>,
     pinned: Vec<Pinned>,
     changed: Option<Instant>,
@@ -63,6 +68,8 @@ impl Preview {
 impl Find {
     fn reset(&mut self, ctx: &Context) {
         self.search = None;
+        self.skip = 0;
+        self.filter = None;
         self.invalid = None;
         self.ranges = None;
         self.selected = 0;
@@ -81,6 +88,35 @@ impl Find {
                 self.regex = !self.regex;
                 self.reset(ui.ctx());
                 ui.memory_mut(|m| m.request_focus(field_id()));
+            }
+            if tab_button(ui, "Фильтр", self.filtering)
+                .on_hover_text("Только найденные строки и контекст вокруг них")
+                .clicked()
+            {
+                self.filtering = !self.filtering;
+                self.reset(ui.ctx());
+            }
+            if self.filtering {
+                let before = ui
+                    .add(
+                        DragValue::new(&mut self.before)
+                            .range(0..=100)
+                            .prefix("До "),
+                    )
+                    .on_hover_text("Строк до совпадения")
+                    .changed();
+                let after = ui
+                    .add(
+                        DragValue::new(&mut self.after)
+                            .range(0..=100)
+                            .prefix("После "),
+                    )
+                    .on_hover_text("Строк после совпадения")
+                    .changed();
+                if before || after {
+                    self.reset(ui.ctx());
+                }
+                return;
             }
             if let Some(color) = COLORS
                 .iter()
@@ -158,7 +194,20 @@ impl Find {
                 return "Поиск…".into();
             }
             self.changed = None;
-            if self.regex {
+            if self.filtering {
+                match expressions::compile(&self.query, self.regex) {
+                    Ok(regex) => {
+                        self.filter = Some(filter::Filter::start(
+                            file,
+                            regex,
+                            self.before,
+                            self.after,
+                            self.skip,
+                        ))
+                    }
+                    Err(err) => self.invalid = Some(err),
+                }
+            } else if self.regex {
                 match expressions::compile(&self.query, true) {
                     Ok(regex) => self.search = Some(Search::expression(file, regex)),
                     Err(err) => self.invalid = Some(err),
@@ -166,6 +215,9 @@ impl Find {
             } else {
                 self.search = Some(Search::start(file, &self.query));
             }
+        }
+        if let Some(filter) = &mut self.filter {
+            return filter.refresh(ctx);
         }
         let Some(search) = &mut self.search else {
             return String::new();
@@ -259,6 +311,26 @@ impl Find {
         self.tools(ui, c);
         ui.add_space(3.);
         close
+    }
+
+    pub fn filtered(&mut self, ui: &mut Ui, index: &mut lines::Index, c: Palette) -> bool {
+        let Some(filter) = self.filter.as_mut() else {
+            return false;
+        };
+        match filter.show(ui, c) {
+            Some(filter::Jump::Line(n)) => {
+                self.filtering = false;
+                self.reset(ui.ctx());
+                self.reveal = false;
+                index.request = Some(n);
+            }
+            Some(filter::Jump::Previous(base)) => {
+                self.reset(ui.ctx());
+                self.skip = base;
+            }
+            None => (),
+        }
+        true
     }
 
     pub fn jump(&self, current: u64) -> Option<TextRequest> {
