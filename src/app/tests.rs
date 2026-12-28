@@ -2989,3 +2989,21 @@ fn recent_items_include_standalone_objects_opened_from_finder() {
         matches!(recent.as_slice(),[Target::Task(t,_),Target::File(f,0)] if *t==task&&*f==file)
     );
 }
+
+#[test]
+fn stars_and_undo_preserve_the_link_snapshot_across_filters() {
+    let mut s = Session::new();
+    insert_note(&mut s, "Текст", vec![]);
+    let links = s.app.links.clone();
+    s.app.star(0);
+    assert_eq!(s.app.catalog.starred, 1);
+    assert!(s.app.rows[0].starred);
+    s.app.select_filter(Filter::Starred);
+    s.app.star(0);
+    assert_eq!(s.app.catalog.starred, 0);
+    assert!(s.app.rows.is_empty());
+    s.app.undo_action();
+    assert_eq!(s.app.catalog.starred, 1);
+    assert!(s.app.rows[0].starred);
+    assert!(Arc::ptr_eq(&links, &s.app.links));
+}

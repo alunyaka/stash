@@ -3,7 +3,7 @@ use stash::store::Change;
 
 pub(super) enum Undo {
     Library(Change),
-    Star(i64, bool),
+    Star(i64, bool, bool),
     Shelf(Vec<i64>, ShelfAction),
 }
 
@@ -17,7 +17,18 @@ impl App {
         };
         let result = match command {
             Undo::Library(change) => self.db.lock().unwrap().undo_change(change),
-            Undo::Star(id, value) => self.db.lock().unwrap().set_starred(id, value),
+            Undo::Star(id, value, active) => {
+                let result = self.db.lock().unwrap().set_starred(id, value);
+                match result {
+                    Ok(()) => {
+                        self.end_selection();
+                        self.star_changed(id, value, active);
+                        self.say("Действие отменено");
+                    }
+                    Err(err) => self.error(err),
+                }
+                return;
+            }
             Undo::Shelf(ids, action) => {
                 self.db
                     .lock()

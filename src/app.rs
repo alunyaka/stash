@@ -1012,11 +1012,32 @@ impl App {
         let result = self.db.lock().unwrap().set_starred(item.id, !item.starred);
         match result {
             Ok(()) => {
-                let action = Undo::Star(item.id, item.starred);
-                self.changed();
-                self.undo = Some(action);
+                let (id, was, active) = (item.id, item.starred, !self.filter.hidden());
+                self.star_changed(id, !was, active);
+                self.undo = Some(Undo::Star(id, was, active));
             }
             Err(err) => self.error(err),
+        }
+    }
+
+    // A star never changes the note text, links, tags, OCR or reminders.
+    fn star_changed(&mut self, id: i64, value: bool, active: bool) {
+        self.commands = None;
+        self.finder.invalidate();
+        self.library_search.invalidate();
+        self.overview.reset();
+        if active {
+            self.catalog.starred = if value {
+                self.catalog.starred + 1
+            } else {
+                self.catalog.starred.saturating_sub(1)
+            };
+        }
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            row.starred = value;
+        }
+        if self.filter == Filter::Starred {
+            self.refresh();
         }
     }
 
