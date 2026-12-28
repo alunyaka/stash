@@ -223,7 +223,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                                 suggest::Body {
                                     height: text_height,
                                     font: fonts::note(ui.ctx(), 16., false),
-                                    hint: "Введите текст или вставьте скриншот, код, файлы…",
+                                    hint: "Введите текст или вставьте файлы. Нажмите / для вставки блока…",
                                     previous,
                                     auto: !editing && !app.disable_schedule,
                                 },

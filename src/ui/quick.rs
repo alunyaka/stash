@@ -366,7 +366,7 @@ impl Quick {
                                 suggest::Body {
                                     height: h,
                                     font: fonts::note(ui.ctx(), 18., false),
-                                    hint: "Текст, #тег или скриншот…",
+                                    hint: "Текст, #тег, скриншот или / для вставки блока…",
                                     previous: None,
                                     auto: !current.task_disabled,
                                 },

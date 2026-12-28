@@ -1,5 +1,6 @@
-//! In-place tag and wikilink completion shared by the library and quick editor.
+//! In-place tag, slash command and wikilink completion shared by the library and quick editor.
 mod lists;
+mod slash;
 mod wiki;
 use super::*;
 use eframe::egui::{
@@ -24,6 +25,7 @@ pub(super) enum Source {
 
 enum Choices {
     Tags(Vec<String>),
+    Commands(slash::Matches),
     Links(wiki::Matches),
 }
 
@@ -31,6 +33,7 @@ impl Choices {
     fn len(&self) -> usize {
         match self {
             Self::Tags(tags) => tags.len(),
+            Self::Commands(commands) => commands.len(),
             Self::Links(links) => links.len(),
         }
     }
@@ -38,6 +41,7 @@ impl Choices {
     fn replacement(&self, index: usize) -> Cow<'_, str> {
         match self {
             Self::Tags(tags) => Cow::Borrowed(&tags[index]),
+            Self::Commands(commands) => Cow::Owned(commands.replacement(index)),
             Self::Links(links) => Cow::Owned(links.replacement(index)),
         }
     }
@@ -151,6 +155,8 @@ impl Menu {
         let (span, choices) = if let Some(part) = wiki::active(text, cursor, source) {
             let links = wiki::Matches::new(ctx, &part)?;
             (part.span, Choices::Links(links))
+        } else if let Some((span, commands)) = slash::active(text, cursor, source) {
+            (span, Choices::Commands(commands))
         } else {
             let (span, tags) = Self::tag_choices(text, cursor, source, tags)?;
             (span, Choices::Tags(tags))
@@ -171,7 +177,7 @@ impl Menu {
 
     fn row_height(&self) -> f32 {
         match self.choices.as_ref() {
-            Choices::Tags(_) => ROW,
+            Choices::Tags(_) | Choices::Commands(_) => ROW,
             Choices::Links(_) => 42.,
         }
     }
@@ -241,9 +247,12 @@ impl Menu {
         } else {
             self.span.start + text.insert_text(chosen, self.span.start)
         };
-        let cursor = CCursor::new(position);
+        let cursor = match self.choices.as_ref() {
+            Choices::Commands(commands) => commands.cursor(self.selected, self.span.start),
+            _ => CCursorRange::one(CCursor::new(position)),
+        };
         let mut state = TextEdit::load_state(ctx, self.field).unwrap_or_default();
-        state.cursor.set_char_range(Some(CCursorRange::one(cursor)));
+        state.cursor.set_char_range(Some(cursor));
         state.store(ctx, self.field);
     }
 
@@ -265,7 +274,7 @@ impl Menu {
             .max((self.selected + 1).saturating_sub(visible))
             .min(self.choices.len() - visible);
         let width: f32 = match self.choices.as_ref() {
-            Choices::Tags(_) => 235.,
+            Choices::Tags(_) | Choices::Commands(_) => 235.,
             Choices::Links(_) => 360.,
         };
         let size = vec2(
@@ -321,6 +330,10 @@ impl Menu {
                     let tag = match self.choices.as_ref() {
                         Choices::Links(links) => {
                             links.draw(ui, row, i, selected, colors);
+                            continue;
+                        }
+                        Choices::Commands(commands) => {
+                            commands.draw(ui, row, i, selected, colors);
                             continue;
                         }
                         Choices::Tags(tags) => &tags[i],
