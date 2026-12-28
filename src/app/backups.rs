@@ -7,12 +7,14 @@ pub(crate) enum Operation {
     Inspect,
     Create,
     Verify(PathBuf),
+    Restore { source: PathBuf, parent: PathBuf },
 }
 
 enum Outcome {
     Inspected(Report),
     Created(Snapshot),
     Verified(PathBuf),
+    Restored,
 }
 
 impl Operation {
@@ -21,13 +23,18 @@ impl Operation {
             Self::Inspect => "Проверяем базу и вложения…",
             Self::Create => "Копируем базу и вложения…",
             Self::Verify(_) => "Проверяем резервную копию…",
+            Self::Restore { .. } => "Проверяем и восстанавливаем копию…",
         }
     }
 
-    fn run(self, root: &Path, directory: &Path) -> anyhow::Result<Outcome> {
+    fn run(self, root: &Path, directory: &Path, location: &Location) -> anyhow::Result<Outcome> {
         match self {
             Self::Inspect => backup::inspect(root).map(Outcome::Inspected),
             Self::Create => backup::create(root, directory, false).map(Outcome::Created),
+            Self::Restore { source, parent } => {
+                backup::restore(location, root, &source, &parent)?;
+                Ok(Outcome::Restored)
+            }
             Self::Verify(path) => {
                 backup::verify(&path)?;
                 Ok(Outcome::Verified(path))
@@ -39,6 +46,8 @@ impl Operation {
 #[derive(Default)]
 pub(crate) struct Backups {
     job: Option<JoinHandle<anyhow::Result<Outcome>>>,
+    restoring: bool,
+    pub(super) close_after_restore: bool,
     pub directory: PathBuf,
     pub snapshots: Vec<Snapshot>,
     pub selected: Option<PathBuf>,
@@ -62,6 +71,10 @@ impl Backups {
         self.job.is_some()
     }
 
+    pub fn restoring(&self) -> bool {
+        self.restoring
+    }
+
     pub fn refresh(&mut self) {
         match backup::list(&self.directory) {
             Ok(items) => {
@@ -79,6 +92,12 @@ impl App {
         if self.moving() || self.backups.running() {
             return;
         }
+        let restoring = matches!(operation, Operation::Restore { .. });
+        if restoring && self.any_draft() {
+            self.backups.error = Some("Сохраните или отмените незавершённые правки и быстрые записи перед восстановлением.".into());
+            return;
+        }
+        let location = self.location.clone();
         let root = self.root.clone();
         let directory = self.backups.directory.clone();
         self.backups.error = None;
@@ -86,9 +105,12 @@ impl App {
         self.backups.status = operation.label().into();
         match thread::Builder::new()
             .name("stash-storage".into())
-            .spawn(move || operation.run(&root, &directory))
+            .spawn(move || operation.run(&root, &directory, &location))
         {
-            Ok(job) => self.backups.job = Some(job),
+            Ok(job) => {
+                self.backups.job = Some(job);
+                self.backups.restoring = restoring;
+            }
             Err(err) => {
                 self.backups.status.clear();
                 self.backups.error = Some(format!("Операция не запущена. {err}"));
@@ -104,6 +126,7 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
+        self.backups.restoring = false;
         let job = self.backups.job.take().unwrap();
         let result = job
             .join()
@@ -116,6 +139,12 @@ impl App {
                 self.backups.status =
                     format!("Резервная копия создана. {}", snapshot.path.display());
                 self.backups.selected = Some(snapshot.path);
+            }
+            Ok(Outcome::Restored) => {
+                // Storage.txt now points at the new library. Exit before the
+                // tray or the editor can accept any more work on the old one.
+                self.tray = false;
+                self.backups.close_after_restore = true;
             }
             Ok(Outcome::Verified(path)) => {
                 self.backups.status = format!(
@@ -139,6 +168,34 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
             assert!(start.elapsed() < Duration::from_secs(10));
         }
+    }
+
+    #[test]
+    fn restore_waits_for_drafts_and_exits_only_after_verified_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let profile = Location::new(&dir.path().join("library")).unwrap();
+        let mut app = App::new(&cc, Store::open_profile(&profile).unwrap(), profile.clone());
+        app.storage_operation(Operation::Create);
+        wait(&mut app, &ctx);
+        let source = app.backups.selected.clone().unwrap();
+        let operation = || Operation::Restore {
+            source: source.clone(),
+            parent: dir.path().into(),
+        };
+        app.draft.body = "Ещё работаю".into();
+        app.storage_operation(operation());
+        assert!(!app.moving());
+        assert!(app.backups.error.is_some());
+        assert_eq!(profile.resolve().unwrap(), app.root);
+        app.draft.body.clear();
+        app.storage_operation(operation());
+        assert!(app.moving());
+        wait(&mut app, &ctx);
+        assert!(app.backups.close_after_restore);
+        assert_ne!(profile.resolve().unwrap(), app.root);
+        assert!(backup::inspect(&app.root).is_ok());
     }
 
     #[test]

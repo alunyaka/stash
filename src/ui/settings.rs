@@ -32,6 +32,7 @@ pub struct Settings {
     pub preview: Option<&'static Preset>,
     pub destination: Option<PathBuf>,
     pub(crate) export: export::Export,
+    pub restore_copy: Option<(PathBuf, String)>,
     pub error: Option<String>,
 }
 
@@ -238,7 +239,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
             if moving || app.applying_keys {
                 ui.horizontal(|ui| {
                     ui.add(Spinner::new().color(colors.accent));
-                    ui.label(bold(if moving { "Переносим записи и вложения…" } else { "Применяем сочетания…" }, 17.));
+                    ui.label(bold(if app.backups.restoring() { "Проверяем и восстанавливаем копию…" } else if moving { "Переносим записи и вложения…" } else { "Применяем сочетания…" }, 17.));
                 });
                 return;
             }
@@ -359,7 +360,7 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                     });
                 });
             } else if app.settings.section == Section::Storage {
-                actions(ui, app);
+                ui.add_enabled_ui(app.settings.restore_copy.is_none(), |ui| actions(ui, app));
             } else if app.settings.section==Section::Fonts {
                 ui.separator();
                 ui.allocate_ui_with_layout(vec2(ui.available_width(),35.), Layout::right_to_left(Align::Center),|ui|{

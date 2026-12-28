@@ -140,3 +140,57 @@ fn active_wal_pages_are_included_in_a_self_contained_snapshot() -> Result<()> {
     assert_eq!(inspect(&saved.path)?.entries, 3);
     Ok(())
 }
+
+#[test]
+fn restore_switches_only_on_success_and_preserves_backup_and_original_after_move() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (profile, mut db) = fixture(dir.path())?;
+    let copies = profile.default_dir().join("backups");
+    let snapshot = create(db.root(), &copies, false)?;
+    let moved = dir.path().join("перенос");
+    fs::create_dir(&moved)?;
+    db.move_to(&profile, &moved)?;
+    db.insert(&Draft {
+        body: "После переноса".into(),
+        ..Draft::default()
+    })?;
+    let new = restore(&profile, &moved, &snapshot.path, dir.path())?;
+    assert_eq!(profile.resolve()?, new);
+    assert_ne!(new, moved);
+    assert_eq!(inspect(&moved)?.entries, 3);
+    assert!(first_file(&db)?.is_file());
+    assert_eq!(inspect(&new)?.entries, 2);
+    verify(&snapshot.path)?;
+    let mut active = Store::open_profile(&profile)?;
+    assert_eq!(active.root(), new);
+    assert_eq!(fs::read(first_file(&active)?)?, b"example");
+    active.insert(&Draft {
+        body: "Новое".into(),
+        ..Draft::default()
+    })?;
+    assert_eq!(inspect(active.root())?.entries, 3);
+    verify(&snapshot.path)?;
+    Ok(())
+}
+
+#[test]
+fn restore_rejects_bad_paths_and_a_damaged_snapshot_before_switching_profiles() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (profile, store) = fixture(dir.path())?;
+    let destination = dir.path().join("выход");
+    fs::create_dir(&destination)?;
+    let snapshot = create(store.root(), &dir.path().join("copies"), false)?;
+    for invalid in [
+        store.root(),
+        snapshot.path.as_path(),
+        store.attachments.as_path(),
+    ] {
+        assert!(restore(&profile, store.root(), &snapshot.path, invalid).is_err());
+    }
+    fs::write(first_file(&reader(&snapshot.path)?)?, "changed")?;
+    assert!(restore(&profile, store.root(), &snapshot.path, &destination).is_err());
+    assert_eq!(profile.resolve()?, store.root());
+    assert_eq!(destination.read_dir()?.count(), 0);
+    assert_eq!(inspect(store.root())?.files, 2);
+    Ok(())
+}

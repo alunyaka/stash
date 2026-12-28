@@ -1793,7 +1793,7 @@ impl App {
     }
 
     pub fn moving(&self) -> bool {
-        self.move_job.is_some() || self.settings.export.running()
+        self.move_job.is_some() || self.settings.export.running() || self.backups.restoring()
     }
 
     pub fn start_move(&mut self) {
@@ -2036,6 +2036,10 @@ impl eframe::App for App {
         }
         self.poll_move();
         self.poll_backups(ctx);
+        if self.backups.close_after_restore {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         if self.moving() {
             // Keep the modal responsive without blocking on the worker. Tray actions,
             // including captures, stay queued until we know which store is active.

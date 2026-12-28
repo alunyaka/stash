@@ -182,3 +182,63 @@ pub fn create(root: &Path, parent: &Path, automatic: bool) -> Result<Snapshot> {
     let _ = folder.keep();
     Ok(snapshot)
 }
+
+/// Populate and check a *new* directory before swapping the profile pointer.
+/// The current library and the selected backup are never opened for writing.
+/// The caller stops all writes, then exits on success to drop all old caches.
+pub fn restore(
+    location: &crate::location::Location,
+    current: &Path,
+    backup: &Path,
+    parent: &Path,
+) -> Result<PathBuf> {
+    ensure!(
+        location.resolve()? == current,
+        "Хранилище уже изменилось. Перезапустите Stash."
+    );
+    ensure!(
+        parent.is_absolute() && real_dir(parent)?,
+        "Выберите доступную папку для восстановления."
+    );
+    let destination = parent.canonicalize()?;
+    ensure!(
+        !destination.starts_with(current.canonicalize()?)
+            && !destination.starts_with(backup.canonicalize()?),
+        "Выберите папку вне действующего хранилища и резервной копии."
+    );
+    let snapshot = Snapshot::load(backup)?;
+    let source = checked(backup)?;
+    let folder = tempfile::Builder::new()
+        .prefix(&format!(
+            "Stash-restored-{}-",
+            Utc::now().format("%Y%m%d-%H%M%S")
+        ))
+        .tempdir_in(parent)?;
+    let path = folder.path();
+    fs::create_dir(path.join("attachments"))?;
+    let mut from = File::open(source.root().join("stash.sqlite3"))?;
+    let mut to = File::create_new(path.join("stash.sqlite3"))?;
+    io::copy(&mut from, &mut to)?;
+    to.sync_all()?;
+    drop(to);
+    let restored = reader(path)?;
+    check_database(&restored.db)?;
+    restored.copy_snapshot_files(source.root())?;
+    ensure!(
+        checksum(&restored)? == snapshot.checksum,
+        "Восстановленные данные не совпадают с копией."
+    );
+    drop(restored);
+    // Migrations, if needed, are applied only to the new library.
+    let reopened = Store::open_existing(path)?;
+    reopened.catalog()?;
+    reopened.search("", false, 1)?;
+    drop(reopened);
+    inspect(path)?;
+    ensure!(
+        location.resolve()? == current,
+        "Путь хранилища изменился во время восстановления."
+    );
+    location.save(path)?;
+    Ok(folder.keep())
+}

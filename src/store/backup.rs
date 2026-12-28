@@ -4,7 +4,7 @@ mod snapshot;
 use super::relocation::{real_dir, regular_file};
 use super::*;
 use rusqlite::OpenFlags;
-pub use snapshot::{create, list, verify, Snapshot};
+pub use snapshot::{create, list, restore, verify, Snapshot};
 use std::collections::BTreeMap;
 
 #[derive(Debug)]

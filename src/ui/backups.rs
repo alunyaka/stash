@@ -8,6 +8,10 @@ pub(crate) fn show(app: &mut App, ui: &mut Ui) {
     ui.separator();
     ui.label(bold("Резервные копии", 15.));
     ui.add_enabled_ui(!app.backups.running(), |ui| {
+        if app.settings.restore_copy.is_some() {
+            restore_form(app, ui);
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             if compact_button(ui, "Создать копию").clicked() {
                 app.storage_operation(Operation::Create);
@@ -129,7 +133,14 @@ fn choose(app: &mut App, ui: &mut Ui) {
                 .on_hover_text(path.display().to_string())
                 .clicked()
             {
-                app.storage_operation(Operation::Verify(path));
+                app.storage_operation(Operation::Verify(path.clone()));
+            }
+            if compact_button(ui, "Восстановить…").clicked() {
+                let parent = app.storage_path().parent().unwrap_or(app.storage_path());
+                app.settings.restore_copy = Some((path, parent.to_string_lossy().into_owned()));
+                app.backups.error = None;
+                app.backups.status.clear();
+                app.backups.report = None;
             }
         }
     });
@@ -168,4 +179,51 @@ fn usage(ui: &mut Ui, report: &Report) {
                 ui.end_row();
             }
         });
+}
+
+fn restore_form(app: &mut App, ui: &mut Ui) {
+    let Some((source, parent)) = &mut app.settings.restore_copy else {
+        return;
+    };
+    ui.label(bold("Восстановить в новую папку?", 15.));
+    ui.add(
+        Label::new(small(format!("Копия · {}", source.display())))
+            .wrap()
+            .selectable(true),
+    );
+    ui.label("Если проверка пройдёт, Stash создаст новую папку Stash-restored-… в указанном каталоге и закроется. При следующем запуске откроется восстановленная библиотека. Прежняя библиотека и копия останутся на месте.");
+    ui.horizontal_wrapped(|ui| {
+        let width = (ui.available_width() - 115.).max(200.);
+        ui.add(
+            TextEdit::singleline(parent)
+                .desired_width(width)
+                .hint_text("Куда восстановить"),
+        );
+        #[cfg(windows)]
+        if compact_button(ui, "Выбрать…").clicked() {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_directory(parent.as_str())
+                .set_title("В этой папке будет создана новая папка Stash-restored-…")
+                .pick_folder()
+            {
+                *parent = path.to_string_lossy().into_owned();
+            }
+        }
+    });
+    let mut confirm = false;
+    let mut cancel = false;
+    ui.horizontal_wrapped(|ui| {
+        confirm = primary(ui, "Восстановить и закрыть Stash").clicked();
+        cancel = button(ui, "Отмена").clicked();
+    });
+    if confirm {
+        let operation = Operation::Restore {
+            source: source.clone(),
+            parent: parent.as_str().into(),
+        };
+        app.storage_operation(operation);
+    } else if cancel {
+        app.settings.restore_copy = None;
+        app.backups.error = None;
+    }
 }
