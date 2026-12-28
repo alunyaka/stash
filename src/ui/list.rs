@@ -972,6 +972,21 @@ pub fn show(app: &mut App, ctx: &Context) {
                                     pin_index = Some(i);
                                     ui.close_menu();
                                 }
+                                use stash::store::links::Target;
+                                let target = if item.syntax.is_some() {
+                                    Target::Snippet(item.id)
+                                } else {
+                                    Target::Note(item.id)
+                                };
+                                if let Some(link) = app.links.get(target) {
+                                    if ui
+                                        .button(format!("{}   Скопировать ссылку", icon::LINK))
+                                        .clicked()
+                                    {
+                                        ctx.copy_text(format!("[[{}]]", link.label));
+                                        ui.close_menu();
+                                    }
+                                }
                             });
                             menu_shown |= app.note_menu.is_some();
                         }

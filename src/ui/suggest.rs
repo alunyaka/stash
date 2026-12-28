@@ -386,6 +386,26 @@ impl Menu {
     }
 }
 
+/// Use character offsets for egui, including non-ASCII selections.
+pub(super) fn insert_at(ctx: &Context, id: Id, text: &mut String, value: &str) {
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    let len = text.chars().count();
+    let selection = state
+        .cursor
+        .char_range()
+        .map(|r| r.primary.index.min(r.secondary.index)..r.primary.index.max(r.secondary.index))
+        .filter(|r| r.end <= len)
+        .unwrap_or(len..len);
+    text.delete_char_range(selection.clone());
+    let offset = selection.start + text.insert_text(value, selection.start);
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::one(CCursor::new(offset))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+    ctx.request_repaint();
+}
+
 pub(super) fn field(
     ui: &mut Ui,
     id: Id,
@@ -406,7 +426,29 @@ pub(super) fn field(
         }
         false
     });
+    let start_link = id.with("insert-link");
+    let inserting = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<bool>(start_link))
+        .unwrap_or(false);
+    if inserting {
+        insert_at(ui.ctx(), id, text, "[[");
+    }
     let mut out = draw(ui, text);
+    if inserting {
+        out.response.mark_changed();
+    }
+    if matches!(source, Source::Body | Source::TaskTitle) {
+        out.response.context_menu(|ui| {
+            if ui
+                .button(format!("{}   Вставить ссылку…", icon::LINK))
+                .clicked()
+            {
+                ui.ctx().data_mut(|d| d.insert_temp(start_link, true));
+                ui.close_menu();
+            }
+        });
+    }
     if accept {
         out.response.request_focus();
         out.response.mark_changed();
