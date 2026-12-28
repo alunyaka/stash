@@ -108,6 +108,11 @@ pub(crate) fn current(ctx: &Context) -> Arc<Fonts> {
         .unwrap_or_default()
 }
 
+#[cfg(windows)]
+pub(crate) fn cleartype_active(ctx: &Context) -> bool {
+    super::cleartype::active(ctx)
+}
+
 pub(super) fn setup(ctx: &Context, prefs: &Fonts) {
     let mut available = prefs.clone();
     let defaults = Fonts::default();
@@ -213,6 +218,10 @@ fn coverage(ctx: &Context) {
     };
     if let ImageData::Font(mask) = &delta.image {
         let gamma = match mode {
+            // Keep a grayscale fallback in the normal atlas for any glyph
+            // DirectWrite cannot draw, icons, and unsupported displays.
+            #[cfg(windows)]
+            Smoothing::ClearType => Some(0.75),
             Smoothing::Soft => Some(0.75),
             Smoothing::Dense => Some(0.44),
             Smoothing::Standard => None,
@@ -264,7 +273,10 @@ mod tests {
     fn coverage_changes_existing_glyphs_and_keeps_monitor_dpi() {
         for dpi in [1., 1.25, 1.5, 2.] {
             let ctx = Context::default();
-            let mut prefs = Fonts::default();
+            let mut prefs = Fonts {
+                smoothing: Smoothing::Soft,
+                ..Default::default()
+            };
             setup(&ctx, &prefs);
             let text = "Ая 40px Журнал";
             let first = render(&ctx, dpi, text);

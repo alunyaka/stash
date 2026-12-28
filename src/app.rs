@@ -135,6 +135,8 @@ pub struct App {
     hwnd: isize,
     #[cfg(windows)]
     shell: Option<crate::shell::Shell>,
+    #[cfg(windows)]
+    cleartype: Option<ui::cleartype::Renderer>,
 }
 
 impl App {
@@ -207,6 +209,8 @@ impl App {
             hwnd,
             #[cfg(windows)]
             shell: None,
+            #[cfg(windows)]
+            cleartype: ui::cleartype::install(cc),
         };
         if let Err(err) = keys {
             app.warn_keys(format!(
@@ -1499,6 +1503,13 @@ impl App {
 }
 
 impl eframe::App for App {
+    #[cfg(windows)]
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(renderer), Some(gl)) = (self.cleartype.take(), gl) {
+            renderer.destroy(gl);
+        }
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_move();
         if self.moving() {

@@ -1,3 +1,5 @@
+#[cfg(windows)]
+pub(crate) mod cleartype;
 mod controls;
 mod editor;
 mod finder;

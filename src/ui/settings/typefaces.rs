@@ -173,6 +173,8 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, c: Palette) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(bold("Сглаживание", 15.));
                 for (mode, label) in [
+                    #[cfg(windows)]
+                    (Smoothing::ClearType, "ClearType"),
                     (Smoothing::Standard, "Стандартное"),
                     (Smoothing::Soft, "Мягкое"),
                     (Smoothing::Dense, "Плотное"),
@@ -182,6 +184,21 @@ pub(super) fn show(ui: &mut Ui, s: &mut Settings, c: Palette) {
                     }
                 }
             });
+            #[cfg(windows)]
+            {
+                let hint = match s.fonts.smoothing {
+                    Smoothing::ClearType if fonts::cleartype_active(ui.ctx()) => {
+                        "ClearType использует настройки Windows."
+                    }
+                    Smoothing::ClearType => {
+                        "ClearType недоступен. Сейчас действует мягкое сглаживание."
+                    }
+                    Smoothing::Standard => "Обычное сглаживание Stash в оттенках серого.",
+                    Smoothing::Soft => "Края букв выглядят мягче.",
+                    Smoothing::Dense => "Тонкие штрихи букв становятся заметнее.",
+                };
+                ui.label(small(hint));
+            }
         });
     if s.fonts != before {
         if let Err(e) = fonts::apply(ui.ctx(), &s.fonts) {

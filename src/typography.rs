@@ -14,8 +14,11 @@ pub struct Choice {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub enum Smoothing {
-    Standard,
+    #[cfg(windows)]
     #[default]
+    ClearType,
+    Standard,
+    #[cfg_attr(not(windows), default)]
     Soft,
     Dense,
 }
@@ -69,6 +72,11 @@ impl Fonts {
             note: read("note=", NOTE)?,
             code: read("code=", CODE)?,
             smoothing: match lines.next()? {
+                #[cfg(windows)]
+                "smoothing=cleartype" => Smoothing::ClearType,
+                // A Windows profile can travel with the library. Keep its three faces.
+                #[cfg(not(windows))]
+                "smoothing=cleartype" => Smoothing::Soft,
                 "smoothing=standard" => Smoothing::Standard,
                 "smoothing=soft" => Smoothing::Soft,
                 "smoothing=dense" => Smoothing::Dense,
@@ -88,6 +96,8 @@ impl Fonts {
             text.push_str(&format!("{key}={}\t{}\n", item.size, item.family));
         }
         text.push_str(match self.smoothing {
+            #[cfg(windows)]
+            Smoothing::ClearType => "smoothing=cleartype",
             Smoothing::Standard => "smoothing=standard",
             Smoothing::Soft => "smoothing=soft",
             Smoothing::Dense => "smoothing=dense",
@@ -104,6 +114,40 @@ impl Fonts {
 mod tests {
     use super::*;
     use crate::location::Location;
+
+    #[test]
+    fn windows_profile_preserves_faces_and_uses_supported_smoothing() {
+        let text =
+            "interface=16\tSegoe UI\nnote=22\tGeorgia\ncode=13\tConsolas\nsmoothing=cleartype";
+        let prefs = Fonts::decode(text).unwrap();
+        assert_eq!(prefs.interface.family, "Segoe UI");
+        assert_eq!(prefs.note.size, 22);
+        assert_eq!(prefs.code.family, "Consolas");
+        assert_eq!(prefs.smoothing, Smoothing::default());
+        #[cfg(windows)]
+        {
+            assert_eq!(prefs.smoothing, Smoothing::ClearType);
+            assert_eq!(prefs.encode().unwrap(), text);
+        }
+        #[cfg(not(windows))]
+        assert_eq!(prefs.smoothing, Smoothing::Soft);
+    }
+
+    #[test]
+    fn existing_smoothing_choices_survive_the_new_default() {
+        for (name, mode) in [
+            ("standard", Smoothing::Standard),
+            ("soft", Smoothing::Soft),
+            ("dense", Smoothing::Dense),
+        ] {
+            let text =
+                format!("interface=15\tInter\nnote=16\tInter\ncode=14\tHack\nsmoothing={name}");
+            let prefs = Fonts::decode(&text).unwrap();
+            assert_eq!(prefs.smoothing, mode);
+            assert_eq!(prefs.encode().unwrap(), text);
+        }
+    }
+
     #[test]
     fn fonts_are_independent_and_bad_input_does_not_replace_saved_choices() -> Result<()> {
         let dir = tempfile::tempdir()?;
