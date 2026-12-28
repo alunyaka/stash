@@ -346,3 +346,26 @@ fn failed_note_edit_rolls_back_relocated_nodes() -> Result<()> {
     assert_eq!(links.outgoing(src)[0].target, task);
     Ok(())
 }
+
+#[test]
+fn active_missing_and_excerpts_follow_creation_archive_and_restore() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path())?;
+    let src = db.insert(&note("Обсуждение\nПроверить [[Доклад]]. Следующий шаг."))?;
+    let links = db.links()?;
+    assert!(links.unresolved(Note(src)));
+    assert!(links.can_create("Доклад"));
+    let dest = db.insert(&note("# Доклад\nГотово"))?;
+    let links = db.links()?;
+    assert!(!links.unresolved(Note(src)));
+    assert_eq!(
+        links.excerpt(Note(src), Note(dest)),
+        Some("Проверить [[Доклад]].")
+    );
+    assert!(links.preview(Note(dest)).unwrap().contains("Готово"));
+    db.change_shelf(&[dest], ShelfAction::Archive, 42)?;
+    let links = db.links()?;
+    assert!(links.unresolved(Note(src)));
+    assert!(!links.can_create("Доклад"));
+    Ok(())
+}

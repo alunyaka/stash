@@ -35,6 +35,11 @@ pub struct Links {
     positions: HashMap<Target, usize>,
     names: HashMap<String, Target>,
     manual: HashSet<(Target, Target)>,
+    missing: HashMap<Target, Vec<String>>,
+    reserved: HashSet<String>,
+    excerpts: HashMap<(Target, String), String>,
+    previews: HashMap<Target, String>,
+    sentences: HashMap<(Target, Target), String>,
     from: HashMap<Target, Vec<Target>>,
     to: HashMap<Target, Vec<Target>>,
 }
@@ -50,6 +55,52 @@ impl Links {
 
     pub fn resolve(&self, label: &str) -> Option<&Item> {
         self.get(*self.names.get(&key(label))?)
+    }
+
+    pub fn unresolved(&self, source: Target) -> bool {
+        self.missing.contains_key(&source)
+    }
+
+    pub fn missing(&self, source: Target) -> &[String] {
+        self.missing.get(&source).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn can_create(&self, label: &str) -> bool {
+        let label = label.trim();
+        !label.is_empty()
+            && label.chars().count() <= 128
+            && !label.contains(['\n', '\r', '[', ']', '|'])
+            && heading(&format!("# {label}")) == label
+            && !self.reserved.contains(&key(label))
+            && self.resolve(label).is_none()
+    }
+
+    pub fn excerpt(&self, source: Target, dest: Target) -> Option<&str> {
+        self.sentences.get(&(source, dest)).map(String::as_str)
+    }
+
+    pub fn preview(&self, t: Target) -> Option<&str> {
+        self.previews.get(&t).map(String::as_str)
+    }
+
+    fn remember(&mut self, source: Target, body: &str, offset: usize, label: &str) {
+        let before = &body[..offset];
+        let start = before
+            .rfind(['\n', '!', '?', '.'])
+            .map_or(0, |i| i + 1)
+            .max(before.char_indices().rev().nth(92).map_or(0, |(i, _)| i));
+        let mut text = body[start..]
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(225)
+            .collect::<String>();
+        if let Some(i) = text.find(". ") {
+            text.truncate(i + 1);
+        }
+        self.excerpts.entry((source, key(label))).or_insert(text);
     }
 
     pub fn has_links(&self, target: Target) -> bool {
@@ -237,12 +288,20 @@ impl Links {
                     name
                 };
                 self.add(t, short(title), context);
-                refs.extend(snippet_labels(body).map(|s| (t, key(s))));
+                self.previews.insert(t, body.chars().take(360).collect());
+                for label in snippet_labels(body) {
+                    if let Some(offset) = body.find(&format!("[[{label}")) {
+                        self.remember(t, body, offset, label);
+                    }
+                    refs.push((t, label.to_owned()));
+                }
                 continue;
             }
             let note = tasks::is_note(body).then_some(Target::Note(id));
             if let Some(t) = note {
                 self.add(t, heading(body), context);
+                self.previews
+                    .insert(t, body.trim_start().chars().take(360).collect());
             }
             let mut ranges = Vec::new();
             if body.contains("[ ]") || body.contains("[X]") || body.contains("[x]") {
@@ -265,6 +324,8 @@ impl Links {
                             detail.push_str(&day.format("%d.%m.%Y").to_string());
                         }
                     }
+                    self.previews
+                        .insert(t, task.title.chars().take(360).collect());
                     self.add(t, heading(&task.title), detail);
                     ranges.push((task.marker..task.marker + task.source.len(), t));
                 }
@@ -278,12 +339,13 @@ impl Links {
                     .map(|(_, t)| *t)
                     .or(note);
                 if let Some(t) = source {
-                    refs.push((t, key(label)));
+                    self.remember(t, body, range.start, label);
+                    refs.push((t, label.to_owned()));
                 }
             }
         }
         let mut stmt = tx.prepare(
-            "SELECT entry_id,position,name FROM files WHERE entry_id NOT IN
+            "SELECT entry_id,position,name,size FROM files WHERE entry_id NOT IN
               (SELECT entry_id FROM shelves) ORDER BY entry_id DESC,position",
         )?;
         let mut rows = stmt.query([])?;
@@ -294,11 +356,12 @@ impl Links {
                 .or_else(|| self.get(Target::Snippet(id)))
                 .map(|item| item.title.clone())
                 .unwrap_or_else(|| format!("№{id}"));
-            self.add(
-                Target::File(id, row.get(1)?),
-                short(row.get_ref(2)?.as_str()?),
-                context,
+            let target = Target::File(id, row.get(1)?);
+            self.previews.insert(
+                target,
+                format!("{} байт  ·  {}", row.get::<_, u64>(3)?, context),
             );
+            self.add(target, short(row.get_ref(2)?.as_str()?), context);
         }
         Ok(refs)
     }
@@ -329,6 +392,7 @@ impl Links {
             }
             bound.insert(key(&item.label), Some(item.target));
         }
+        self.reserved = counts.into_keys().chain(bound.keys().cloned()).collect();
         self.names = bound
             .into_iter()
             .filter_map(|(label, t)| Some((label, t?)))
@@ -341,7 +405,7 @@ impl Links {
         let mut saved = HashSet::new();
         let labels: HashSet<_> = refs
             .iter()
-            .map(|(t, key)| (t.entry(), key.as_str()))
+            .map(|(t, label)| (t.entry(), key(label)))
             .collect();
         let mut stale = Vec::new();
         let mut stmt = tx.prepare(
@@ -351,7 +415,7 @@ impl Links {
         while let Some(row) = rows.next()? {
             let source = row.get(0)?;
             let name: String = row.get(1)?;
-            if !row.get::<_, bool>(3)? && !labels.contains(&(source, name.as_str())) {
+            if !row.get::<_, bool>(3)? && !labels.contains(&(source, name.clone())) {
                 stale.push((source, name));
                 continue;
             }
@@ -365,8 +429,13 @@ impl Links {
         self.name_items(bindings);
 
         let mut edges = HashSet::new();
-        for (source, name) in refs {
+        for (source, label) in refs {
+            let name = &key(label);
             let Some(&dest) = self.names.get(name) else {
+                let list = self.missing.entry(*source).or_default();
+                if !list.contains(label) {
+                    list.push(label.clone());
+                }
                 continue;
             };
             if *source == dest {
@@ -377,9 +446,13 @@ impl Links {
                     .execute((source.entry(), name, dest.node(tx)?))?;
             }
             if edges.insert((*source, dest)) {
+                if let Some(text) = self.excerpts.remove(&(*source, name.clone())) {
+                    self.sentences.insert((*source, dest), text);
+                }
                 self.connect_pair(*source, dest);
             }
         }
+        self.excerpts = HashMap::new();
         let mut stmt = tx.prepare("SELECT source,destination FROM wiki_edges ORDER BY rowid")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
