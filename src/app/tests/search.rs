@@ -199,7 +199,8 @@ fn source_picker_combines_filters_and_searches_without_recent_queries() {
     wait_for_search(&mut s, "Не тот браузер");
     assert!(painted_text(&mut s, "Другой сайт").is_none());
     click_label(&mut s, "Источники");
-    wait_for_search(&mut s, "docs.example.org");
+    // Switch as soon as the tabs appear, even if the worker is still loading.
+    wait_for_search(&mut s, "Приложения");
     click_label(&mut s, "Приложения");
     wait_for_search(&mut s, "Google Chrome");
     s.event(Event::Text("chrome".into()));

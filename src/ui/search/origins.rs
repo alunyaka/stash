@@ -6,12 +6,18 @@ use global_search::SourceChoices;
 pub(super) struct Picker {
     cancel: Arc<AtomicBool>,
     load: Load,
-    apps: bool,
+    tab: Option<Tab>,
     filter: String,
     focus: bool,
     matches: Vec<usize>,
     selected: usize,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    Sites,
+    Apps,
 }
 
 enum Load {
@@ -42,10 +48,14 @@ impl Picker {
             Ok(_) => Load::Reading(receiver),
             Err(err) => Load::Failed(err.to_string()),
         };
+        Self::with_load(cancel, load)
+    }
+
+    fn with_load(cancel: Arc<AtomicBool>, load: Load) -> Self {
         Self {
             cancel,
             load,
-            apps: false,
+            tab: None,
             filter: String::new(),
             focus: true,
             matches: Vec::new(),
@@ -54,11 +64,27 @@ impl Picker {
         }
     }
 
+    fn select_tab(&mut self, tab: Tab) {
+        if self.tab != Some(tab) {
+            self.tab = Some(tab);
+            self.filter.clear();
+            self.focus = true;
+        }
+    }
+
     fn poll(&mut self) {
         if let Load::Reading(receiver) = &self.load {
             self.load = match receiver.try_recv() {
                 Ok(Ok(choices)) => {
-                    self.apps = choices.sites.is_empty() && !choices.apps.is_empty();
+                    // The tabs are interactive while the worker is reading.
+                    // Choose a default only if the user hasn't picked one.
+                    self.tab.get_or_insert(
+                        if choices.sites.is_empty() && !choices.apps.is_empty() {
+                            Tab::Apps
+                        } else {
+                            Tab::Sites
+                        },
+                    );
                     Load::Ready(choices)
                 }
                 Ok(Err(err)) => Load::Failed(err.to_string()),
@@ -82,15 +108,11 @@ impl Picker {
         let c = palette(ui.ctx());
         let mut next = None;
         ui.horizontal_wrapped(|ui| {
-            if tab_button(ui, "Сайты", !self.apps).clicked() && self.apps {
-                self.apps = false;
-                self.filter.clear();
-                self.focus = true;
+            if tab_button(ui, "Сайты", self.tab != Some(Tab::Apps)).clicked() {
+                self.select_tab(Tab::Sites);
             }
-            if tab_button(ui, "Приложения", self.apps).clicked() && !self.apps {
-                self.apps = true;
-                self.filter.clear();
-                self.focus = true;
+            if tab_button(ui, "Приложения", self.tab == Some(Tab::Apps)).clicked() {
+                self.select_tab(Tab::Apps);
             }
             if compact_button(ui, "С любым источником")
                 .on_hover_text("has:source")
@@ -113,14 +135,15 @@ impl Picker {
             }
             Load::Ready(choices) => choices,
         };
-        let (key, glyph, hint, items) = if self.apps {
+        let apps = self.tab == Some(Tab::Apps);
+        let (key, glyph, hint, items) = if apps {
             ("app", icon::APP_WINDOW, "Найти приложение", &choices.apps)
         } else {
             ("site", icon::GLOBE, "Найти сайт", &choices.sites)
         };
         if items.is_empty() {
             ui.label(
-                small(if self.apps {
+                small(if apps {
                     "В библиотеке пока нет записей с названием приложения."
                 } else {
                     "В библиотеке пока нет записей с адресом страницы."
@@ -228,4 +251,35 @@ fn ranked(items: &[String], filter: &str) -> Vec<usize> {
     exact.extend(prefix);
     exact.extend(other);
     exact
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loading_suggestions_respects_the_tab_chosen_while_waiting() {
+        for (picked, has_site, expected) in [
+            (Some(Tab::Apps), true, Tab::Apps),
+            (Some(Tab::Sites), false, Tab::Sites),
+            (None, false, Tab::Apps),
+            (None, true, Tab::Sites),
+        ] {
+            let (send, receive) = mpsc::channel();
+            let mut picker = Picker::with_load(Arc::default(), Load::Reading(receive));
+            picker.poll();
+            if let Some(tab) = picked {
+                picker.select_tab(tab);
+            }
+            let mut choices = SourceChoices::default();
+            choices.apps.push("Google Chrome".into());
+            if has_site {
+                choices.sites.push("docs.example.org".into());
+            }
+            send.send(Ok(choices)).unwrap();
+            picker.poll();
+            assert!(matches!(picker.load, Load::Ready(_)));
+            assert_eq!(picker.tab, Some(expected));
+        }
+    }
 }
