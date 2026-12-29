@@ -44,6 +44,7 @@ mod task_repeat;
 mod tasks;
 mod theme;
 mod thumbnails;
+mod triage;
 use crate::app::{App, Confirm, Page};
 use controls::*;
 pub use editor::Previews;
@@ -243,6 +244,7 @@ pub fn render(app: &mut App, ctx: &Context) {
         list::show(app, ctx);
         tabs::bar(app, ctx);
         links::trail(app, ctx);
+        triage::bar(app, ctx);
     }
     match app.page {
         Page::Tag | Page::Search => {
@@ -274,6 +276,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     files::tools::show(app, ctx);
     links::process(app, ctx);
     commands::show(app, ctx);
+    triage::dialog(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {
         tasks::dialog(app, ctx);
     }

@@ -5,6 +5,8 @@ pub(super) enum Undo {
     Library(Change),
     Star(i64, bool, bool),
     Shelf(Vec<i64>, ShelfAction),
+    Merge(Vec<i64>, i64),
+    Triage(Change, i64),
 }
 
 impl App {
@@ -15,8 +17,21 @@ impl App {
         let Some(command) = self.undo.take() else {
             return;
         };
+        let target = match &command {
+            Undo::Triage(_, id) => Some(*id),
+            Undo::Merge(ids, _) | Undo::Shelf(ids, _) => ids.first().copied(),
+            _ => None,
+        };
         let result = match command {
-            Undo::Library(change) => self.db.lock().unwrap().undo_change(change),
+            Undo::Merge(ids, id) => {
+                self.db
+                    .lock()
+                    .unwrap()
+                    .undo_merge(&ids, id, chrono::Utc::now().timestamp())
+            }
+            Undo::Library(change) | Undo::Triage(change, _) => {
+                self.db.lock().unwrap().undo_change(change)
+            }
             Undo::Star(id, value, active) => {
                 let result = self.db.lock().unwrap().set_starred(id, value);
                 match result {
@@ -40,6 +55,9 @@ impl App {
             Ok(()) => {
                 self.end_selection();
                 self.changed();
+                if let Some(id) = target.filter(|_| self.reviewing()) {
+                    self.select_by_id(id);
+                }
                 self.say("Действие отменено");
             }
             Err(err) => self.error(err),

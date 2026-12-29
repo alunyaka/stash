@@ -34,6 +34,7 @@ mod tag_index;
 mod tag_move;
 pub mod tasks;
 mod text_preview;
+mod triage;
 pub use text_preview::{read_text_page, TextPage, TextReader, TextRequest};
 
 pub use tag_icons::{CustomIcon, TagIcon, MAX_CUSTOM_ICONS, MAX_ICON_BYTES};

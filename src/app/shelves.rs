@@ -13,15 +13,8 @@ impl App {
             })
     }
 
-    pub(crate) fn shelf_action(&mut self, action: ShelfAction) {
-        if self.editing()
-            || self.edit_tags
-            || self.moving()
-            || !matches!(self.page, Page::List | Page::Detail)
-        {
-            return;
-        }
-        let ids: Vec<_> = if let Some(selected) = &self.selection {
+    pub(crate) fn target_ids(&self) -> Vec<i64> {
+        if let Some(selected) = &self.selection {
             self.rows
                 .iter()
                 .filter(|e| selected.contains(&e.id))
@@ -33,7 +26,18 @@ impl App {
                 .map(|e| e.id)
                 .into_iter()
                 .collect()
-        };
+        }
+    }
+
+    pub(crate) fn shelf_action(&mut self, action: ShelfAction) {
+        if self.editing()
+            || self.edit_tags
+            || self.moving()
+            || !matches!(self.page, Page::List | Page::Detail)
+        {
+            return;
+        }
+        let ids = self.target_ids();
         if ids.is_empty() {
             return;
         }

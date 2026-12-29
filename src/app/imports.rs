@@ -1,7 +1,7 @@
 //! A single cancellable import per active editor. Only the UI thread prepares
 //! a destination and commits it. The worker has no Store or database lock.
 use super::*;
-use crate::store::{ReadyImport, SaveTo};
+use crate::store::{ImportPlan, ReadyImport, SaveTo};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, TryRecvError},
@@ -22,10 +22,21 @@ impl ImportJob {
         draft: Draft,
     ) -> Result<Self, (Vec<Incoming>, anyhow::Error)> {
         let draft = Arc::new(draft);
+        match db.plan_import(destination, draft.clone()) {
+            Ok(plan) => Self::launch(ctx, destination, plan),
+            Err(err) => Err((Arc::unwrap_or_clone(draft).files, err)),
+        }
+    }
+
+    pub(super) fn launch(
+        ctx: &Context,
+        destination: SaveTo,
+        plan: ImportPlan,
+    ) -> Result<Self, (Vec<Incoming>, anyhow::Error)> {
+        let draft = plan.draft();
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, result) = mpsc::channel();
         let launch = || -> anyhow::Result<()> {
-            let plan = db.plan_import(destination, draft.clone())?;
             let stop = cancel.clone();
             let ctx = ctx.clone();
             #[cfg(windows)]
@@ -102,6 +113,7 @@ impl ImportJob {
 pub(super) enum Source {
     Compose,
     Edit,
+    Merge(Vec<i64>),
     #[cfg(windows)]
     Capture,
 }
@@ -174,6 +186,15 @@ impl App {
                 self.active_draft().files = job.files();
             }
             match source {
+                Source::Merge(ids) => match result {
+                    Ok(id) => {
+                        self.end_selection();
+                        self.changed();
+                        self.undo = Some(Undo::Merge(ids, id));
+                        self.say("Заметка создана, исходники в архиве");
+                    }
+                    Err(err) => self.error(err),
+                },
                 Source::Compose => self.saved_note(ctx, section, file_only, result),
                 Source::Edit => self.saved_edit(ctx, section, result.map(|_| ())),
                 #[cfg(windows)]

@@ -1,3 +1,4 @@
+mod triage;
 use super::*;
 use eframe::{
     egui::{Event, FullOutput, RawInput, ViewportId},

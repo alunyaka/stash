@@ -7,6 +7,7 @@ mod navigation;
 #[cfg(windows)]
 mod recognition;
 mod shelves;
+pub(crate) mod triage;
 pub(crate) use navigation::Origin;
 
 use crate::{
@@ -169,6 +170,7 @@ pub struct App {
     pub(crate) focus_mode: bool,
     pub(crate) on_top: bool,
     pub(crate) compact_list: bool,
+    pub(crate) review: triage::Review,
     pub(crate) folded: u8,
     pub(crate) panel_widths: [f32; 2],
     tray: bool,
@@ -197,6 +199,7 @@ impl App {
             focus_mode: false,
             on_top: false,
             compact_list: location.compact_list(),
+            review: Default::default(),
             autosave: Default::default(),
             undo: None,
             commands: None,
@@ -339,6 +342,7 @@ impl App {
         // task/file slots. Never apply them to rows from another snapshot.
         self.commands = None;
         self.link_dialog = None;
+        self.review.dialog = None;
         self.library_search.invalidate();
         self.overview.reset();
         self.gallery.dirty = true;
@@ -743,6 +747,10 @@ impl App {
     }
 
     fn show_page(&mut self, page: Page) {
+        self.review.dialog = None;
+        if self.filter != Filter::Untagged || !matches!(page, Page::List | Page::Detail) {
+            self.review.enabled = false;
+        }
         self.commands = None;
         if self.editing() {
             return;
@@ -778,7 +786,7 @@ impl App {
         self.page = page;
         self.focus = true;
         self.scroll = true;
-        if page == Page::Detail {
+        if page == Page::Detail || self.reviewing() {
             self.focus = false;
         }
     }
@@ -1126,8 +1134,12 @@ impl App {
             Ok((0, _)) if ids.len() == 1 => self.say(&format!("У записи уже есть тег #{path}")),
             Ok((0, _)) => self.say(&format!("У всех выбранных записей уже есть тег #{path}")),
             Ok((count, point)) => {
+                if self.reviewing() {
+                    self.end_selection();
+                }
+                self.review.remember(&[path.to_owned()]);
                 self.changed();
-                self.undo = point.map(Undo::Library);
+                self.undo = point.map(|p| Undo::Triage(p, ids[0]));
                 if ids.len() == 1 {
                     self.say(&format!("Добавлен тег #{path}"));
                 } else {
@@ -1369,8 +1381,9 @@ impl App {
             Ok(((), point)) => {
                 self.edit_tags = false;
                 self.follow_conversion(section);
+                self.review.remember(&tags);
                 self.changed();
-                self.undo = point.map(Undo::Library);
+                self.undo = point.map(|p| Undo::Triage(p, id));
                 self.say("Теги обновлены");
             }
             Err(err) => self.error(err),
@@ -2008,6 +2021,7 @@ impl App {
 
     pub(crate) fn modal_open(&self) -> bool {
         self.importing()
+            || self.review.dialog.is_some()
             || self.viewer.is_some()
             || self.commands.is_some()
             || self.history.is_some()
@@ -2020,6 +2034,7 @@ impl App {
 
     fn keyboard(&mut self, ctx: &Context) {
         if self.file_browser.dialog.is_some()
+            || self.review.dialog.is_some()
             || self.viewer.is_some()
             || self.history.is_some()
             || self.link_dialog.is_some()
@@ -2058,7 +2073,9 @@ impl App {
                 }
             }
             if self.confirm.take().is_none() && !ui::dismiss_suggestions(ctx) {
-                if self.focus_mode {
+                if self.reviewing() && !self.edit_tags {
+                    self.toggle_review(ctx);
+                } else if self.focus_mode {
                     self.toggle_focus();
                 } else {
                     self.back(ctx);
@@ -2069,7 +2086,7 @@ impl App {
         if self.confirm.is_some() || self.editing() {
             return;
         }
-        if self.tab_keys(ctx) || self.undo_shortcut(ctx) {
+        if self.tab_keys(ctx) || self.undo_shortcut(ctx) || self.review_keys(ctx) {
             return;
         }
         if !self.trail.is_empty()
@@ -2130,6 +2147,7 @@ impl App {
             self.navigate(Page::Compose);
         } else if ctrl(Key::F) {
             self.navigate(Page::List);
+            self.focus = true;
         } else if self.page != Page::Compose && !self.edit_tags && !self.rows.is_empty() {
             if key(Key::ArrowDown) {
                 if self.selected + 1 == self.rows.len() && self.more {

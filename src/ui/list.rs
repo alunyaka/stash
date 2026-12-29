@@ -675,7 +675,34 @@ fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
     } else {
         note_count(total)
     };
-    line(p, area, &caption, FontId::proportional(13.), colors.muted);
+    if !selecting && app.review_available() {
+        let toggle = ui.interact(area, Id::new("review-untagged"), Sense::click());
+        let label = if app.reviewing() {
+            "Завершить"
+        } else {
+            "Разобрать"
+        };
+        if toggle.hovered() || app.reviewing() {
+            p.rect_filled(area, 7, colors.tint);
+        }
+        line(
+            p,
+            area.shrink2(vec2(6., 0.)),
+            label,
+            bold_font(13.5),
+            colors.accent,
+        );
+        toggle.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+        if toggle
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("Режим разбора · Ctrl+R")
+            .clicked()
+        {
+            app.toggle_review(ui.ctx());
+        }
+    } else {
+        line(p, area, &caption, FontId::proportional(13.), colors.muted);
+    }
     let hint = if selecting {
         "Завершить выбор · Esc"
     } else {
@@ -893,6 +920,13 @@ pub fn show(app: &mut App, ctx: &Context) {
                     }
                     ui.add_enabled_ui(!app.edit_tags && !app.rows.is_empty(), |ui| {
                         selection_bar(app, ui, colors);
+                        if app.selection.is_some()
+                            && app.review_available()
+                            && !app.reviewing()
+                            && compact_button(ui, "Разобрать выбранные").clicked()
+                        {
+                            app.toggle_review(ui.ctx());
+                        }
                     });
                 });
             let modifiers = selection_modifiers(ctx);

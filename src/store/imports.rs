@@ -1,6 +1,7 @@
 //! A save has three phases. Snapshot the destination on the database thread,
 //! copy + index new files without a database handle, then publish in one short
 //! transaction. Appending keeps existing files and their slot identities.
+mod merge;
 use super::*;
 use rusqlite::{Transaction, TransactionBehavior};
 use std::sync::{
@@ -24,6 +25,7 @@ struct Plan {
     root: PathBuf,
     previous: Option<String>,
     originals: Vec<Attachment>,
+    sources: Vec<merge::Source>,
     // Retaining the entire prefix avoids disturbing existing OCR, image widths,
     // manual links, bookmarks, renamed files and the attachment search index.
     retain: bool,
@@ -84,6 +86,7 @@ impl Store {
             root: self.attachments.clone(),
             previous: None,
             originals: Vec::new(),
+            sources: Vec::new(),
             retain: false,
             budget: ENTRY_INDEX_LIMIT,
         };
@@ -115,6 +118,10 @@ impl Store {
 }
 
 impl ImportPlan {
+    pub fn draft(&self) -> Arc<Draft> {
+        self.draft.clone()
+    }
+
     /// This phase does no database work. Dropping its result cancels a save.
     pub fn stage(self, cancel: &AtomicBool) -> Result<ReadyImport> {
         let staged = self.plan.copy(&self.draft, cancel)?;
@@ -264,6 +271,9 @@ impl Plan {
             Some((tags, title))
         };
         let tx = Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
+        for source in &self.sources {
+            source.archive(store, draft, &self.originals)?;
+        }
         let id = match self.destination {
             SaveTo::Append(id) => {
                 if !draft.files.is_empty() {
