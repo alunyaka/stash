@@ -222,3 +222,54 @@ fn cannot_follow_a_symlink_in_place_of_an_attachment() -> Result<()> {
     assert_eq!(fs::read_dir(out.path())?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn article_export_preserves_inline_location_escaped_alt_text_and_code() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let out = tempfile::tempdir()?;
+    let mut store = Store::open(home.path())?;
+    let token = "0123456789abcdef0123456789abcdef";
+    let marker = format!(r"![Схема \[1\]](stash-image:{token})");
+    let body = format!("# Статья\n\n{marker}\n\nКонец.\n\n`{marker}`");
+    let id = store
+        .plan_article(
+            std::sync::Arc::new(Draft {
+                body: body.clone(),
+                files: vec![Incoming::Png(vec![7])],
+                ..Draft::default()
+            }),
+            Default::default(),
+            vec![token.into()],
+        )?
+        .stage(&AtomicBool::new(false))?
+        .commit(&mut store, None)?;
+    let path = store.search("", false, 1)?[0].files[0].path.clone();
+    store.rename_file(id, 0, &path, "test 1.png")?;
+    for archive in [false, true] {
+        if archive {
+            store.change_shelf(&[id], ShelfAction::Archive, 1)?;
+        }
+        let dir = run(
+            home.path(),
+            out.path(),
+            &store.links()?,
+            archive,
+            &Progress::default(),
+        )?;
+        let text = page(&dir, if archive { "archive" } else { "notes" }, id)?;
+        assert!(
+            text.contains(&format!(
+                r"![Схема \[1\]](../attachments/{id}-1%20test%201.png)"
+            )),
+            "{text}"
+        );
+        assert_eq!(text.matches("stash-image:").count(), 1);
+        assert!(text.contains(&format!("`{marker}`")));
+        assert!(!text.contains("## Вложения"));
+        assert_eq!(
+            fs::read(dir.join(format!("attachments/{id}-1 test 1.png")))?,
+            [7]
+        );
+    }
+    Ok(())
+}

@@ -14,6 +14,8 @@ pub use file_library::{file_format, valid_file_name};
 pub use links::LibraryIndex;
 mod note_syntax;
 pub use crate::snippets::SYNTAXES;
+mod article_images;
+pub use article_images::{article_image_token, valid_article_token};
 pub mod backup;
 mod imports;
 mod origins;
@@ -260,6 +262,7 @@ impl Store {
         shelves::init(&db)?;
         templates::init(&db)?;
         origins::init(&db)?;
+        article_images::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
         file_library::init(&db)?;
@@ -298,6 +301,7 @@ impl Store {
         shelves::init(&db)?;
         templates::init(&db)?;
         origins::init(&db)?;
+        article_images::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
         file_library::init(&db)?;

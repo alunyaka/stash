@@ -1,10 +1,13 @@
 use super::{Article, Catalog, Target};
 use crate::store::{
-    is_image,
+    article_images, is_image,
     links::{self, Anchor},
     tasks,
 };
-use std::fmt::Write;
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 /// Generated Markdown is safe to move between drives, including paths with
 /// spaces or non-ASCII text. The catalog paths use '/' on every platform.
@@ -81,7 +84,13 @@ fn snippet(title: &str, lang: &str, code: &str) -> String {
 }
 
 impl Catalog<'_> {
-    fn body(&self, article: &Article, body: &str) -> String {
+    fn body(
+        &self,
+        article: &Article,
+        body: &str,
+        images: &[(usize, String)],
+        embedded: &mut HashSet<usize>,
+    ) -> String {
         if let Some(lang) = &article.syntax {
             return snippet(&article.title, lang, body);
         }
@@ -89,6 +98,21 @@ impl Catalog<'_> {
             return format!("# {}", label(&article.title));
         }
         let mut edits = Vec::new();
+        if !images.is_empty() {
+            let positions: HashMap<_, _> = images
+                .iter()
+                .map(|(pos, token)| (token.as_str(), *pos))
+                .collect();
+            for (range, token) in article_images::markers(body) {
+                let Some(&pos) = positions.get(token) else {
+                    continue;
+                };
+                if let Some(dest) = self.locations.get(&Target::File(article.id, pos)) {
+                    edits.push((range, format!("../{dest}")));
+                    embedded.insert(pos);
+                }
+            }
+        }
         // Keep unresolved references literal. A same-named active object is
         // not evidence of an archived document's original destination.
         if article.section != "archive" {
@@ -131,12 +155,22 @@ impl Catalog<'_> {
         out
     }
 
-    pub(super) fn markdown(&self, article: &Article, body: &str, tags: &str) -> String {
-        let mut out = self.body(article, body);
-        if !article.files.is_empty() {
+    pub(super) fn markdown(
+        &self,
+        article: &Article,
+        body: &str,
+        tags: &str,
+        images: &[(usize, String)],
+    ) -> String {
+        let mut embedded = HashSet::new();
+        let mut out = self.body(article, body, images, &mut embedded);
+        if article.files.len() > embedded.len() {
             out.push_str("\n\n## Вложения\n");
         }
         for (position, file) in article.files.iter().enumerate() {
+            if embedded.contains(&position) {
+                continue;
+            }
             let path = &self.locations[&Target::File(article.id, position)];
             let prefix = if is_image(&file.name) { "!" } else { "- " };
             writeln!(out, "\n{prefix}[{}](../{path})", label(&file.name)).unwrap();

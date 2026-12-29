@@ -158,6 +158,8 @@ pub struct App {
     pub quick_minutes: u32,
     pub(crate) source_prefs: SourcePrefs,
     pub(crate) sources: ui::sources::Sources,
+    pub(crate) article_images: Option<(i64, Vec<(usize, String)>)>,
+    pub(crate) article: Option<ui::article::Import>,
     pub finder: ui::Finder,
     pub(crate) library_search: ui::search::LibrarySearch,
     pub catalog: Catalog,
@@ -280,6 +282,8 @@ impl App {
             quick_minutes,
             source_prefs,
             sources: Default::default(),
+            article_images: None,
+            article: None,
             finder: ui::Finder::default(),
             library_search: Default::default(),
             catalog: Catalog::default(),
@@ -360,6 +364,7 @@ impl App {
         self.link_dialog = None;
         self.review.dialog = None;
         self.sources = Default::default();
+        self.article_images = None;
         self.library_search.invalidate();
         self.overview.reset();
         self.gallery.dirty = true;
@@ -1802,7 +1807,7 @@ impl App {
                 return;
             }
             match result {
-                Ok(files) => self.attach(files),
+                Ok(files) => self.receive_files(ctx, files),
                 Err(err) => self.error(err),
             }
         }
@@ -2063,6 +2068,7 @@ impl App {
 
     pub(crate) fn modal_open(&self) -> bool {
         self.importing()
+            || self.article.is_some()
             || self.sources.open()
             || self.review.dialog.is_some()
             || self.viewer.is_some()
@@ -2080,6 +2086,7 @@ impl App {
 
     fn keyboard(&mut self, ctx: &Context) {
         if self.file_browser.dialog.is_some()
+            || self.article.is_some()
             || self.sources.open()
             || self.review.dialog.is_some()
             || self.viewer.is_some()
@@ -2289,6 +2296,7 @@ impl eframe::App for App {
             self.transform = None;
             self.review.dialog = None;
             self.sources = Default::default();
+            self.article = None;
             self.fragment = None;
             self.history = None;
             self.template_form = None;
@@ -2346,7 +2354,7 @@ impl eframe::App for App {
                         .map(Incoming::File)
                         .collect()
                 });
-                self.attach(files);
+                self.receive_files(ctx, files);
             }
             self.keyboard(ctx);
             if self.importing() {

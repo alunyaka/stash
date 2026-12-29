@@ -12,6 +12,8 @@ enum Action {
     Tab(i64),
     Recent,
     New,
+    #[cfg(windows)]
+    ImportArticle,
     Task,
     Settings,
     Search(String),
@@ -148,6 +150,13 @@ impl App {
                 "Недавние",
                 "Ctrl+H",
                 Action::Recent,
+            );
+            #[cfg(windows)]
+            menu.add(
+                icon::GLOBE,
+                "Импортировать веб-статью",
+                ".stashpage",
+                Action::ImportArticle,
             );
             if self.can_undo() {
                 menu.add(
@@ -350,6 +359,16 @@ impl App {
                 self.end_selection();
                 self.navigate(Page::Tasks);
                 self.tasks.new_task(ctx);
+            }
+            #[cfg(windows)]
+            Action::ImportArticle => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Импортировать статью в Stash")
+                    .add_filter("Статья Stash Clipper", &["stashpage"])
+                    .pick_file()
+                {
+                    self.begin_article(ctx, path);
+                }
             }
             Action::Settings => self.open_settings(),
             Action::History => self.show_versions(),

@@ -27,6 +27,8 @@ struct Plan {
     originals: Vec<Attachment>,
     sources: Vec<merge::Source>,
     snippet_source: Option<(links::Target, Option<usize>)>,
+    capture: Option<CaptureSource>,
+    images: Vec<(usize, String)>,
     record_paths: bool,
     // Retaining the entire prefix avoids disturbing existing OCR, image widths,
     // manual links, bookmarks, renamed files and the attachment search index.
@@ -70,15 +72,45 @@ impl Store {
         );
         let mut plan = self.plan(SaveTo::New, draft)?;
         plan.snippet_source = Some((source, line));
-        plan.commit(self, draft, None, Staged::default(), None)
+        plan.commit(self, draft, None, Staged::default())
     }
 
     /// One explicitly captured selection. The text and optional origin are
     /// committed together, never copied into one another.
     pub fn insert_captured(&mut self, draft: &Draft, source: &CaptureSource) -> Result<i64> {
         ensure!(draft.files.is_empty(), "Для захвата нужен выделенный текст");
-        let plan = self.plan(SaveTo::New, draft)?;
-        plan.commit(self, draft, None, Staged::default(), Some(source))
+        let mut plan = self.plan(SaveTo::New, draft)?;
+        plan.capture = Some(source.clone());
+        plan.commit(self, draft, None, Staged::default())
+    }
+
+    /// The caller validates and decodes each PNG and applies the user's
+    /// source preferences. Commit the body, images and metadata together.
+    pub fn plan_article(
+        &self,
+        draft: Arc<Draft>,
+        source: CaptureSource,
+        tokens: Vec<String>,
+    ) -> Result<ImportPlan> {
+        ensure!(
+            draft.files.len() == tokens.len()
+                && draft
+                    .files
+                    .iter()
+                    .all(|file| matches!(file, Incoming::Png(_))),
+            "Для каждой иллюстрации статьи нужен PNG"
+        );
+        let mut seen = HashSet::new();
+        ensure!(
+            tokens
+                .iter()
+                .all(|token| valid_article_token(token) && seen.insert(token)),
+            "Неверные или повторяющиеся идентификаторы иллюстраций"
+        );
+        let mut import = self.plan_import(SaveTo::New, draft)?;
+        import.plan.capture = Some(source);
+        import.plan.images = tokens.into_iter().enumerate().collect();
+        Ok(import)
     }
 
     pub fn plan_import(&self, destination: SaveTo, draft: Arc<Draft>) -> Result<ImportPlan> {
@@ -101,7 +133,7 @@ impl Store {
     ) -> Result<i64> {
         let plan = self.plan(destination, draft)?;
         let staged = plan.copy(draft, &AtomicBool::new(false))?;
-        plan.commit(self, draft, original, staged, None)
+        plan.commit(self, draft, original, staged)
     }
 
     fn plan(&self, destination: SaveTo, draft: &Draft) -> Result<Plan> {
@@ -116,6 +148,8 @@ impl Store {
             originals: Vec::new(),
             sources: Vec::new(),
             snippet_source: None,
+            capture: None,
+            images: Vec::new(),
             record_paths: false,
             retain: false,
             budget: ENTRY_INDEX_LIMIT,
@@ -161,6 +195,7 @@ impl ImportPlan {
 
     /// This phase does no database work. Dropping its result cancels a save.
     pub fn stage(self, cancel: &AtomicBool) -> Result<ReadyImport> {
+        ensure!(!cancel.load(Ordering::Relaxed), "Сохранение отменено");
         let staged = self.plan.copy(&self.draft, cancel)?;
         Ok(ReadyImport {
             plan: self.plan,
@@ -176,8 +211,7 @@ impl ReadyImport {
             matches!(self.plan.destination, SaveTo::Edit(_)) == original.is_some(),
             "Нет исходной версии записи"
         );
-        self.plan
-            .commit(store, &self.draft, original, self.staged, None)
+        self.plan.commit(store, &self.draft, original, self.staged)
     }
 }
 
@@ -283,12 +317,11 @@ impl Plan {
     }
 
     fn commit(
-        &self,
+        mut self,
         store: &Store,
         draft: &Draft,
         original: Option<&Entry>,
         mut staged: Staged,
-        capture: Option<&CaptureSource>,
     ) -> Result<i64> {
         ensure!(store.attachments == self.root, "Изменилось хранилище");
         let append = self.retain && self.previous.is_some();
@@ -383,6 +416,11 @@ impl Plan {
                         // Read origins only under the write lock. An earlier
                         // snapshot could revive a source the user just erased.
                         if !slots.is_empty() {
+                            for (old, token) in store.article_images(id)? {
+                                if let Some(&next) = slots.get(&old) {
+                                    self.images.push((next, token));
+                                }
+                            }
                             for (old, path) in origins::paths(&tx, id)? {
                                 if let Some(&next) = slots.get(&old) {
                                     staged.paths.push((next, path));
@@ -421,7 +459,8 @@ impl Plan {
                 .transpose()?;
             staged.publish(&tx, id, self.first(), existing.as_deref())?;
         }
-        origins::save(&tx, id, capture, &staged.paths)?;
+        origins::save(&tx, id, self.capture.as_ref(), &staged.paths)?;
+        article_images::save(&tx, id, &self.images)?;
         tx.commit()?;
         if !append {
             if let Some(dir) = staged.dir {

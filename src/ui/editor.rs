@@ -16,6 +16,45 @@ fn ocr_supported(name: &str) -> bool {
     )
 }
 
+#[cfg(windows)]
+fn ocr_controls(
+    ui: &mut Ui,
+    result: Option<&Result<String, String>>,
+    editable: bool,
+    inline: bool,
+) -> bool {
+    match result {
+        Some(Ok(text)) if !text.trim().is_empty() => {
+            if compact_button(ui, "Скопировать текст с картинки").clicked()
+            {
+                ui.ctx().copy_text(text.clone());
+                if inline {
+                    ui.close_menu();
+                }
+            }
+        }
+        Some(Ok(_)) => {
+            ui.label(small("Текст на картинке не найден"));
+        }
+        Some(Err(err)) if editable => {
+            if compact_button(ui, "Повторить распознавание")
+                .on_hover_text(err)
+                .clicked()
+            {
+                if inline {
+                    ui.close_menu();
+                }
+                return true;
+            }
+        }
+        None if editable => {
+            ui.label(small("Распознавание текста…"));
+        }
+        _ => {}
+    }
+    false
+}
+
 pub(super) fn tag_field(
     ui: &mut Ui,
     id: Id,
@@ -56,6 +95,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
     // Dispatch after the editor so a paste and save in one frame never lose text.
     let mut save = app.confirm.is_none()
         && app.commands.is_none()
+        && app.article.is_none()
         && app.template_form.is_none()
         && app.transform.is_none()
         && app.fragment.is_none()
@@ -115,7 +155,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 {
                     if button(ui, format!("{}  Файлы", icon::PAPERCLIP)).clicked() {
                         if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            app.attach(files.into_iter().map(Incoming::File).collect());
+                            app.receive_files(ctx, files.into_iter().map(Incoming::File).collect());
                         }
                     }
                     if tool(
@@ -131,7 +171,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                                 app.focus = true;
                                 ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
                             }
-                            Ok(files) => app.attach(files),
+                            Ok(files) => app.receive_files(ctx, files),
                             Err(e) => app.error(e),
                         }
                     }
@@ -197,7 +237,8 @@ pub fn compose(app: &mut App, ctx: &Context) {
                         false,
                     );
                     changed |= title.changed();
-                    app.focus |= title.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    app.focus |= app.article.is_none() && title.lost_focus()
+                        && ui.input(|i| i.key_pressed(Key::Enter));
                     ui.separator();
                     ui.cursor().top() - top
                 } else if suggestion.is_some() {
@@ -239,7 +280,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
                         if response.changed() && draft.body.is_empty() && !editing {
                             app.disable_schedule = false;
                         }
-                        if app.focus && app.page == Page::Compose {
+                        if app.article.is_none() && app.focus && app.page == Page::Compose {
                             response.request_focus();
                             app.focus = false;
                         }
@@ -282,7 +323,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
     }
     if cancel {
         app.back(ctx);
-    } else if save && app.page == Page::Compose {
+    } else if save && app.article.is_none() && app.page == Page::Compose {
         app.save(ctx);
         ctx.request_repaint();
     }
@@ -664,6 +705,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                     );
                     if button(ui, "Применить").clicked()
                         || (!app.settings.open
+                            && app.article.is_none()
                             && response.lost_focus()
                             && ui.input(|i| i.key_pressed(Key::Enter)))
                     {
@@ -691,6 +733,30 @@ pub fn detail(app: &mut App, ctx: &Context) {
     let mut toggle_task = None;
     let mut history = false;
     let show_source = !app.moving();
+    if show_source
+        && !app.raw_view
+        && entry.syntax.is_none()
+        && app.article_images.as_ref().map(|(id, _)| *id) != Some(entry.id)
+    {
+        let bindings = if !entry.files.is_empty() && entry.body.contains("stash-image:") {
+            app.db
+                .lock()
+                .unwrap()
+                .article_images(entry.id)
+                .unwrap_or_else(|err| {
+                    error = Some(format!("Не удалось прочитать список иллюстраций. {err}"));
+                    Vec::new()
+                })
+        } else {
+            Vec::new()
+        };
+        app.article_images = Some((entry.id, bindings));
+    }
+    let bindings = app
+        .article_images
+        .as_ref()
+        .filter(|(id, _)| *id == entry.id)
+        .map_or(&[][..], |(_, images)| images.as_slice());
     let mut template_enabled = entry.template;
     let mut apply_template = false;
     let mut file_action = None;
@@ -740,6 +806,37 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         if !app.raw_view {
                             note_syntax::heading(ui, &entry.snippet_title);
                         }
+                        let mut illustrated = std::collections::HashSet::new();
+                        let mut images = thumbnails::ReaderImages::new(
+                            &mut app.reader_images,
+                            &mut app.thumbnails,
+                        );
+                        let mut show_file = |ui: &mut Ui, i: usize, inline: bool| {
+                            let file = &entry.files[i];
+                            let editable = entry.trashed_at.is_none();
+                            #[cfg(windows)]
+                            let mut ocr = |ui: &mut Ui| {
+                                if ocr_supported(&file.name) && ocr_controls(
+                                    ui, app.recognition.items.get(&i), editable, inline,
+                                ) {
+                                    retry = Some((entry.id, i));
+                                }
+                            };
+                            #[cfg(not(windows))]
+                            let ocr = |_: &mut Ui| {};
+                            let result = if inline {
+                                attachment::illustration(ui, file, &mut images, editable, colors, ocr)
+                            } else {
+                                let result = attachment::show(ui, file, &mut images, editable, colors);
+                                ocr(ui);
+                                result
+                            };
+                            match result {
+                                Ok(Some(action)) => file_action = Some((i, action)),
+                                Ok(None) => {}
+                                Err(err) => error = Some(err.to_string()),
+                            }
+                        };
                         if !entry.body.is_empty() {
                             if app.raw_view {
                                 fragments::label(
@@ -779,63 +876,23 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                 } else {
                                     app.tasks.for_entry(entry.id)
                                 };
-                                let marker = if app.filter.hidden() {
-                                    markdown::read_only(ui, &entry.body, &tasks);
-                                    None
-                                } else {
-                                    markdown::render(ui, entry.id, &entry.body, &tasks)
-                                };
+                                let (marker, used) = markdown::render_entry(
+                                    ui, entry, &tasks, app.filter.hidden(), bindings,
+                                    |ui, i| show_file(ui, i, true),
+                                );
+                                illustrated = used;
                                 if let Some(marker) = marker {
                                     toggle_task =
                                         tasks.into_iter().find(|t| t.marker == marker).cloned();
                                 }
                             }
                         }
-                        if !entry.files.is_empty() && !entry.body.is_empty() {
+                        if illustrated.len() < entry.files.len() && !entry.body.is_empty() {
                             ui.add_space(12.);
                         }
-                        let mut images = thumbnails::ReaderImages::new(
-                            &mut app.reader_images,
-                            &mut app.thumbnails,
-                        );
-                        for (i, file) in entry.files.iter().enumerate() {
-                            match attachment::show(
-                                ui,
-                                file,
-                                &mut images,
-                                entry.trashed_at.is_none(),
-                                colors,
-                            ) {
-                                Ok(Some(action)) => file_action = Some((i, action)),
-                                Ok(None) => {}
-                                Err(err) => error = Some(err),
-                            }
-                            #[cfg(windows)]
-                            if ocr_supported(&file.name) {
-                                match app.recognition.items.get(&i) {
-                                    Some(Ok(text)) if !text.trim().is_empty() => {
-                                        if compact_button(ui, "Скопировать текст с картинки")
-                                            .clicked()
-                                        {
-                                            ui.ctx().copy_text(text.clone());
-                                        }
-                                    }
-                                    Some(Ok(_)) => {
-                                        ui.label(small("Текст на картинке не найден"));
-                                    }
-                                    Some(Err(err)) if entry.trashed_at.is_none() => {
-                                        if compact_button(ui, "Повторить распознавание")
-                                            .on_hover_text(err)
-                                            .clicked()
-                                        {
-                                            retry = Some((entry.id, i));
-                                        }
-                                    }
-                                    None if entry.trashed_at.is_none() => {
-                                        ui.label(small("Распознавание текста…"));
-                                    }
-                                    _ => {}
-                                }
+                        for i in 0..entry.files.len() {
+                            if !illustrated.contains(&i) {
+                                show_file(ui, i, false);
                             }
                         }
                         ui.add_space(14.);
@@ -914,5 +971,87 @@ pub fn detail(app: &mut App, ctx: &Context) {
             return;
         }
         app.tag_clicked(ctx, query);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{CaptureSource, Draft, Store};
+    use image::ImageEncoder;
+    use stash::location::Location;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    #[test]
+    fn article_reader_opens_inline_images_and_keeps_unplaced_attachments() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let token = "1234567890abcdef1234567890abcdef";
+        let mut bytes = vec![];
+        image::codecs::png::PngEncoder::new(&mut bytes).write_image(
+            &vec![128; 180 * 100 * 3],
+            180,
+            100,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        let draft = Draft {
+            body: format!("# Статья\n\n![Схема](stash-image:{token})\n\nТекст"),
+            files: vec![Incoming::Png(bytes)],
+            ..Draft::default()
+        };
+        let id = db
+            .plan_article(
+                Arc::new(draft),
+                CaptureSource::default(),
+                vec![token.into()],
+            )?
+            .stage(&AtomicBool::new(false))?
+            .commit(&mut db, None)?;
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, db, Location::new(dir.path())?);
+        let frame = |app: &mut App, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 720.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| detail(app, ctx),
+            )
+        };
+        let footer = Id::new(("reader-image", &app.rows[0].files[0].path));
+        let painted = frame(&mut app, vec![]);
+        assert_eq!(app.article_images, Some((id, vec![(0, token.into())])));
+        assert!(ctx.read_response(footer).is_none());
+        let heading = painted
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Статья" => Some(t.pos),
+                _ => None,
+            })
+            .expect("heading above the local illustration");
+        // Stay near the common top edge of the lazy placeholder and actual PNG.
+        let pos = heading + vec2(24., 76.);
+        for pressed in [true, false] {
+            frame(
+                &mut app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(app.viewer.take().is_some());
+        app.rows[0].body = "Без иллюстрации".into();
+        frame(&mut app, vec![]);
+        assert!(ctx.read_response(footer).is_some());
+        Ok(())
     }
 }

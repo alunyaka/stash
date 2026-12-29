@@ -289,7 +289,12 @@ pub fn run(
         }
         let (body, tags): (String, String) =
             content.query_row([article.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let md = catalog.markdown(article, &body, &tags);
+        let images = if !article.files.is_empty() && body.contains("stash-image:") {
+            store.article_images(article.id)?
+        } else {
+            Vec::new()
+        };
+        let md = catalog.markdown(article, &body, &tags, &images);
         write_text(&output.join(&article.path), &md)?;
         progress.entries.fetch_add(1, Ordering::Relaxed);
     }

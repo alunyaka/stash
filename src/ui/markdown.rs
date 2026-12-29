@@ -1,4 +1,5 @@
 //! Markdown preview. Only task checkboxes can request a change to the source.
+mod article;
 mod fold;
 mod live;
 pub(super) use live::style_source;
@@ -240,6 +241,17 @@ struct Block<'a> {
 }
 
 impl Block<'_> {
+    // Flushing the middle of multiline emphasis would also discard its
+    // nesting state. Only a plain paragraph can contain a block illustration.
+    fn plain(&self) -> bool {
+        self.strong == 0
+            && self.italic == 0
+            && self.strike == 0
+            && self.link.is_none()
+            && self.heading.is_none()
+            && self.language.is_none()
+    }
+
     fn append(&mut self, ui: &Ui, text: &str, kind: Inline, quote: bool, colors: &Palette) {
         if text.is_empty() {
             return;
@@ -639,23 +651,52 @@ fn paragraph(
     first_line
 }
 
-pub(super) fn render(ui: &mut Ui, note: i64, body: &str, tasks: &[&Task]) -> Option<usize> {
+pub(super) fn render_entry(
+    ui: &mut Ui,
+    entry: &crate::store::Entry,
+    tasks: &[&Task],
+    read_only: bool,
+    bindings: &[(usize, String)],
+    mut draw: impl FnMut(&mut Ui, usize),
+) -> (Option<usize>, std::collections::HashSet<usize>) {
+    let mut images = article::Images::new(&entry.files, bindings, &mut draw);
+    let marker = render_document(
+        ui,
+        (!read_only).then_some(entry.id),
+        &entry.body,
+        tasks,
+        Some(&mut images),
+    );
+    (marker, images.used)
+}
+
+#[cfg(test)]
+fn render(ui: &mut Ui, note: i64, body: &str, tasks: &[&Task]) -> Option<usize> {
+    render_document(ui, Some(note), body, tasks, None)
+}
+
+fn render_document(
+    ui: &mut Ui,
+    note: Option<i64>,
+    body: &str,
+    tasks: &[&Task],
+    images: Option<&mut article::Images<'_>>,
+) -> Option<usize> {
     ui.push_id(("note-reader", note), |ui| {
         ui.spacing_mut().item_spacing.y = 0.;
-        let mut sections = fold::Sections::new(ui.ctx(), body, note);
-        let marker = render_blocks(ui, body, tasks, Some(&mut sections));
-        ui.ctx()
-            .data_mut(|d| d.remove::<String>(Id::new("jump-heading")));
+        let mut sections = note.map(|id| fold::Sections::new(ui.ctx(), body, id));
+        let marker = render_blocks(ui, body, tasks, sections.as_mut(), images);
+        if note.is_some() {
+            ui.ctx()
+                .data_mut(|d| d.remove::<String>(Id::new("jump-heading")));
+        }
         marker
     })
     .inner
 }
 
 pub(super) fn read_only(ui: &mut Ui, body: &str, tasks: &[&Task]) {
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.;
-        let _ = render_blocks(ui, body, tasks, None);
-    });
+    let _ = render_document(ui, None, body, tasks, None);
 }
 
 fn render_blocks(
@@ -663,6 +704,7 @@ fn render_blocks(
     body: &str,
     tasks: &[&Task],
     mut sections: Option<&mut fold::Sections>,
+    mut images: Option<&mut article::Images<'_>>,
 ) -> Option<usize> {
     let read_only = sections.is_none();
     let colors = palette(ui.ctx());
@@ -676,11 +718,30 @@ fn render_blocks(
     };
     let mut hidden = 0..0;
     let mut table = table::Table::default();
-    for (mut event, mut span) in doc.events() {
-        if sections
+    let mut events = doc.events().peekable();
+    while let Some((mut event, mut span)) = events.next() {
+        let folded = sections
             .as_ref()
-            .is_some_and(|s| s.hidden.contains(&span.start))
+            .is_some_and(|s| s.hidden.contains(&span.start));
+        if let Some((images, token)) = images
+            .as_deref_mut()
+            .zip(article::token(body, &event, &span))
+            .filter(|_| lists.is_empty() && quotes == 0 && block.plain())
         {
+            let index = images.resolve(token);
+            let caption = article::caption(&mut events);
+            events.next_if(|(e, _)| matches!(e, Event::SoftBreak | Event::HardBreak));
+            if !folded {
+                block.flush(ui, lists.len(), quotes, &colors);
+                ui.add_space(Kind::Paragraph.gap(block.previous));
+                ui.push_id(("article-image", span.start), |ui| {
+                    images.show(ui, index, &caption, &colors);
+                });
+                block.previous = Some(Kind::Paragraph);
+            }
+            continue;
+        }
+        if folded {
             continue;
         }
         // Clip the task suffix in the event stream. Parsing the original
@@ -867,6 +928,16 @@ fn render_blocks(
             }
             Event::Code(s) => block.append(ui, &s, Inline::Code, quote, &colors),
             Event::SoftBreak | Event::HardBreak => {
+                if images.is_some()
+                    && depth == 0
+                    && !quote
+                    && block.plain()
+                    && events
+                        .peek()
+                        .is_some_and(|(e, s)| article::token(body, e, s).is_some())
+                {
+                    continue;
+                }
                 block.append(ui, "\n", Inline::Text, quote, &colors);
                 // Keep indentation in pasted snippets outside Markdown fences.
                 if depth == 0 && !quote {

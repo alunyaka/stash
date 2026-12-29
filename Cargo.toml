@@ -1,6 +1,6 @@
 [package]
 name = "stash"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "A local, keyboard-first desktop shelf for notes, snippets, screenshots and files"
 publish = false
@@ -20,6 +20,7 @@ tempfile = "3"
 ttf-parser = "0.25"
 url = "2.5"
 regex = "1.11"
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 similar = "2.7"
 base64 = "0.22.1"

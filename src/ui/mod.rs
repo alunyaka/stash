@@ -18,6 +18,7 @@ pub(crate) mod versions;
 mod viewer;
 pub(crate) use gallery::Gallery;
 pub(crate) use viewer::Viewer;
+pub(crate) mod article;
 mod attachment;
 #[cfg(windows)]
 pub(crate) use attachment::{finish_drag, recent_drag};
@@ -285,6 +286,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     commands::show(app, ctx);
     triage::dialog(app, ctx);
     sources::dialog(app, ctx);
+    article::show(app, ctx);
     transforms::show(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {
         tasks::dialog(app, ctx);

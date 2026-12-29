@@ -120,9 +120,14 @@ fn image(
     cache: &mut thumbnails::ReaderImages<'_>,
     editable: bool,
     colors: Palette,
-) -> Option<Action> {
+    inline: bool,
+) -> (Response, Option<Action>) {
     let width = ui.available_width();
-    let id = Id::new(("reader-image", &file.path));
+    let id = if inline {
+        ui.make_persistent_id(("article-image", &file.path))
+    } else {
+        Id::new(("reader-image", &file.path))
+    };
     let resize = id.with("resize");
     let pending = ui.data(|d| d.get_temp::<u8>(resize));
     let source = ui
@@ -162,12 +167,16 @@ fn image(
     }
     drag(&response, file);
     if response.clicked() {
-        return Some(Action::View);
+        return (response, Some(Action::View));
     }
     let hovered = response.hovered();
-    response
+    let response = response
         .on_hover_cursor(CursorIcon::ZoomIn)
-        .on_hover_text(hint("Открыть изображение"));
+        .on_hover_text(hint(if inline {
+            "Открыть изображение · Правый клик — действия"
+        } else {
+            "Открыть изображение"
+        }));
     if editable {
         let corner = Rect::from_center_size(rect.right_bottom() - vec2(12., 12.), Vec2::splat(24.));
         let grip = ui
@@ -195,7 +204,7 @@ fn image(
         } else if grip.drag_stopped() {
             let value = ui.data_mut(|d| d.remove_temp::<u8>(resize));
             if value.is_some() {
-                return Some(Action::Width(value));
+                return (response, Some(Action::Width(value)));
             }
         }
         if let Some(value) = pending.filter(|_| grip.dragged()) {
@@ -211,6 +220,21 @@ fn image(
         }
         grip.on_hover_text("Потяните за угол, чтобы изменить ширину");
     }
+    (response, None)
+}
+
+fn widths(ui: &mut Ui, file: &Attachment) -> Option<Action> {
+    for (pct, name) in [
+        (None, "Авто"),
+        (Some(25), "25 %"),
+        (Some(50), "50 %"),
+        (Some(75), "75 %"),
+        (Some(100), "100 %"),
+    ] {
+        if ui.selectable_label(file.width_pct == pct, name).clicked() {
+            return Some(Action::Width(pct));
+        }
+    }
     None
 }
 
@@ -224,19 +248,58 @@ fn size_menu(ui: &mut Ui, file: &Attachment, c: Palette) -> Option<Action> {
     popup_below_widget(ui, id, &button, PopupCloseBehavior::CloseOnClick, |ui| {
         ui.set_min_width(130.);
         ui.label(small("Ширина в записи").color(c.muted));
-        for (pct, name) in [
-            (None, "Авто"),
-            (Some(25), "25 %"),
-            (Some(50), "50 %"),
-            (Some(75), "75 %"),
-            (Some(100), "100 %"),
-        ] {
-            if ui.selectable_label(file.width_pct == pct, name).clicked() {
-                result = Some(Action::Width(pct));
-            }
-        }
+        result = widths(ui, file);
     });
     result
+}
+
+/// Article illustrations use the same local thumbnail, drag handle and viewer.
+/// Keep file-management controls out of the running article text.
+pub(super) fn illustration(
+    ui: &mut Ui,
+    file: &Attachment,
+    cache: &mut thumbnails::ReaderImages<'_>,
+    editable: bool,
+    c: Palette,
+    extra: impl FnOnce(&mut Ui),
+) -> std::io::Result<Option<Action>> {
+    let (response, mut action) = image(ui, file, cache, editable, c, true);
+    let mut result = Ok(());
+    response.context_menu(|ui| {
+        ui.set_max_width(320.);
+        ui.add(
+            Label::new(small(format!("{} · {}", file.name, size(file.size))).color(c.muted))
+                .truncate(),
+        );
+        ui.separator();
+        if ui.button("Открыть изображение").clicked() {
+            action = Some(Action::View);
+            ui.close_menu();
+        }
+        if editable {
+            ui.menu_button("Ширина в записи", |ui| {
+                if let Some(width) = widths(ui, file) {
+                    action = Some(width);
+                    ui.close_menu();
+                }
+            });
+            if ui.button("Переименовать файл").clicked() {
+                action = Some(Action::Rename);
+                ui.close_menu();
+            }
+        }
+        #[cfg(windows)]
+        if ui.button("Сохранить копию как…").clicked() {
+            result = save_copy(file);
+            ui.close_menu();
+        }
+        if ui.button("Показать в папке").clicked() {
+            result = reveal(&file.path);
+            ui.close_menu();
+        }
+        extra(ui);
+    });
+    result.map(|()| action)
 }
 
 pub(super) fn show(
@@ -248,7 +311,7 @@ pub(super) fn show(
 ) -> std::io::Result<Option<Action>> {
     let photo = is_image(&file.name);
     let mut action = if photo {
-        image(ui, file, cache, editable, c)
+        image(ui, file, cache, editable, c, false).1
     } else {
         None
     };

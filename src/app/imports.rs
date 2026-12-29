@@ -112,6 +112,7 @@ impl ImportJob {
 }
 
 pub(super) enum Source {
+    Article,
     Compose,
     Edit,
     Merge(Vec<i64>),
@@ -122,6 +123,20 @@ pub(super) enum Source {
 impl App {
     pub(super) fn importing(&self) -> bool {
         self.import.is_some() || self.quick.importing()
+    }
+
+    pub(crate) fn import_article(&mut self, ctx: &Context, article: crate::article::Article) {
+        let plan = self.db.lock().unwrap().plan_article(
+            Arc::new(article.draft),
+            article.source,
+            article.tokens,
+        );
+        match plan
+            .and_then(|plan| ImportJob::launch(ctx, SaveTo::New, plan).map_err(|(_, err)| err))
+        {
+            Ok(job) => self.import = Some((Source::Article, job)),
+            Err(err) => self.error(format!("Статья не сохранена. {err:#}")),
+        }
     }
 
     pub(super) fn import_draft(&mut self, ctx: &Context, body: String, destination: SaveTo) {
@@ -194,6 +209,17 @@ impl App {
                 self.active_draft().files = job.files();
             }
             match source {
+                Source::Article => match result {
+                    Ok(id) => {
+                        self.select_filter(Filter::Notes);
+                        self.changed();
+                        if self.select_by_id(id) {
+                            self.navigate(Page::Detail);
+                        }
+                        self.say("Статья сохранена в заметках");
+                    }
+                    Err(err) => self.error(format!("Статья не сохранена. {err:#}")),
+                },
                 Source::Merge(ids) => match result {
                     Ok(id) => {
                         self.end_selection();
