@@ -3313,3 +3313,154 @@ fn tray_wakes_for_reminders_and_popups_without_drawing_the_library() {
     assert!(s.frame(RawInput::default()).shapes.is_empty());
     assert_eq!(s.app.reminders.len(), 1);
 }
+
+#[test]
+fn transforms_selection_in_editor_with_preview_cancel_and_undo() {
+    use egui::text::{CCursor, CCursorRange};
+    let mut s = Session::new();
+    resize_main_window(&mut s, 1200., 730.);
+    s.key(CTRL, Key::N);
+    let text = "Я 🙂 abc тест";
+    s.event(Event::Text(text.into()));
+    let id = egui::Id::new("draft");
+    let mut state = egui::TextEdit::load_state(&s.ctx, id).unwrap();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::two(CCursor::new(4), CCursor::new(7))));
+    state.store(&s.ctx, id);
+    let preview = |s: &mut Session| {
+        s.key(CTRL, Key::K);
+        s.event(Event::Text("Кодировать в Base64".into()));
+        s.key(Modifiers::NONE, Key::Enter);
+        assert!(s.app.transform.is_some());
+        assert_eq!(s.app.draft.body, text);
+    };
+    preview(&mut s);
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.transform.is_none());
+    assert_eq!(s.app.draft.body, text);
+    preview(&mut s);
+    await_transform(&mut s);
+    s.key(CTRL | Modifiers::SHIFT, Key::Enter);
+    assert!(s.app.page == Page::Compose && s.app.rows.is_empty());
+    assert_eq!(s.app.draft.body, "Я 🙂 YWJj тест");
+    // Let egui retire the modal layer and return focus to the editor.
+    s.frame(RawInput::default());
+    assert!(s.ctx.memory(|m| m.has_focus(id)));
+    s.key(CTRL, Key::Z);
+    assert_eq!(s.app.draft.body, text);
+}
+
+#[test]
+fn transforms_reader_copy_is_explicit_and_never_replaces_saved_text() {
+    let mut s = Session::new();
+    resize_main_window(&mut s, 1200., 730.);
+    insert_note(&mut s, "YWJj", vec![]);
+    s.key(CTRL, Key::K);
+    s.event(Event::Text("Декодировать Base64".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.transform.is_some());
+    s.key(CTRL | Modifiers::SHIFT, Key::Enter);
+    assert!(s.app.transform.is_some());
+    await_transform(&mut s);
+    let result = s.event(Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        pressed: true,
+        repeat: false,
+        modifiers: CTRL,
+    });
+    assert!(result
+        .platform_output
+        .commands
+        .contains(&egui::OutputCommand::CopyText("abc".into())));
+    assert!(s.app.transform.is_none());
+    assert_eq!(s.app.rows[0].body, "YWJj");
+    assert!(!s.app.has_draft());
+}
+
+#[test]
+fn transforms_right_click_uses_selected_text_and_only_changes_the_draft() {
+    fn select(s: &mut Session, text: &str, from: usize, to: usize) -> egui::Pos2 {
+        let shape = s
+            .frame(RawInput::default())
+            .shapes
+            .into_iter()
+            .filter_map(|item| match item.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t),
+                _ => None,
+            })
+            .max_by_key(|t| t.pos.x as i32)
+            .expect("reader text");
+        let at = |i| {
+            shape.pos
+                + shape
+                    .galley
+                    .pos_from_ccursor(egui::text::CCursor::new(i))
+                    .center()
+                    .to_vec2()
+        };
+        let start = at(from);
+        let end = at(to);
+        drag_to(s, start, end, false);
+        at(from + 1)
+    }
+
+    let mut s = Session::new();
+    insert_note(&mut s, "Было", vec![]);
+    s.key(CTRL, Key::E);
+    s.key(CTRL, Key::A);
+    let body = "Проверь код завтра.";
+    s.event(Event::Text(body.into()));
+    s.frame(RawInput::default());
+    let pos = select(&mut s, body, 8, 11);
+    click(&mut s, pos, egui::PointerButton::Secondary);
+    click_label(&mut s, "Преобразовать текст…");
+    assert!(s.app.transform.is_some());
+    await_transform(&mut s);
+    click_label(&mut s, "Заменить выделение");
+    assert!(s.app.transform.is_none());
+    assert_eq!(s.app.active_draft().body, "Проверь 0LrQvtC0 завтра.");
+    assert_eq!(
+        s.app.db.lock().unwrap().search("", false, 1).unwrap()[0].body,
+        "Было"
+    );
+}
+
+fn await_transform(s: &mut Session) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.app.transform.as_ref().unwrap().result().is_none() {
+        assert!(Instant::now() < deadline, "no preview");
+        thread::sleep(Duration::from_millis(2));
+        s.frame(RawInput::default());
+    }
+    s.frame(RawInput::default());
+}
+
+#[test]
+fn transforms_regex_typing_updates_the_preview_without_mutating_the_draft() {
+    let mut s = Session::new();
+    s.key(CTRL, Key::N);
+    s.event(Event::Text("x1 x2".into()));
+    s.key(CTRL, Key::K);
+    s.event(Event::Text("regex".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.transform.is_some());
+    s.frame(RawInput::default());
+    s.event(Event::Text(r"\d".into()));
+    await_transform(&mut s);
+    assert_eq!(
+        s.app
+            .transform
+            .as_ref()
+            .unwrap()
+            .result()
+            .unwrap()
+            .as_deref()
+            .unwrap(),
+        "x x"
+    );
+    assert_eq!(s.app.draft.body, "x1 x2");
+    s.key(CTRL | Modifiers::SHIFT, Key::Enter);
+    assert_eq!(s.app.draft.body, "x x");
+}

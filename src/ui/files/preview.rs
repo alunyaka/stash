@@ -83,6 +83,10 @@ pub(crate) struct Preview {
 }
 
 impl Preview {
+    pub(in crate::ui) fn page_text(&self) -> Option<&str> {
+        self.result.get()?.as_ref().ok().map(|p| p.text.as_str())
+    }
+
     pub(super) fn open(ctx: &Context, index: usize, file: &Attachment) -> Self {
         let mut preview = Self {
             path: file.path.clone(),

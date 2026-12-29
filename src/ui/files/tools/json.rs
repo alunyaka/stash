@@ -83,6 +83,10 @@ pub(super) fn pretty(text: &str) -> anyhow::Result<Json> {
     Ok(Json { text: out, lines })
 }
 
+pub(in crate::ui) fn pretty_text(text: &str) -> anyhow::Result<String> {
+    Ok(pretty(text)?.text)
+}
+
 impl Json {
     pub fn show(&self, ui: &mut Ui, c: Palette) {
         ui.horizontal(|ui| {

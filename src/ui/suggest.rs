@@ -434,15 +434,43 @@ pub(super) fn field(
     if inserting {
         insert_at(ui.ctx(), id, text, "[[");
     }
+    // egui places a caret on secondary press. Keep the range the user
+    // right-clicked so the menu and the eventual edit share one selection.
+    let editor = id == Id::new("draft") || id == Id::new("edit-body");
+    let preserve = (editor && ui.input(|i| i.pointer.secondary_pressed()))
+        .then(|| TextEdit::load_state(ui.ctx(), id))
+        .flatten()
+        .and_then(|state| state.cursor.char_range())
+        .filter(|r| r.primary.index != r.secondary.index);
     let mut out = draw(ui, text);
+    if let Some(range) =
+        preserve.filter(|_| out.response.contains_pointer() && !out.response.changed())
+    {
+        out.state.cursor.set_char_range(Some(range));
+        out.cursor_range = out.state.cursor.range(&out.galley);
+        out.state.clone().store(ui.ctx(), id);
+    }
     if inserting {
         out.response.mark_changed();
     }
-    if matches!(source, Source::Body | Source::TaskTitle) {
+    let selected = out
+        .state
+        .cursor
+        .char_range()
+        .filter(|r| editor && r.primary.index != r.secondary.index);
+    let links = matches!(source, Source::Body | Source::TaskTitle);
+    if links || selected.is_some() {
         out.response.context_menu(|ui| {
-            if ui
-                .button(format!("{}   Вставить ссылку…", icon::LINK))
-                .clicked()
+            if let Some(range) = selected {
+                let [start, end] = range.sorted();
+                let selected_text = text.char_range(start.index..end.index);
+                crate::ui::transforms::menu(ui, selected_text);
+                // crate::ui::fragments::editor(ui, selected_text);
+            }
+            if links
+                && ui
+                    .button(format!("{}   Вставить ссылку…", icon::LINK))
+                    .clicked()
             {
                 ui.ctx().data_mut(|d| d.insert_temp(start_link, true));
                 ui.close_menu();

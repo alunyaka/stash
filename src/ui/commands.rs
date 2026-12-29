@@ -1,10 +1,11 @@
-//! Keyboard-first actions. Only build the menu on demand. A command never
-//! stores note text, the clipboard or an absolute path.
+//! Keyboard-first actions. Only build the menu on demand. A reader selection
+//! may live in the open palette. Commands never persist it or read the clipboard.
 use super::*;
 use stash::store::{links::Target, Filter, ShelfAction};
 
 #[derive(Clone)]
 enum Action {
+    Transform(Option<transforms::Op>),
     Focus,
     Top,
     Density,
@@ -47,6 +48,7 @@ pub(crate) struct Menu {
     fresh: bool,
     focus: Option<Id>,
     recent: Option<bool>,
+    read_only: Option<String>,
 }
 
 impl Menu {
@@ -271,6 +273,23 @@ impl App {
                 );
             }
         }
+        // menu.read_only = crate::ui::fragments::read_selection(ctx);
+        if transforms::available(self) || menu.read_only.is_some() {
+            menu.add(
+                icon::MAGIC_WAND,
+                "Преобразовать текст…",
+                "Текст",
+                Action::Transform(None),
+            );
+            for &op in transforms::Op::ALL {
+                menu.add(
+                    icon::MAGIC_WAND,
+                    op.title(),
+                    "Текст",
+                    Action::Transform(Some(op)),
+                );
+            }
+        }
         menu.add(
             icon::SIDEBAR,
             if self.focus_mode {
@@ -318,8 +337,9 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn perform(&mut self, ctx: &Context, action: Action) {
+    fn perform(&mut self, ctx: &Context, action: Action, read_only: Option<String>) {
         match action {
+            Action::Transform(op) => transforms::open(self, ctx, op, read_only),
             Action::New => {
                 self.select_filter(Filter::Notes);
                 self.navigate(Page::Compose);
@@ -560,7 +580,7 @@ pub(super) fn show(app: &mut App, ctx: &Context) {
             ctx.memory_mut(|m| m.request_focus(id));
         }
     } else if let Some(i) = menu.hits.get(menu.selected).filter(|_| go) {
-        app.perform(ctx, menu.options[*i].action.clone());
+        app.perform(ctx, menu.options[*i].action.clone(), menu.read_only);
     } else {
         app.commands = Some(menu);
     }

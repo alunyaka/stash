@@ -9,6 +9,7 @@ mod finder;
 mod font_catalog;
 pub(crate) mod fonts;
 mod gallery;
+pub(crate) mod transforms;
 pub(crate) use files::Files;
 mod file_rename;
 pub(crate) use file_rename::FileRename;
@@ -279,6 +280,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     templates::show(app, ctx);
     commands::show(app, ctx);
     triage::dialog(app, ctx);
+    transforms::show(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {
         tasks::dialog(app, ctx);
     }

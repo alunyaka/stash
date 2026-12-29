@@ -1,7 +1,7 @@
 //! Read-only operations on saved files and snippets. Reuse the current
 //! viewport and run decoding and computation on a worker.
 mod diff;
-mod json;
+pub(in crate::ui) mod json;
 use super::*;
 use crate::store::{links::Target, Store};
 use std::sync::{Arc, Mutex, OnceLock};

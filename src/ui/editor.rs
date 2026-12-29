@@ -57,6 +57,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
     let mut save = app.confirm.is_none()
         && app.commands.is_none()
         && app.template_form.is_none()
+        && app.transform.is_none()
         && !app.settings.open
         && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
     TopBottomPanel::top("composer")

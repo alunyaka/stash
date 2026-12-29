@@ -92,6 +92,7 @@ pub struct App {
     autosave: autosave::Autosave,
     undo: Option<Undo>,
     pub(crate) commands: Option<ui::commands::Menu>,
+    pub(crate) transform: Option<ui::transforms::Dialog>,
     pub(crate) tabs: ui::tabs::Tabs,
     pub(crate) db: Arc<Mutex<Store>>,
     location: Location,
@@ -204,6 +205,7 @@ impl App {
             autosave: Default::default(),
             undo: None,
             commands: None,
+            transform: None,
             tabs: Default::default(),
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
@@ -344,6 +346,7 @@ impl App {
         // task/file slots. Never apply them to rows from another snapshot.
         self.commands = None;
         self.template_form = None;
+        self.transform = None;
         self.link_dialog = None;
         self.review.dialog = None;
         self.library_search.invalidate();
@@ -755,6 +758,7 @@ impl App {
             self.review.enabled = false;
         }
         self.commands = None;
+        self.transform = None;
         if self.editing() {
             return;
         }
@@ -1055,6 +1059,7 @@ impl App {
     // A star never changes the note text, links, tags, OCR or reminders.
     fn star_changed(&mut self, id: i64, value: bool, active: bool) {
         self.commands = None;
+        self.transform = None;
         self.finder.invalidate();
         self.library_search.invalidate();
         self.overview.reset();
@@ -2027,6 +2032,7 @@ impl App {
             || self.review.dialog.is_some()
             || self.viewer.is_some()
             || self.commands.is_some()
+            || self.transform.is_some()
             || self.history.is_some()
             || self.template_form.is_some()
             || self.file_browser.dialog.is_some()
@@ -2052,7 +2058,7 @@ impl App {
         }
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, k));
-        if self.commands.is_some() {
+        if self.commands.is_some() || self.transform.is_some() {
             return;
         }
         if self.confirm.is_none() && ctrl(Key::K) {
@@ -2243,6 +2249,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.viewer = None;
             self.commands = None;
+            self.transform = None;
             self.history = None;
             self.template_form = None;
             self.file_browser.dialog = None;
