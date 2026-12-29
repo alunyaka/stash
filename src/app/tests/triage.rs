@@ -223,3 +223,48 @@ fn completion_does_not_submit_and_holding_archive_does_not_skip_entries() {
     s.key(Modifiers::NONE, Key::Escape);
     assert!(s.app.reviewing() && s.app.confirm.is_none());
 }
+
+#[test]
+fn narrow_toolbar_wraps_actions_without_displacing_the_reader() {
+    let mut s = Session::new();
+    insert_note(&mut s, "Reader", vec![]);
+    review(&mut s);
+    for width in [1110., 800., 1500.] {
+        let frame = || RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 690.),
+            )),
+            ..Default::default()
+        };
+        s.frame(frame());
+        let output = s.frame(frame());
+        let labels = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains(" · ") => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for label in [
+            "Теги · T",
+            "Повторить · R",
+            "Задача · D",
+            "Сниппет · S",
+            "Объединить · M",
+            "Архив · A",
+            "Корзина · Del",
+        ] {
+            let item = labels
+                .iter()
+                .find(|t| t.galley.text() == label)
+                .unwrap_or_else(|| panic!("missing {label} at {width}"));
+            assert!(
+                item.pos.y < 130. && item.pos.x + item.galley.size().x < width,
+                "{label} at {:?}, width {width}",
+                item.pos
+            );
+        }
+    }
+}

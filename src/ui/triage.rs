@@ -34,9 +34,7 @@ pub(super) fn bar(app: &mut App, ctx: &Context) {
                         (Archive, "Архив · A", count > 0),
                         (Trash, "Корзина · Del", count > 0),
                     ] {
-                        let mut button = ui
-                            .add_enabled_ui(enabled, |ui| compact_button(ui, label))
-                            .inner;
+                        let mut button = compact_action(ui, label, enabled);
                         if action == Repeat {
                             button = button
                                 .on_hover_text(format!("#{}", app.review.last.join(" #")))

@@ -2250,6 +2250,7 @@ impl eframe::App for App {
             self.viewer = None;
             self.commands = None;
             self.transform = None;
+            self.review.dialog = None;
             self.history = None;
             self.template_form = None;
             self.file_browser.dialog = None;

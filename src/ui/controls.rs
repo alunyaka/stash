@@ -72,6 +72,14 @@ enum Kind {
 }
 
 fn action(ui: &mut Ui, label: String, kind: Kind) -> Response {
+    action_enabled(ui, label, kind, true)
+}
+
+pub(super) fn compact_action(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    action_enabled(ui, label.to_owned(), Kind::Compact, enabled)
+}
+
+fn action_enabled(ui: &mut Ui, label: String, kind: Kind, enabled: bool) -> Response {
     let c = palette(ui.ctx());
     let filled = matches!(kind, Kind::Primary | Kind::Destructive);
     let (rest, ink, height) = match kind {
@@ -133,6 +141,9 @@ fn action(ui: &mut Ui, label: String, kind: Kind) -> Response {
     // Keep egui's button semantics, including disabled and keyboard states.
     // Setting a fixed Button::fill would override all three widget visuals.
     ui.scope(|ui| {
+        if !enabled {
+            ui.disable();
+        }
         let widgets = &mut ui.visuals_mut().widgets;
         widgets.inactive.weak_bg_fill = rest;
         widgets.hovered.weak_bg_fill = hover;
