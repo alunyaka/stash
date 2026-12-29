@@ -230,7 +230,7 @@ impl Filter {
                     } else {
                         job.append(&row.text, 0., format);
                     }
-                    ui.add(Label::new(job).extend().selectable(true));
+                    crate::ui::fragments::label(ui, Label::new(job).extend(), Some(row.number));
                 });
             }
         });

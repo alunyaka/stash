@@ -347,7 +347,7 @@ impl Preview {
                 if let Some(find) = &mut self.find {
                     find.paint(ui, page.start, &galley, c);
                 }
-                let response = ui.add(Label::new(galley).selectable(true));
+                let response = fragments::label(ui, Label::new(galley), lines.map(|l| l.first));
                 if align == Some(Align::BOTTOM) {
                     let end = Rect::from_min_size(response.rect.left_bottom(), Vec2::ZERO);
                     ui.scroll_to_rect(end, Some(Align::BOTTOM));

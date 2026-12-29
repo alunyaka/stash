@@ -273,7 +273,9 @@ impl App {
                 );
             }
         }
-        // menu.read_only = crate::ui::fragments::read_selection(ctx);
+        if matches!(self.page, Page::List | Page::Detail | Page::Files) {
+            menu.read_only = fragments::read_selection(ctx);
+        }
         if transforms::available(self) || menu.read_only.is_some() {
             menu.add(
                 icon::MAGIC_WAND,

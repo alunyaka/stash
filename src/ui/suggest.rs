@@ -465,7 +465,7 @@ pub(super) fn field(
                 let [start, end] = range.sorted();
                 let selected_text = text.char_range(start.index..end.index);
                 crate::ui::transforms::menu(ui, selected_text);
-                // crate::ui::fragments::editor(ui, selected_text);
+                crate::ui::fragments::editor(ui, selected_text);
             }
             if links
                 && ui

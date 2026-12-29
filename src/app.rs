@@ -93,6 +93,7 @@ pub struct App {
     undo: Option<Undo>,
     pub(crate) commands: Option<ui::commands::Menu>,
     pub(crate) transform: Option<ui::transforms::Dialog>,
+    pub(crate) fragment: Option<ui::fragments::Dialog>,
     pub(crate) tabs: ui::tabs::Tabs,
     pub(crate) db: Arc<Mutex<Store>>,
     location: Location,
@@ -206,6 +207,7 @@ impl App {
             undo: None,
             commands: None,
             transform: None,
+            fragment: None,
             tabs: Default::default(),
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
@@ -333,7 +335,7 @@ impl App {
         self.notice = Some((text.to_owned(), Instant::now() + Duration::from_secs(3)));
     }
 
-    fn changed(&mut self) {
+    pub(crate) fn changed(&mut self) {
         self.undo = None;
         #[cfg(windows)]
         self.recognition.invalidate();
@@ -346,6 +348,7 @@ impl App {
         // task/file slots. Never apply them to rows from another snapshot.
         self.commands = None;
         self.template_form = None;
+        self.fragment = None;
         self.transform = None;
         self.link_dialog = None;
         self.review.dialog = None;
@@ -2033,6 +2036,7 @@ impl App {
             || self.viewer.is_some()
             || self.commands.is_some()
             || self.transform.is_some()
+            || self.fragment.is_some()
             || self.history.is_some()
             || self.template_form.is_some()
             || self.file_browser.dialog.is_some()
@@ -2058,7 +2062,7 @@ impl App {
         }
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, k));
-        if self.commands.is_some() || self.transform.is_some() {
+        if self.commands.is_some() || self.transform.is_some() || self.fragment.is_some() {
             return;
         }
         if self.confirm.is_none() && ctrl(Key::K) {
@@ -2186,7 +2190,7 @@ impl App {
                     && egui::TextEdit::load_state(ctx, id)
                         .and_then(|s| s.cursor.char_range())
                         .is_some_and(|range| range.primary.index != range.secondary.index);
-                if !selecting {
+                if !selecting && !ui::fragments::has_selection(ctx) {
                     self.copy_selected(ctx);
                 }
             }
@@ -2251,6 +2255,7 @@ impl eframe::App for App {
             self.commands = None;
             self.transform = None;
             self.review.dialog = None;
+            self.fragment = None;
             self.history = None;
             self.template_form = None;
             self.file_browser.dialog = None;

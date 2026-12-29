@@ -543,7 +543,7 @@ fn code_block(ui: &mut Ui, lang: &str, code: &str, colors: &Palette, cache_code:
                         colors,
                         fonts::code(ui.ctx(), 14.),
                     );
-                    ui.add(Label::new(job).extend().selectable(true));
+                    super::fragments::label(ui, Label::new(job).extend(), None);
                 });
         });
 }
@@ -566,8 +566,8 @@ fn paragraph(
         .iter()
         .any(|kind| *kind != Inline::Text)
         .then(|| ui.painter().add(Shape::Noop));
-    let response = ui.add(Label::new(galley.clone()).selectable(true));
-    if let Some(section) = section {
+    let response = super::fragments::label(ui, Label::new(galley.clone()), None);
+    if let Some(section) = section.filter(|_| !super::fragments::has_selection(ui.ctx())) {
         section.menu(&response, &galley.job.text);
     }
     if let Some(layer) = background {

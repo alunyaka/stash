@@ -2885,6 +2885,7 @@ fn file_page_rename_uses_name_without_extension_and_refreshes_library() {
 }
 
 mod export;
+mod fragments;
 mod links;
 mod log_tools;
 mod search;

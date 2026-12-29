@@ -226,10 +226,10 @@ pub(super) fn editor(
 pub(super) fn read(ui: &mut Ui, text: &str, syntax: &str) {
     let c = palette(ui.ctx());
     if syntax == "text" {
-        ui.add(
-            Label::new(RichText::new(text).font(fonts::note(ui.ctx(), 16., false)))
-                .wrap()
-                .selectable(true),
+        fragments::label(
+            ui,
+            Label::new(RichText::new(text).font(fonts::note(ui.ctx(), 16., false))).wrap(),
+            None,
         );
         return;
     }
@@ -272,7 +272,7 @@ pub(super) fn read(ui: &mut Ui, text: &str, syntax: &str) {
                                 c.muted,
                             );
                         }
-                        ui.add(Label::new(galley).extend().selectable(true));
+                        fragments::label(ui, Label::new(galley).extend(), None);
                     });
                 });
         });

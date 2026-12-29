@@ -6,7 +6,7 @@ mod index;
 pub use index::LibraryIndex;
 pub mod source;
 mod visits;
-pub(super) use bindings::{init, move_files, move_tasks};
+pub(super) use bindings::{connect_snippet, init, move_files, move_tasks};
 
 use super::{tasks, Store};
 use anyhow::Result;
@@ -49,6 +49,7 @@ pub struct Links {
     positions: HashMap<Target, usize>,
     names: HashMap<String, Target>,
     manual: HashSet<(Target, Target)>,
+    lines: HashMap<(Target, Target), usize>,
     missing: HashMap<Target, Vec<String>>,
     reserved: HashSet<String>,
     previews: HashMap<Target, Arc<str>>,
@@ -158,6 +159,10 @@ impl Links {
 
     pub fn has_links(&self, target: Target) -> bool {
         self.from.contains_key(&target) || self.to.contains_key(&target)
+    }
+
+    pub fn source_line(&self, source: Target, destination: Target) -> Option<usize> {
+        self.lines.get(&(source, destination)).copied()
     }
 
     pub fn manual(&self, source: Target, destination: Target) -> bool {
@@ -416,7 +421,10 @@ impl Links {
                 self.connect_pair(*source, dest);
             }
         }
-        let mut stmt = tx.prepare("SELECT source,destination FROM wiki_edges ORDER BY rowid")?;
+        let mut stmt = tx.prepare(
+            "SELECT e.source,e.destination,l.line FROM wiki_edges e
+            LEFT JOIN wiki_edge_lines l USING(source,destination) ORDER BY e.rowid",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let (Some(&source), Some(&dest)) = (
@@ -427,6 +435,9 @@ impl Links {
             };
             if self.get(source).is_some() && self.get(dest).is_some() {
                 self.manual.insert((source, dest));
+                if let Some(line) = row.get::<_, Option<usize>>(2)? {
+                    self.lines.insert((source, dest), line);
+                }
                 if edges.insert((source, dest)) {
                     self.connect_pair(source, dest);
                 }

@@ -58,6 +58,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
         && app.commands.is_none()
         && app.template_form.is_none()
         && app.transform.is_none()
+        && app.fragment.is_none()
         && !app.settings.open
         && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
     TopBottomPanel::top("composer")
@@ -737,12 +738,13 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         }
                         if !entry.body.is_empty() {
                             if app.raw_view {
-                                ui.add(
+                                fragments::label(
+                                    ui,
                                     Label::new(
                                         RichText::new(&entry.body).font(fonts::code(ui.ctx(), 14.)),
                                     )
-                                    .selectable(true)
                                     .wrap(),
+                                    None,
                                 );
                             } else if let Some(language) = entry.syntax.as_deref() {
                                 if entry.trashed_at.is_none() {

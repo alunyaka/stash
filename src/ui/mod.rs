@@ -8,6 +8,7 @@ mod files;
 mod finder;
 mod font_catalog;
 pub(crate) mod fonts;
+pub(crate) mod fragments;
 mod gallery;
 pub(crate) mod transforms;
 pub(crate) use files::Files;
@@ -248,6 +249,7 @@ pub fn render(app: &mut App, ctx: &Context) {
         links::trail(app, ctx);
         triage::bar(app, ctx);
     }
+    fragments::begin(app, ctx);
     match app.page {
         Page::Tag | Page::Search => {
             CentralPanel::default()
@@ -273,6 +275,7 @@ pub fn render(app: &mut App, ctx: &Context) {
         Page::Compose => editor::compose(app, ctx),
         _ => editor::detail(app, ctx),
     }
+    fragments::show(app, ctx);
     viewer::show(app, ctx);
     versions::show(app, ctx);
     files::tools::show(app, ctx);

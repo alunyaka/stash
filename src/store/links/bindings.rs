@@ -40,7 +40,13 @@ pub(in crate::store) fn init(db: &Connection) -> Result<()> {
              destination INTEGER NOT NULL REFERENCES wiki_nodes ON DELETE CASCADE,
              PRIMARY KEY (source, destination)
          );
-         CREATE INDEX IF NOT EXISTS wiki_edges_dest ON wiki_edges(destination);",
+         CREATE INDEX IF NOT EXISTS wiki_edges_dest ON wiki_edges(destination);
+         CREATE TABLE IF NOT EXISTS wiki_edge_lines (
+             source INTEGER NOT NULL, destination INTEGER NOT NULL,
+             line INTEGER NOT NULL CHECK(line > 0),
+             PRIMARY KEY (source, destination),
+             FOREIGN KEY (source, destination) REFERENCES wiki_edges ON DELETE CASCADE
+         );",
     )?;
     Ok(())
 }
@@ -96,6 +102,32 @@ impl Target {
             .prepare_cached("SELECT id FROM wiki_nodes WHERE entry_id=? AND kind=? AND slot=?")?
             .query_row(addr, |r| r.get(0))?)
     }
+}
+
+pub(in crate::store) fn connect_snippet(
+    tx: &Transaction<'_>,
+    id: i64,
+    target: Target,
+    line: Option<usize>,
+) -> Result<()> {
+    target.check(tx)?;
+    let source = Target::Snippet(id).node(tx)?;
+    let destination = target.node(tx)?;
+    tx.execute(
+        "INSERT INTO wiki_edges(source,destination) VALUES(?,?)",
+        [source, destination],
+    )?;
+    if let Some(n) = line {
+        ensure!(
+            matches!(target, Target::File(..)) && n > 0,
+            "Некорректная строка файла"
+        );
+        tx.execute(
+            "INSERT INTO wiki_edge_lines(source,destination,line) VALUES(?,?,?)",
+            params![source, destination, n],
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn set_link(

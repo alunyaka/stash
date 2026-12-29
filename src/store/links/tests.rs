@@ -401,3 +401,35 @@ fn anchors_bind_targets_and_respect_literal_names() -> Result<()> {
     assert_eq!(anchor, Anchor::Heading("Итоги".into()));
     Ok(())
 }
+
+#[test]
+fn snippet_source_tracks_file_identity_without_changing_the_code() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path())?;
+    let path = dir.path().join("trace.log");
+    std::fs::write(&path, "1\n2\n3\n")?;
+    let source = db.insert(&Draft {
+        files: vec![Incoming::File(path)],
+        ..Default::default()
+    })?;
+    let mut code = note("2\n3");
+    code.tags.push("snippets/text".into());
+    let file = File(source, 0);
+    assert!(db
+        .insert_linked_snippet(&code, File(source, 1), Some(2))
+        .is_err());
+    let id = db.insert_linked_snippet(&code, file, Some(2))?;
+    let snippet = Snippet(id);
+    drop(db);
+    let db = Store::open(dir.path())?;
+    let links = db.links()?;
+    assert_eq!(links.source_line(snippet, file), Some(2));
+    assert_eq!(links.backlinks(file)[0].target, snippet);
+    let snippets = db.search_filtered("", crate::store::Filter::Snippets, 10, true)?;
+    assert_eq!(snippets.len(), 1);
+    assert_eq!(snippets[0].body, "2\n3");
+    db.set_link(snippet, file, false)?;
+    db.set_link(snippet, file, true)?;
+    assert_eq!(db.links()?.source_line(snippet, file), None);
+    Ok(())
+}

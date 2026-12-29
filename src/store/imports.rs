@@ -26,6 +26,7 @@ struct Plan {
     previous: Option<String>,
     originals: Vec<Attachment>,
     sources: Vec<merge::Source>,
+    snippet_source: Option<(links::Target, Option<usize>)>,
     // Retaining the entire prefix avoids disturbing existing OCR, image widths,
     // manual links, bookmarks, renamed files and the attachment search index.
     retain: bool,
@@ -53,6 +54,23 @@ pub struct ReadyImport {
 }
 
 impl Store {
+    /// Never leave an orphaned snippet or silently drop its source if the
+    /// selected file/entry has since been removed from the library.
+    pub fn insert_linked_snippet(
+        &mut self,
+        draft: &Draft,
+        source: links::Target,
+        line: Option<usize>,
+    ) -> Result<i64> {
+        ensure!(
+            draft.files.is_empty() && TagIndex::new(&draft.body, &draft.tags).syntax.is_some(),
+            "Для фрагмента нужен текстовый сниппет"
+        );
+        let mut plan = self.plan(SaveTo::New, draft)?;
+        plan.snippet_source = Some((source, line));
+        plan.commit(self, draft, None, Staged::default())
+    }
+
     pub fn plan_import(&self, destination: SaveTo, draft: Arc<Draft>) -> Result<ImportPlan> {
         let plan = self.plan(destination, &draft)?;
         Ok(ImportPlan { plan, draft })
@@ -87,6 +105,7 @@ impl Store {
             previous: None,
             originals: Vec::new(),
             sources: Vec::new(),
+            snippet_source: None,
             retain: false,
             budget: ENTRY_INDEX_LIMIT,
         };
@@ -351,6 +370,9 @@ impl Plan {
                 }
             }
         };
+        if let Some((source, line)) = self.snippet_source {
+            links::connect_snippet(&tx, id, source, line)?;
+        }
         if !staged.files.is_empty() {
             let existing = self
                 .previous

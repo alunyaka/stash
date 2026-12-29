@@ -205,7 +205,13 @@ pub(super) fn related(ui: &mut Ui, index: &Links, source: Target, limit: usize) 
             if link_row(ui, item) {
                 request(
                     ui.ctx(),
-                    Request::Follow(Some(source), item.target, Anchor::Top),
+                    Request::Follow(
+                        Some(source),
+                        item.target,
+                        index
+                            .source_line(source, item.target)
+                            .map_or(Anchor::Top, Anchor::Line),
+                    ),
                 );
             }
             if let Some(sentence) = index
@@ -471,7 +477,13 @@ pub(super) fn process(app: &mut App, ctx: &Context) {
         return;
     }
     match response.inner.0 {
-        Some(Action::Open(t)) => app.follow_link(Some(d.source), t),
+        Some(Action::Open(t)) => {
+            let line = app.links.source_line(d.source, t);
+            app.follow_link(Some(d.source), t);
+            if let Some(line) = line {
+                app.file_browser.jump_to_line(line);
+            }
+        }
         Some(Action::Copy) => {
             ctx.copy_text(format!("[[{}]]", item.label));
             app.say("Ссылка скопирована");
