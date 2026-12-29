@@ -1,5 +1,6 @@
 //! Global search owns its own query and selection. Showing or dismissing it
 //! must not disturb the library, a pending edit, or the quick note.
+use super::templates::{Destination, Form, Outcome, Prepared};
 use super::*;
 use crate::store::{Entry, Filter, Store};
 
@@ -45,6 +46,7 @@ pub struct Finder {
     selected: usize,
     error: Option<String>,
     preview: bool,
+    form: Option<Form>,
     #[cfg(windows)]
     paste: Option<crate::desktop::PasteRequest>,
     #[cfg(windows)]
@@ -54,6 +56,8 @@ pub struct Finder {
 impl Finder {
     #[cfg(windows)]
     pub fn open(&mut self) {
+        // Reactivation can capture a different foreground paste target.
+        self.form = None;
         self.paste = None;
         if self.visible {
             if let Some(window) = &mut self.native {
@@ -104,7 +108,9 @@ impl Finder {
     }
 
     fn height(&self) -> f32 {
-        if self.query.trim().is_empty() {
+        if let Some(form) = &self.form {
+            form.popup_height()
+        } else if self.query.trim().is_empty() {
             BAR
         } else if self.len() == 0 || self.error.is_some() {
             BAR + 54.
@@ -219,7 +225,9 @@ impl Finder {
         blocked: bool,
     ) -> Option<FinderChoice> {
         let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        if ctx.input(|i| i.viewport().close_requested()) || (escape && !self.preview) {
+        if ctx.input(|i| i.viewport().close_requested())
+            || (escape && !self.preview && self.form.is_none())
+        {
             self.dismiss(ctx);
             return None;
         }
@@ -234,6 +242,25 @@ impl Finder {
             ctx.memory_mut(|m| m.request_focus(id));
         }
         let old_height = self.height();
+        if let Some(mut form) = self.form.take() {
+            if !escape && !self.dirty {
+                let outcome = CentralPanel::default()
+                    .frame(popup_frame(ctx, palette(ctx)))
+                    .show(ctx, |ui| form.draw(ui))
+                    .inner;
+                match outcome {
+                    Outcome::Wait => self.form = Some(form),
+                    Outcome::Cancel => {}
+                    Outcome::Submit(value) => self.deliver(ctx, form.destination, Some(value)),
+                }
+            }
+            if self.visible && self.form.is_none() {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, self.height())));
+                ctx.memory_mut(|m| m.request_focus(id));
+                ctx.request_repaint();
+            }
+            return None;
+        }
         if escape {
             self.preview = false;
         }
@@ -489,24 +516,23 @@ impl Finder {
                 // A failed read must never put the truncated list text on the clipboard.
                 ctx.request_repaint();
             } else if let Some(entry) = self.results.get(self.selected) {
-                if action == Some(Action::Paste) {
-                    #[cfg(windows)]
-                    match crate::desktop::PasteRequest::start(entry, self.native.as_ref()) {
-                        Ok(request) => {
-                            self.paste = Some(request);
-                            ctx.request_repaint();
+                if matches!(action, Some(Action::Copy | Action::Paste)) {
+                    let destination = if action == Some(Action::Paste) {
+                        Destination::Paste
+                    } else {
+                        Destination::Copy
+                    };
+                    if entry.template && !entry.body.is_empty() {
+                        match Form::prepare(&entry.body, &entry.snippet_title, destination) {
+                            Ok(Prepared::Ask(form)) => {
+                                self.form = Some(form);
+                                ctx.request_repaint();
+                            }
+                            Ok(Prepared::Ready(text)) => self.deliver(ctx, destination, Some(text)),
+                            Err(message) => self.error = Some(message.into()),
                         }
-                        Err(message) => self.error = Some(message.into()),
-                    }
-                    #[cfg(not(windows))]
-                    match crate::app::copy_entry(ctx, entry) {
-                        Ok(_) => self.dismiss(ctx),
-                        Err(e) => self.error = Some(e.into()),
-                    }
-                } else if action == Some(Action::Copy) {
-                    match crate::app::copy_entry(ctx, entry) {
-                        Ok(_) => self.dismiss(ctx),
-                        Err(e) => self.error = Some(e.into()),
+                    } else {
+                        self.deliver(ctx, destination, None);
                     }
                 } else if blocked {
                     self.error = Some("Сначала завершите правки в библиотеке Stash".to_owned());
@@ -525,6 +551,32 @@ impl Finder {
             ctx.request_repaint();
         }
         None
+    }
+
+    fn deliver(&mut self, ctx: &Context, destination: Destination, rendered: Option<String>) {
+        let Some(entry) = self.results.get(self.selected) else {
+            return;
+        };
+        #[cfg(windows)]
+        if destination == Destination::Paste {
+            match crate::desktop::PasteRequest::start(entry, self.native.as_ref(), rendered) {
+                Ok(request) => {
+                    self.paste = Some(request);
+                    ctx.request_repaint();
+                }
+                Err(message) => self.error = Some(message.into()),
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        let _ = destination;
+        if let Some(text) = rendered {
+            ctx.copy_text(text);
+        } else if let Err(message) = crate::app::copy_entry(ctx, entry) {
+            self.error = Some(message.into());
+            return;
+        }
+        self.dismiss(ctx);
     }
 
     fn preview_note(&self, ui: &mut Ui, thumbs: &mut Thumbnails, colors: Palette) {
@@ -601,6 +653,9 @@ impl Finder {
                     .unwrap_or_else(|| "Запись".to_owned());
             }
             let mut meta = list::date(entry.created_at);
+            if entry.template {
+                meta += "    Шаблон";
+            }
             if !entry.files.is_empty() {
                 meta += &format!("    {} {}", icon::PAPERCLIP, entry.files.len());
             }
@@ -732,6 +787,95 @@ mod tests {
         assert_eq!(finder.results[0].id, id);
         finder.dismiss(&ctx);
         assert!(!finder.visible() && finder.query.is_empty() && finder.len() == 0);
+    }
+
+    #[test]
+    fn template_finder_prompts_only_on_opt_in_and_never_mutates_the_snippet() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path()).unwrap();
+        let code = " ".repeat(1600) + "\n{{host}}::{{host}}:{{port}}\n";
+        let id = db
+            .insert(&Draft {
+                body: code.clone(),
+                snippet_title: "Сервер".into(),
+                tags: vec!["snippets/text".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let ctx = Context::default();
+        setup(&ctx);
+        let mut thumbs = Thumbnails::default();
+        let mut finder = Finder::default();
+        let mut draw = |finder: &mut Finder, events| {
+            if !finder.visible {
+                finder.visible = true;
+                finder.query = "Сервер".into();
+                finder.update_results(&db, &[]);
+            }
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 410.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                finder.draw(ctx, &db, &[], &mut thumbs, false);
+            })
+            .platform_output
+            .commands
+            .into_iter()
+            .find_map(|cmd| {
+                if let OutputCommand::CopyText(text) = cmd {
+                    Some(text)
+                } else {
+                    None
+                }
+            })
+        };
+        let key = |key, modifiers| {
+            [true, false]
+                .into_iter()
+                .map(|pressed| Event::Key {
+                    key,
+                    modifiers,
+                    pressed,
+                    physical_key: Some(key),
+                    repeat: false,
+                })
+                .collect()
+        };
+        assert_eq!(
+            draw(&mut finder, key(Key::Enter, Modifiers::CTRL)),
+            Some(code.clone())
+        );
+        db.set_template(id, true).unwrap();
+        assert!(draw(&mut finder, key(Key::Enter, Modifiers::SHIFT)).is_none());
+        assert_eq!(
+            finder.form.as_ref().unwrap().destination,
+            Destination::Paste
+        );
+        assert!(draw(&mut finder, key(Key::Escape, Modifiers::NONE)).is_none());
+        assert!(finder.visible && finder.form.is_none() && finder.query == "Сервер");
+        assert!(draw(&mut finder, key(Key::Enter, Modifiers::CTRL)).is_none());
+        draw(&mut finder, vec![Event::Text("old-value".into())]);
+        finder.invalidate();
+        assert!(draw(&mut finder, key(Key::Enter, Modifiers::NONE)).is_none());
+        assert!(finder.visible && finder.form.is_none());
+        draw(&mut finder, vec![]);
+        assert!(draw(&mut finder, key(Key::Enter, Modifiers::CTRL)).is_none());
+        assert!(draw(&mut finder, key(Key::Enter, Modifiers::NONE)).is_none());
+        assert!(finder.form.is_some());
+        draw(&mut finder, vec![Event::Text("host1".into())]);
+        draw(&mut finder, key(Key::Tab, Modifiers::NONE));
+        draw(&mut finder, vec![Event::Text("8080".into())]);
+        assert_eq!(
+            draw(&mut finder, key(Key::Enter, Modifiers::NONE)),
+            Some(
+                code.replace("{{host}}", "host1")
+                    .replace("{{port}}", "8080")
+            )
+        );
+        assert!(!finder.visible);
+        assert_eq!(db.search("", false, 1).unwrap()[0].body, code);
     }
 
     #[test]

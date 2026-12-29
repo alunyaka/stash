@@ -42,6 +42,7 @@ mod task_date;
 pub(crate) mod task_input;
 mod task_repeat;
 mod tasks;
+pub(crate) mod templates;
 mod theme;
 mod thumbnails;
 mod triage;
@@ -275,6 +276,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     versions::show(app, ctx);
     files::tools::show(app, ctx);
     links::process(app, ctx);
+    templates::show(app, ctx);
     commands::show(app, ctx);
     triage::dialog(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {

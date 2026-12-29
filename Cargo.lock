@@ -2494,6 +2494,7 @@ dependencies = [
  "crc32fast",
  "eframe",
  "egui-phosphor",
+ "getrandom",
  "image",
  "pulldown-cmark",
  "regex",

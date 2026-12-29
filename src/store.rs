@@ -33,6 +33,7 @@ mod tag_icons;
 mod tag_index;
 mod tag_move;
 pub mod tasks;
+mod templates;
 mod text_preview;
 mod triage;
 pub use text_preview::{read_text_page, TextPage, TextReader, TextRequest};
@@ -99,6 +100,8 @@ pub struct Entry {
     pub id: i64,
     /// Derived from the snippet tag. Also cached in entries for task queries.
     pub syntax: Option<String>,
+    /// Per-snippet opt-in. Regular notes and trashed entries are always literal.
+    pub template: bool,
     /// Pinned in this particular result set, independent of stars and other scopes.
     pub pinned: bool,
     pub body: String,
@@ -251,6 +254,7 @@ impl Store {
         register_sections(&db)?;
         page::init(&db)?;
         shelves::init(&db)?;
+        templates::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
         file_library::init(&db)?;
@@ -287,6 +291,7 @@ impl Store {
         register_sections(&db)?;
         page::init(&db)?;
         shelves::init(&db)?;
+        templates::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
         file_library::init(&db)?;
@@ -422,7 +427,10 @@ impl Store {
         let mut sql = format!(
             "WITH matches AS NOT MATERIALIZED (
              SELECT {key} AS id,e.created_at,e.starred,e.folder,{body},c.tags,e.manual_tag_count,
-                    s.trashed_at,e.syntax,coalesce(c.snippet_title,'') AS snippet_title
+                    s.trashed_at,e.syntax,coalesce(c.snippet_title,'') AS snippet_title,
+                    CASE WHEN e.syntax IS NOT NULL AND s.trashed_at IS NULL
+                      THEN EXISTS(SELECT 1 FROM snippet_templates t WHERE t.entry_id=e.id)
+                      ELSE 0 END AS template
              FROM {from} WHERE 1",
         );
         let mut args = Vec::new();
@@ -505,7 +513,8 @@ impl Store {
                 trashed_at: row.get(7)?,
                 syntax: row.get(8)?,
                 snippet_title: row.get(9)?,
-                pinned: row.get::<_, Option<i64>>(10)?.is_some(),
+                template: row.get(10)?,
+                pinned: row.get::<_, Option<i64>>(11)?.is_some(),
                 starred: row.get(2)?,
                 body,
                 manual_tag_count: row.get::<_, Option<usize>>(6)?.unwrap_or(tags.len()),

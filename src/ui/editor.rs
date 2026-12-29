@@ -56,6 +56,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
     // Dispatch after the editor so a paste and save in one frame never lose text.
     let mut save = app.confirm.is_none()
         && app.commands.is_none()
+        && app.template_form.is_none()
         && !app.settings.open
         && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
     TopBottomPanel::top("composer")
@@ -687,6 +688,8 @@ pub fn detail(app: &mut App, ctx: &Context) {
     let mut query = None;
     let mut toggle_task = None;
     let mut history = false;
+    let mut template_enabled = entry.template;
+    let mut apply_template = false;
     let mut file_action = None;
     CentralPanel::default()
         .frame(
@@ -747,6 +750,13 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                             ui,
                                             crate::store::links::Target::Snippet(entry.id),
                                         )
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.checkbox(&mut template_enabled, "Шаблон")
+                                            .on_hover_text("Поля вида {{hostname}} заполняются при копировании и вставке. {{date}}, {{time}} и {{uuid}} подставляются автоматически.");
+                                        if template_enabled {
+                                            apply_template = compact_button(ui, "Заполнить и скопировать").clicked();
+                                        }
                                     });
                                 }
                                 note_syntax::read(ui, &entry.body, language);
@@ -857,6 +867,10 @@ pub fn detail(app: &mut App, ctx: &Context) {
                     });
                 });
         });
+    if template_enabled != entry.template || apply_template {
+        templates::reader(app, ctx, template_enabled, apply_template);
+        return;
+    }
     if history {
         app.show_versions();
         return;

@@ -389,12 +389,10 @@ impl App {
                             .code_source(target)
                             .and_then(|s| s.read());
                         match result {
-                            Ok(text) => text,
-                            Err(e) => {
-                                self.error(e);
-                                return;
-                            }
+                            Ok(text) => templates::insert(self, ctx, target, text),
+                            Err(e) => self.error(e),
                         }
+                        return;
                     }
                     Action::Link(label) => format!("[[{label}]]"),
                     _ => unreachable!(),

@@ -107,15 +107,16 @@ impl PasteRequest {
     pub(crate) fn start(
         entry: &Entry,
         popup: Option<&super::QuickWindow>,
+        rendered: Option<String>,
     ) -> Result<Self, &'static str> {
         // egui's copy_text is deferred until the end of the frame. Write
         // synchronously here so Ctrl+V cannot use the old clipboard.
         let before = sequence();
-        if entry.body.is_empty() {
+        if rendered.is_none() && entry.body.is_empty() {
             crate::file_export::copy_files(&entry.files).map_err(|_| FAILED)?;
         } else {
             arboard::Clipboard::new()
-                .and_then(|mut c| c.set_text(entry.body.clone()))
+                .and_then(|mut c| c.set_text(rendered.unwrap_or_else(|| entry.body.clone())))
                 .map_err(|_| FAILED)?;
         }
         let sequence = sequence();

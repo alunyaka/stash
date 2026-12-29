@@ -2953,6 +2953,74 @@ fn ctrl_z_undoes_bulk_tag_and_archive_but_does_not_intercept_text_edits() {
 }
 
 #[test]
+fn template_reader_and_command_palette_keep_source_and_draft_separate() {
+    let mut s = Session::new();
+    resize_main_window(&mut s, 1200., 730.);
+    let code = "select '{{hostname}}', '{{hostname}}'";
+    let id = s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: code.into(),
+            tags: vec!["snippets/sql".into()],
+            snippet_title: "Хост".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    s.app.changed();
+    s.app.select_filter(Filter::Snippets);
+    s.frame(RawInput::default());
+    click_label(&mut s, "Шаблон");
+    assert!(s.app.db.lock().unwrap().template_enabled(id).unwrap());
+    click_label(&mut s, "Заполнить и скопировать");
+    assert!(s.app.template_form.is_some());
+    s.event(Event::Text("secret".into()));
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.template_form.is_none());
+    click_label(&mut s, "Заполнить и скопировать");
+    s.event(Event::Text("web02".into()));
+    let output = s.event(Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        modifiers: Modifiers::NONE,
+        pressed: true,
+        repeat: false,
+    });
+    s.event(Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        modifiers: Modifiers::NONE,
+        pressed: false,
+        repeat: false,
+    });
+    assert!(output
+        .platform_output
+        .commands
+        .iter()
+        .any(|cmd| matches!(cmd,
+        egui::OutputCommand::CopyText(text) if text == "select 'web02', 'web02'")));
+    assert_eq!(s.app.rows[0].body, code);
+    s.app.select_filter(Filter::Notes);
+    s.app.navigate(Page::Compose);
+    s.frame(RawInput::default());
+    s.event(Event::Text("Тест ".into()));
+    s.key(CTRL, Key::K);
+    s.event(Event::Text("Хост".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.template_form.is_some());
+    s.frame(RawInput::default());
+    s.key(CTRL, Key::Enter);
+    assert!(s.app.page == Page::Compose && s.app.template_form.is_some());
+    assert_eq!(s.app.draft.body, "Тест ");
+    s.event(Event::Text("web01".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.template_form.is_none());
+    assert_eq!(s.app.draft.body, "Тест select 'web01', 'web01'");
+}
+
+#[test]
 fn command_palette_filters_opens_and_inserts_only_raw_snippet_text() {
     let mut s = Session::new();
     resize_main_window(&mut s, 1200., 730.);

@@ -102,6 +102,7 @@ pub struct App {
     pub(crate) writer: Option<crate::instance::Writer>,
     move_job: Option<JoinHandle<anyhow::Result<Option<String>>>>,
     pub(crate) history: Option<ui::versions::History>,
+    pub(crate) template_form: Option<ui::templates::Form>,
     pub settings: ui::Settings,
     pub hotkeys: Bindings,
     pub active_keys: Bindings,
@@ -217,6 +218,7 @@ impl App {
             updates: crate::update::Updates::new(&location),
             location,
             history: None,
+            template_form: None,
             settings: ui::Settings::default(),
             hotkeys: keys.as_ref().copied().unwrap_or_default(),
             active_keys: Bindings::OFF,
@@ -341,6 +343,7 @@ impl App {
         // The palette and link dialog capture a specific selection and
         // task/file slots. Never apply them to rows from another snapshot.
         self.commands = None;
+        self.template_form = None;
         self.link_dialog = None;
         self.review.dialog = None;
         self.library_search.invalidate();
@@ -2025,6 +2028,7 @@ impl App {
             || self.viewer.is_some()
             || self.commands.is_some()
             || self.history.is_some()
+            || self.template_form.is_some()
             || self.file_browser.dialog.is_some()
             || self.link_dialog.is_some()
             || self.confirm.is_some()
@@ -2037,6 +2041,7 @@ impl App {
             || self.review.dialog.is_some()
             || self.viewer.is_some()
             || self.history.is_some()
+            || self.template_form.is_some()
             || self.link_dialog.is_some()
             || self.settings.open
             || self.tag_menu.is_some()
@@ -2239,6 +2244,7 @@ impl eframe::App for App {
             self.viewer = None;
             self.commands = None;
             self.history = None;
+            self.template_form = None;
             self.file_browser.dialog = None;
             self.settings = ui::Settings::default();
             if self.tray {
