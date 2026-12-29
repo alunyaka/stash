@@ -138,7 +138,9 @@ impl Store {
 
     pub fn remember_search(&self, raw: &str) -> Result<()> {
         let query = raw.trim();
-        if validate(query).is_err() {
+        // A confirmed source query may contain a private title, URL or path.
+        // Persist it only if the user explicitly creates a saved search.
+        if super::uses_sources(query) || validate(query).is_err() {
             return Ok(());
         }
         let tx = self.db.unchecked_transaction()?;
@@ -206,6 +208,30 @@ mod tests {
         db.delete_search(id)?;
         assert_eq!(db.saved_searches()?.collections.len(), 1);
         assert_eq!(db.catalog()?.notes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn source_filters_stay_out_of_recent_queries_but_can_be_explicitly_saved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Store::open(dir.path())?;
+        db.remember_search("обычный запрос")?;
+        for query in [
+            "site:example.org",
+            r#"type:note App:"Google Chrome""#,
+            r#"текст #tag SOURCE:"C:\Users\Me\My documents""#,
+            "has:source",
+            "source:",
+        ] {
+            db.remember_search(query)?;
+        }
+        let query = "site:example.org app:chrome";
+        db.save_search(None, "Работа", query, true)?;
+        drop(db);
+        let db = Store::open(dir.path())?;
+        let saved = db.saved_searches()?;
+        assert_eq!(saved.recent, ["обычный запрос"]);
+        assert_eq!(saved.collections[0].query, query);
         Ok(())
     }
 

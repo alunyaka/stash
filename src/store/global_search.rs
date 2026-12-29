@@ -1,19 +1,24 @@
 //! Search the active library without holding the UI's SQLite connection or
 //! retaining note bodies. Attachments are scanned *after* releasing SQLite.
+mod choices;
 mod collections;
 mod query;
+mod sources;
 use super::{
     file_format, is_image,
     links::{Links, Target},
     tasks, Attachment, Store, TextReader, TextRequest,
 };
 use anyhow::Result;
+pub use choices::{source_choices, SourceChoices};
 use chrono::{DateTime, Local, NaiveDateTime};
 pub(super) use collections::init;
 pub use collections::{Collection, SavedSearches, NAME_LIMIT};
 use query::Query;
 pub use query::QUERY_LIMIT;
 use rusqlite::{Connection, OpenFlags};
+pub(super) use sources::{register_sources, split_sources};
+pub use sources::{site_host, source_ranges, uses_sources, with_source_filter};
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -151,6 +156,12 @@ pub fn run(
         )?,
         attachments: root.join("attachments"),
     };
+    // Keep source matches and the object positions they refer to in the same
+    // SQLite snapshot, even during concurrent attachment edits or cleanup.
+    let snapshot = (!q.sources.is_empty())
+        .then(|| store.db.unchecked_transaction())
+        .transpose()?;
+    let sources = q.sources.matches(&store.db, cancel)?;
     let mut hits = Vec::new();
     let mut pending = Vec::new();
     let mut stmt = store.db.prepare(
@@ -186,6 +197,14 @@ pub fn run(
             }
         }
         let id = row.get(0)?;
+        let source = if let Some(matches) = &sources {
+            let Some(found) = matches.get(&id) else {
+                continue;
+            };
+            Some(found)
+        } else {
+            None
+        };
         let tags: Vec<_> = row
             .get_ref(7)?
             .as_str()?
@@ -207,7 +226,10 @@ pub fn run(
             }
             terms
         };
-        if syntax.is_none() && q.matches_kind(Target::Task(id, 0), None) {
+        if syntax.is_none()
+            && source.is_none_or(|m| m.capture.is_some())
+            && q.matches_kind(Target::Task(id, 0), None)
+        {
             let manual = row
                 .get::<_, Option<usize>>(5)?
                 .unwrap_or(tags.len())
@@ -227,7 +249,7 @@ pub fn run(
                 if missing.is_empty() {
                     hits.push(Hit {
                         target,
-                        detail: String::new(),
+                        detail: source.map_or_else(String::new, sources::Matched::detail),
                         line: None,
                     });
                 }
@@ -246,10 +268,11 @@ pub fn run(
             consume(row.get_ref(8)?.as_str()?, &mut missing);
             let at = consume(body, &mut missing);
             if missing.is_empty() {
-                let detail = at.map_or_else(
-                    || excerpt(body.lines().nth(1).unwrap_or_default(), 0),
-                    |i| excerpt(body, i),
-                );
+                let detail = match (at, source) {
+                    (Some(i), _) => excerpt(body, i),
+                    (None, Some(m)) => m.detail(),
+                    (None, None) => excerpt(body.lines().nth(1).unwrap_or_default(), 0),
+                };
                 hits.push(Hit {
                     target,
                     detail,
@@ -260,11 +283,15 @@ pub fn run(
         let Some(folder) = row.get::<_, Option<String>>(3)? else {
             continue;
         };
-        if !q.matches_kind(Target::File(id, 0), None) {
+        if source.is_some_and(|m| m.files.is_empty()) || !q.matches_kind(Target::File(id, 0), None)
+        {
             continue;
         }
         let mut ocr = None;
         for (index, file) in store.read_files(id, Some(&folder))?.into_iter().enumerate() {
+            if source.is_some_and(|m| m.files.binary_search(&index).is_err()) {
+                continue;
+            }
             let target = Target::File(id, index);
             if !accepts(target, &file.name) || !q.matches_filename(&file.name) {
                 continue;
@@ -274,7 +301,7 @@ pub fn run(
             if missing.is_empty() {
                 hits.push(Hit {
                     target,
-                    detail: String::new(),
+                    detail: source.map_or_else(String::new, |_| sources::FILE_DETAIL.to_owned()),
                     line: None,
                 });
             } else if is_image(&file.name) {
@@ -303,6 +330,7 @@ pub fn run(
     }
     drop(rows);
     drop(stmt);
+    drop(snapshot);
     drop(store);
     if !send(Update::Initial {
         hits,

@@ -10,6 +10,27 @@ pub(super) enum Projection {
     Preview { first: Option<i64> },
 }
 
+/// Keep quoted source values intact when detecting, completing or moving
+/// #tags. Retain the original spacing so only a moved tag is rewritten.
+pub fn query_chunks(raw: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    global_search::source_ranges(raw)
+        .chain(std::iter::once(raw.len()..raw.len()))
+        .flat_map(move |span| {
+            let before = &raw[start..span.start];
+            start = span.end;
+            before
+                .split_inclusive(char::is_whitespace)
+                .chain((!span.is_empty()).then(|| &raw[span]))
+        })
+}
+
+pub fn query_tokens(raw: &str) -> impl Iterator<Item = &str> {
+    query_chunks(raw)
+        .map(str::trim_end)
+        .filter(|s| !s.is_empty())
+}
+
 pub(super) fn init(db: &Connection) -> Result<()> {
     // Only store keys for the normally small subset of matching entries.
     db.execute_batch(
@@ -22,7 +43,11 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 // SQLite sometimes picks a full FTS scan over the sparse indexes even for
 // empty shelves. CROSS JOIN keeps those keys first. Let MATCH choose its
 // own driving index when the user has entered a full-text search.
-pub(super) fn source(query: &str, filter: Filter) -> (&'static str, &'static str) {
+pub(super) fn source(
+    query: &str,
+    filter: Filter,
+    has_sources: bool,
+) -> (&'static str, &'static str) {
     let tags_only = query
         .split_whitespace()
         .all(|w| w.starts_with('#') && w.len() > 1);
@@ -34,7 +59,9 @@ pub(super) fn source(query: &str, filter: Filter) -> (&'static str, &'static str
                 CROSS JOIN content c ON c.rowid=s.entry_id",
             );
         }
-        if matches!(filter, Filter::Starred | Filter::Snippets) {
+        // The metadata subquery supplies sorted entry IDs. Sorting again by
+        // c.rowid would force SQLite to read every matching body before LIMIT.
+        if has_sources || matches!(filter, Filter::Starred | Filter::Snippets) {
             return (
                 "e.id",
                 "entries e CROSS JOIN content c ON c.rowid=e.id
@@ -123,9 +150,14 @@ impl Store {
         id: i64,
         limit: usize,
     ) -> Result<Vec<i64>> {
-        let (key, from) = source(query, filter);
+        let Ok((plain, sources)) = global_search::split_sources(query) else {
+            return Ok(Vec::new());
+        };
+        let query = plain.as_ref();
+        let (key, from) = source(query, filter, !sources.is_empty());
         let mut sql = format!("SELECT {key} AS id FROM {from} WHERE 1");
         let mut args = Vec::new();
+        sources.append_sql(&mut sql, &mut args);
         append_search(&mut sql, &mut args, query, filter, nested);
         let scope = pin_scope(query).unwrap_or_default().to_lowercase();
         let rank = self.page_rank(query, filter, id)?;
@@ -171,6 +203,137 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtering_by_source_does_not_read_every_matching_note_body() -> Result<()> {
+        use rusqlite::functions::FunctionFlags;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let root = tempfile::tempdir()?;
+        let db = Store::open(root.path())?;
+        db.db.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
+             INSERT INTO entries(id,starred) SELECT i,0 FROM n;
+             INSERT INTO content(rowid,body,tags,file_text,tag_keys,snippet_title)
+             SELECT id,'plan','','','','' FROM entries;
+             INSERT INTO capture_sources SELECT id,'Блокнот','','' FROM entries;",
+        )?;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        db.db.create_scalar_function(
+            "stash_note",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            },
+        )?;
+        let rows = db.list_page("app:блокнот", Filter::Notes, 4, true, None)?;
+        assert_eq!(rows.len(), 4);
+        assert!(reads.load(Ordering::Relaxed) < 10);
+        Ok(())
+    }
+
+    #[test]
+    fn source_conditions_apply_before_pins_and_limits_in_both_directions() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Store::open(root.path())?;
+        let note = Draft {
+            body: "План поездки #работа/отчёты".into(),
+            ..Draft::default()
+        };
+        let source = CaptureSource {
+            app: "Google Chrome".into(),
+            title: "Доклад #секрет в июне".into(),
+            url: "https://docs.example.org/article".into(),
+        };
+        let old = db.insert_captured(&note, &source)?;
+        let middle = db.insert_captured(&note, &source)?;
+        db.insert(&note)?;
+        let new = db.insert_captured(&note, &source)?;
+        let wrong = db.insert_captured(
+            &note,
+            &CaptureSource {
+                url: "https://notexample.org/docs.example.org".into(),
+                ..source
+            },
+        )?;
+        db.set_note_pin(old, Some("работа"), true)?;
+        db.set_note_pin(wrong, Some("работа"), true)?;
+        let q = r#"пое #работа site:example.org APP:"google chrome" source:"доклад #секрет в""#;
+        assert_eq!(pin_scope(q), Some("работа"));
+        let rows = db.list_page(q, Filter::Notes, 2, true, None)?;
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [old, new]);
+        assert!(rows[0].pinned && !rows[1].pinned);
+        assert_eq!(db.preceding(q, Filter::Notes, true, middle, 5)?, [new, old]);
+        let next = db.list_page(q, Filter::Notes, 2, true, Some(middle))?;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].id, middle);
+        assert!(db.search(q, false, 10)?.is_empty()); // exact tag
+        assert!(db.search("site:example.org chrome", false, 1)?.is_empty());
+        assert!(db.search("секрет", false, 1)?.is_empty());
+        assert!(db.search("app:", false, 1)?.is_empty());
+        db.change_shelf(&[old], ShelfAction::Archive, 1)?;
+        db.change_shelf(&[middle], ShelfAction::Trash, 2)?;
+        drop(db);
+        let db = Store::open(root.path())?;
+        for (filter, expected) in [
+            (Filter::All, new),
+            (Filter::Archive, old),
+            (Filter::Trash, middle),
+        ] {
+            let rows = db.search_filtered(q, filter, 20, true)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, expected);
+        }
+        db.forget_sources(new)?;
+        assert!(db.search_filtered(q, Filter::All, 20, true)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn source_paths_find_an_entry_once_even_after_original_files_disappear() -> Result<()> {
+        use std::sync::{atomic::AtomicBool, Arc};
+        let root = tempfile::tempdir()?;
+        let mut db = Store::open(root.path())?;
+        let original = root.path().join("Личные данные");
+        fs::create_dir(&original)?;
+        let files = ["a.txt", "b.txt"].map(|name| {
+            let path = original.join(name);
+            fs::write(&path, "x").unwrap();
+            Incoming::File(path)
+        });
+        let plan = db.plan_import(
+            SaveTo::New,
+            Arc::new(Draft {
+                files: files.into(),
+                ..Draft::default()
+            }),
+        )?;
+        let id = plan
+            .record_paths(true)
+            .stage(&AtomicBool::new(false))?
+            .commit(&mut db, None)?;
+        fs::remove_dir_all(original)?;
+        let q = r#"source:"личные ДАННЫЕ""#;
+        for query in ["has:source", q] {
+            let rows = db.list_page(query, Filter::All, 10, true, None)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, id);
+        }
+        assert!(db.search("личные", false, 1)?.is_empty());
+        assert!(db.search("source:a.txt source:b.txt", false, 1)?.is_empty());
+        db.forget_file_source(id, 0)?;
+        assert!(db.search("source:a.txt", false, 1)?.is_empty());
+        assert_eq!(db.search(q, false, 1)?.len(), 1);
+        db.forget_all_sources()?;
+        assert!(db.search("has:source", false, 1)?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn empty_sparse_sections_do_not_scan_ordinary_notes() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -187,7 +350,7 @@ mod tests {
             Filter::Archive,
             Filter::Trash,
         ] {
-            let (key, from) = source("", filter);
+            let (key, from) = source("", filter, false);
             let mut sql = format!("SELECT {key}, c.body FROM {from} WHERE 1");
             append_search(&mut sql, &mut Vec::new(), "", filter, true);
             let mut stmt = db

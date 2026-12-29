@@ -26,9 +26,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 }
 
 fn scopes(query: &str) -> impl Iterator<Item = &str> {
-    query
-        .split_whitespace()
-        .filter_map(|token| token.strip_prefix('#').filter(|s| !s.is_empty()))
+    super::query_tokens(query).filter_map(|token| token.strip_prefix('#').filter(|s| !s.is_empty()))
 }
 
 pub fn can_pin(query: &str, filter: Filter) -> bool {

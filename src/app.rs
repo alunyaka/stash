@@ -17,6 +17,7 @@ use crate::{
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
 use stash::hotkeys::Bindings;
 use stash::location::{Location, SourcePrefs};
+use stash::store::{query_chunks, query_tokens};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -594,8 +595,7 @@ impl App {
             _ if self.filter.hidden() => return None,
             _ => &self.query,
         };
-        query
-            .split_whitespace()
+        query_tokens(query)
             .filter_map(|s| s.strip_prefix('#'))
             .find(|s| !s.is_empty() && !stash::snippets::is_snippet(s))
     }
@@ -647,8 +647,7 @@ impl App {
             } else {
                 &self.query
             };
-            let mut words: Vec<_> = current
-                .split_whitespace()
+            let mut words: Vec<_> = query_tokens(current)
                 .filter(|s| !s.starts_with('#') || stash::snippets::is_snippet(s))
                 .collect();
             if !selected {
@@ -678,9 +677,7 @@ impl App {
 
     pub fn filtering_parent(&self) -> bool {
         self.filter != Filter::Untagged
-            && self
-                .query
-                .split_whitespace()
+            && query_tokens(&self.query)
                 .filter_map(|token| token.strip_prefix('#'))
                 .any(|path| self.catalog.is_parent(path))
     }
@@ -690,9 +687,7 @@ impl App {
             return;
         }
         if self.filter == Filter::Notes
-            && self
-                .query
-                .split_whitespace()
+            && query_tokens(&self.query)
                 .any(|word| word.starts_with('#') && stash::snippets::is_snippet(word))
         {
             self.filter = Filter::Snippets;
@@ -702,11 +697,7 @@ impl App {
         }
         self.end_selection();
         // Reveal a selected subtag even when it was chosen outside the sidebar.
-        for path in self
-            .query
-            .split_whitespace()
-            .filter_map(|token| token.strip_prefix('#'))
-        {
+        for path in query_tokens(&self.query).filter_map(|token| token.strip_prefix('#')) {
             expand_ancestors(&mut self.expanded_tags, path);
         }
         self.navigate(Page::List);
@@ -730,8 +721,7 @@ impl App {
             return None;
         }
         Some(
-            self.query
-                .split_whitespace()
+            query_tokens(&self.query)
                 .filter_map(|s| s.strip_prefix('#'))
                 .find(|s| stash::snippets::is_snippet(s))
                 .unwrap_or(stash::snippets::ROOT),
@@ -2453,7 +2443,7 @@ fn expand_ancestors(expanded: &mut HashSet<String>, path: &str) {
     }
 }
 
-// Search tokens are whitespace-delimited, unlike hashtags in Markdown.
+// Only remap tag filters, never matching text inside a quoted source value.
 fn remap_query(query: &str, plan: &TagMove, catalog: &Catalog) -> String {
     let source = plan.from().to_lowercase();
     let remap = |path: &str| {
@@ -2472,7 +2462,7 @@ fn remap_query(query: &str, plan: &TagMove, catalog: &Catalog) -> String {
     // (including repeated ones) and their original spacing alone.
     let mut merged_filters = std::collections::HashMap::new();
     if plan.is_merge() {
-        for path in query.split_whitespace().filter_map(|t| t.strip_prefix('#')) {
+        for path in query_tokens(query).filter_map(|t| t.strip_prefix('#')) {
             if let Some(mapped) = plan.remap(path) {
                 merged_filters.insert(mapped.to_lowercase(), false);
             }
@@ -2480,7 +2470,7 @@ fn remap_query(query: &str, plan: &TagMove, catalog: &Catalog) -> String {
     }
     let mut result = String::with_capacity(query.len());
     let mut removed = false;
-    for chunk in query.split_inclusive(char::is_whitespace) {
+    for chunk in query_chunks(query) {
         let token = chunk.trim_end();
         let Some(path) = token.strip_prefix('#').filter(|path| !path.is_empty()) else {
             result.push_str(chunk);

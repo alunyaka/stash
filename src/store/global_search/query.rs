@@ -1,4 +1,4 @@
-use super::{is_image, Target};
+use super::{is_image, sources::SourceFilter, split_sources, Target};
 use crate::store::tasks::Task;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{Days, NaiveDate, NaiveDateTime};
@@ -9,6 +9,7 @@ pub const QUERY_LIMIT: usize = 1024;
 #[derive(Default, Debug)]
 pub(super) struct Query {
     kinds: Vec<Kind>,
+    pub sources: SourceFilter,
     pub terms: Vec<String>,
     pub tags: Vec<String>,
     pub starred: bool,
@@ -56,7 +57,11 @@ fn day(value: &str, today: NaiveDate) -> Result<NaiveDate> {
 impl Query {
     pub fn parse(raw: &str, today: NaiveDate) -> Result<Self> {
         ensure!(raw.chars().count() <= QUERY_LIMIT, "Слишком длинный запрос");
-        let mut query = Query::default();
+        let (raw, sources) = split_sources(raw)?;
+        let mut query = Query {
+            sources,
+            ..Query::default()
+        };
         let lower = raw.to_lowercase();
         let mut quoted = false;
         for chunk in lower.split('"') {
@@ -72,8 +77,8 @@ impl Query {
             quoted = !quoted;
         }
         ensure!(
-            query.terms.len() + query.tags.len() <= 32,
-            "Слишком много слов и тегов. Максимум 32"
+            query.terms.len() + query.tags.len() + query.sources.len() <= 32,
+            "Слишком много слов, тегов и источников. Максимум 32"
         );
         Ok(query)
     }

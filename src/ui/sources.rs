@@ -1,7 +1,8 @@
 //! Read metadata only for the item being viewed. Nothing here visits the web
 //! or checks the original file path in the background.
 use super::*;
-use crate::store::{Entry, EntrySources, GalleryItem, Store};
+use crate::app::Origin;
+use crate::store::{global_search, Entry, EntrySources, GalleryItem, Store};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -139,6 +140,31 @@ fn page_url(value: &str) -> Option<url::Url> {
     .then_some(url)
 }
 
+impl App {
+    /// Cancel any search still reading the previous snapshot, including
+    /// the on-demand source picker. The ordinary content index is unchanged.
+    pub(crate) fn sources_forgotten(&mut self) {
+        self.sources = Default::default();
+        self.library_search.invalidate();
+        self.finder.invalidate();
+        if global_search::uses_sources(&self.query) {
+            self.refresh();
+        }
+    }
+
+    fn search_origin(&mut self, query: String) {
+        let mut trail = std::mem::take(&mut self.trail);
+        if let Some(item) = self.current_target().and_then(|t| self.links.get(t)) {
+            trail.push(Origin::Item(item.target, item.label.clone()));
+            if trail.len() > 32 {
+                trail.remove(0);
+            }
+        }
+        self.open_search(query);
+        self.trail = trail;
+    }
+}
+
 pub(super) fn dialog(app: &mut App, ctx: &Context) {
     let Some(mut d) = app.sources.dialog.take() else {
         return;
@@ -146,6 +172,7 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
     let c = palette(ctx);
     let mut close = false;
     let mut forget = false;
+    let mut search = None;
     let response = Modal::new(Id::new("source-details"))
         .frame(border(c).corner_radius(14).inner_margin(20))
         .show(ctx, |ui| {
@@ -172,17 +199,45 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
                 .show(ui, |ui| {
                     let source = &d.data.capture;
                     field(ui, "Приложение", &source.app);
+                    if !d.confirm
+                        && !source.app.is_empty()
+                        && compact_button(
+                            ui,
+                            format!("{}  Все из этого приложения", icon::MAGNIFYING_GLASS),
+                        )
+                        .on_hover_text("Найти в библиотеке без архива и корзины")
+                        .clicked()
+                    {
+                        search = Some(global_search::with_source_filter("", "app", &source.app));
+                    }
                     field(ui, "Заголовок окна", &source.title);
                     if let Some(url) = page_url(&source.url) {
                         field(ui, "Адрес страницы", url.as_str());
-                        if compact_button(
-                            ui,
-                            format!("{}  Открыть в браузере", icon::ARROW_UP_RIGHT),
-                        )
-                        .clicked()
-                        {
-                            ctx.open_url(OpenUrl::new_tab(url.to_string()));
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if !d.confirm {
+                                if let Some(site) = global_search::site_host(url.as_str()) {
+                                    if compact_button(
+                                        ui,
+                                        format!("{}  Все с этого сайта", icon::MAGNIFYING_GLASS),
+                                    )
+                                    .on_hover_text(format!("Найти в библиотеке · {site}"))
+                                    .clicked()
+                                    {
+                                        search = Some(global_search::with_source_filter(
+                                            "", "site", &site,
+                                        ));
+                                    }
+                                }
+                            }
+                            if compact_button(
+                                ui,
+                                format!("{}  Открыть в браузере", icon::ARROW_UP_RIGHT),
+                            )
+                            .clicked()
+                            {
+                                ctx.open_url(OpenUrl::new_tab(url.to_string()));
+                            }
+                        });
                     }
                     for (pos, path) in &d.data.files {
                         let name = d.names.get(*pos).map_or("Вложение", String::as_str);
@@ -213,6 +268,10 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
     if close || response.should_close() {
         return;
     }
+    if let Some(query) = search.filter(|q| !q.is_empty()) {
+        app.search_origin(query);
+        return;
+    }
     if forget {
         let result = {
             let db = app.db.lock().unwrap();
@@ -223,7 +282,7 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
         };
         match result {
             Ok(()) => {
-                app.sources = Default::default();
+                app.sources_forgotten();
                 app.say("Сведения об источнике удалены");
                 return;
             }

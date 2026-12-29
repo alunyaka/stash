@@ -131,8 +131,11 @@ impl Finder {
         if self.query.trim().is_empty() {
             return;
         }
-        let last = self.query.rsplit(char::is_whitespace).next().unwrap_or("");
-        if let Some(prefix) = last.strip_prefix('#') {
+        let last = crate::store::query_chunks(&self.query).last().unwrap_or("");
+        if let Some(prefix) = last
+            .strip_prefix('#')
+            .filter(|s| !s.ends_with(char::is_whitespace))
+        {
             let prefix = prefix.to_lowercase();
             let exact = catalog.iter().any(|(tag, _)| tag.to_lowercase() == prefix);
             if !exact {
@@ -787,6 +790,41 @@ mod tests {
         assert_eq!(finder.results[0].id, id);
         finder.dismiss(&ctx);
         assert!(!finder.visible() && finder.query.is_empty() && finder.len() == 0);
+    }
+
+    #[test]
+    fn finder_can_mix_source_conditions_with_tag_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path()).unwrap();
+        let note = Draft {
+            body: "Протокол #Отдел".into(),
+            ..Draft::default()
+        };
+        let id = db
+            .insert_captured(
+                &note,
+                &crate::store::CaptureSource {
+                    app: "Google Chrome".into(),
+                    title: "Заголовок #От".into(),
+                    url: "https://docs.example.org/a".into(),
+                },
+            )
+            .unwrap();
+        db.insert(&note).unwrap();
+        let tags = db.catalog().unwrap().tags;
+        let mut finder = Finder {
+            query: r#"source:"Заголовок #От"#.into(),
+            ..Default::default()
+        };
+        finder.update_results(&db, &tags);
+        assert!(finder.tags.is_empty());
+        finder.query = r#"site:example.org app:"Google Chrome" про #от"#.into();
+        finder.update_results(&db, &tags);
+        assert_eq!(finder.tags, tags);
+        finder.complete(&Context::default());
+        finder.update_results(&db, &tags);
+        assert_eq!(finder.results.len(), 1);
+        assert_eq!(finder.results[0].id, id);
     }
 
     #[test]

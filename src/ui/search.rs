@@ -1,6 +1,7 @@
 //! A full-library search is independent of each section's local filter and of
 //! the quick picker. Only the worker opens files or executes a search query.
 mod collections;
+mod origins;
 use super::*;
 use crate::store::{
     global_search::{self, Hit, Update, QUERY_LIMIT},
@@ -257,12 +258,15 @@ pub(crate) struct LibrarySearch {
     results: Results,
     error: Option<String>,
     help: bool,
+    picker: Option<origins::Picker>,
     collections: collections::Panel,
 }
 
 impl LibrarySearch {
     pub(crate) fn dismiss_panel(&mut self) -> bool {
-        if self.collections.opened {
+        if self.picker.take().is_some() {
+            true
+        } else if self.collections.opened {
             self.collections.close();
             true
         } else {
@@ -271,6 +275,7 @@ impl LibrarySearch {
     }
 
     pub(crate) fn invalidate(&mut self) {
+        self.picker = None;
         self.pending_open = false;
         self.job = None;
         self.results = Results::default();
@@ -319,17 +324,28 @@ struct Keys {
     enter: bool,
 }
 
-fn field(search: &mut LibrarySearch, ui: &mut Ui, focus: &mut bool) -> Keys {
-    let c = palette(ui.ctx());
-    let id = Id::new("library-search");
-    let mut keys = Keys::default();
-    if ui.memory(|m| m.has_focus(id)) {
-        keys = ui.input_mut(|i| Keys {
+impl Keys {
+    fn read(ui: &Ui, id: Id) -> Self {
+        if !ui.memory(|m| m.has_focus(id)) {
+            return Self::default();
+        }
+        ui.input_mut(|i| Self {
             up: i.consume_key(Modifiers::NONE, Key::ArrowUp),
             down: i.consume_key(Modifiers::NONE, Key::ArrowDown),
             enter: i.consume_key(Modifiers::NONE, Key::Enter),
-        });
+        })
     }
+}
+
+fn field(
+    search: &mut LibrarySearch,
+    ui: &mut Ui,
+    focus: &mut bool,
+    root: impl FnOnce() -> PathBuf,
+) -> Keys {
+    let c = palette(ui.ctx());
+    let id = Id::new("library-search");
+    let keys = Keys::read(ui, id);
     ui.horizontal(|ui| {
         ui.label(bold("Поиск по библиотеке", 22.));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -342,8 +358,12 @@ fn field(search: &mut LibrarySearch, ui: &mut Ui, focus: &mut bool) -> Keys {
             .clicked()
             {
                 search.help = !search.help;
+                search.picker = None;
             }
             search.collections.header(ui, &search.query);
+            if search.collections.opened {
+                search.picker = None;
+            }
         });
     });
     ui.add_space(8.);
@@ -361,34 +381,52 @@ fn field(search: &mut LibrarySearch, ui: &mut Ui, focus: &mut bool) -> Keys {
                         .size(19.)
                         .color(if focused { c.accent } else { c.muted }),
                 );
-                let width = (ui.available_width() - 40.).max(60.);
-                let input = ui.add(
-                    TextEdit::singleline(&mut search.query)
-                        .id(id)
-                        .char_limit(QUERY_LIMIT)
-                        .desired_width(width)
-                        .font(FontId::proportional(16.))
-                        .frame(false)
-                        .margin(Margin::symmetric(0, 6))
-                        .hint_text("Слова, #теги, имена и содержимое файлов"),
-                );
-                if std::mem::take(focus) {
-                    input.request_focus();
-                }
-                if input.changed() {
-                    search.collections.close();
-                    search.invalidate();
-                    if let Some(due) = &mut search.due {
-                        *due += Duration::from_millis(180);
+                let mut toggle = false;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = format!("{}  Источники", icon::FUNNEL_SIMPLE);
+                    toggle = tab_button(ui, &label, search.picker.is_some())
+                        .on_hover_text("Выбрать сайт или приложение")
+                        .clicked();
+                    if !search.query.is_empty()
+                        && tool(ui, icon::X, "Очистить запрос", c.muted).clicked()
+                    {
+                        search.query.clear();
+                        search.collections.close();
+                        search.invalidate();
+                        *focus = true;
                     }
-                }
-                if !search.query.is_empty()
-                    && tool(ui, icon::X, "Очистить запрос", c.muted).clicked()
-                {
-                    search.query.clear();
-                    search.collections.close();
-                    search.invalidate();
-                    input.request_focus();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let width = ui.available_width().max(60.);
+                        let input = ui.add(
+                            TextEdit::singleline(&mut search.query)
+                                .id(id)
+                                .char_limit(QUERY_LIMIT)
+                                .desired_width(width)
+                                .font(FontId::proportional(16.))
+                                .frame(false)
+                                .margin(Margin::symmetric(0, 6))
+                                .hint_text("Слова, #теги, имена и содержимое файлов"),
+                        );
+                        if std::mem::take(focus) {
+                            input.request_focus();
+                        }
+                        if input.changed() {
+                            search.collections.close();
+                            search.invalidate();
+                            if let Some(due) = &mut search.due {
+                                *due += Duration::from_millis(180);
+                            }
+                        }
+                    });
+                });
+                if toggle {
+                    if search.picker.take().is_none() {
+                        search.help = false;
+                        search.collections.close();
+                        search.picker = Some(origins::Picker::new(root(), ui.ctx().clone()));
+                    } else {
+                        *focus = true;
+                    }
                 }
             });
         });
@@ -399,6 +437,9 @@ fn field(search: &mut LibrarySearch, ui: &mut Ui, focus: &mut bool) -> Keys {
                 "Виды   type:note   type:task   type:snippet   type:file   type:image",
                 "Теги включают подкатегории   #работа   #работа/отчёты   no:tags",
                 "Свойства   is:starred   is:pinned   is:broken   lang:yara   ext:log",
+                "Источники   site:example.org   app:chrome   app:\"Google Chrome\"   has:source",
+                "Для поиска в приложении, заголовке окна, адресе или пути файла используйте source:\"часть текста\".",
+                "Сайт включает поддомены. Запросы по источникам не попадают в историю.",
                 "Создано   date:today   after:7d   after:2026-03-01   before:2026-04-01",
                 "Задачи   due:today   no:date   overdue   is:open   is:done",
                 "Используйте ↑ и ↓ для выбора, Enter для перехода. Архив и корзина исключены.",
@@ -424,6 +465,7 @@ fn suggestions(ui: &mut Ui, search: &mut LibrarySearch, focus: &mut bool) {
             ("Сниппеты YARA", "lang:yara"),
             ("Изображения", "type:image"),
             ("Неразрешённые ссылки", "is:broken"),
+            ("С источником", "has:source"),
         ] {
             if tag_chip(ui, name).on_hover_text(query).clicked() {
                 search.query = format!("{query} ");
@@ -434,7 +476,7 @@ fn suggestions(ui: &mut Ui, search: &mut LibrarySearch, focus: &mut bool) {
     });
     ui.add_space(12.);
     ui.label(small(
-        "Например, ext:log \"connection refused\" или #работа type:task due:today",
+        "Например, site:example.org #работа или app:chrome after:7d",
     ));
 }
 
@@ -442,8 +484,14 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
     let blocked = app.modal_open() || app.moving();
     let search = &mut app.library_search;
     let c = palette(ui.ctx());
-    let mut keys = field(search, ui, &mut app.focus);
-    if blocked || search.collections.opened || search.help || ui.input(|i| i.pointer.any_pressed())
+    let mut keys = field(search, ui, &mut app.focus, || {
+        app.db.lock().unwrap().root().to_owned()
+    });
+    if blocked
+        || search.picker.is_some()
+        || search.collections.opened
+        || search.help
+        || ui.input(|i| i.pointer.any_pressed())
     {
         search.pending_open = false;
     }
@@ -451,6 +499,15 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
         keys = Keys::default();
     }
     ui.add_space(8.);
+    if let Some(picker) = &mut search.picker {
+        if let Some(query) = picker.show(ui, &search.query) {
+            search.query = query;
+            search.invalidate();
+            app.focus = true;
+            ui.ctx().request_repaint();
+        }
+        return;
+    }
     if search.collections.opened || search.query.trim().is_empty() {
         search.poll(ui.ctx());
         ScrollArea::vertical()

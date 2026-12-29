@@ -54,7 +54,7 @@ fn saved_sources(ui: &mut Ui, app: &mut App, c: Palette) {
                 let result = app.db.lock().unwrap().forget_all_sources();
                 match result {
                     Ok(()) => {
-                        app.sources = Default::default();
+                        app.sources_forgotten();
                         app.settings.clear_sources = false;
                         app.settings.cleared_sources = true;
                         app.settings.error = None;

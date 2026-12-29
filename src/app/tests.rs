@@ -730,6 +730,22 @@ fn tag_session() -> Session {
     s
 }
 
+#[test]
+fn quoted_source_terms_never_retag_a_query_or_select_snippets() {
+    let mut s = tag_session();
+    let title = r#"source:"Окно #блог/макеты #snippets/python и #работа""#;
+    s.app.query = format!("{title}  #работа");
+    s.app.filter_changed();
+    assert_eq!(s.app.filter, Filter::Notes);
+    assert_eq!(s.app.shared_tag(), Some("работа"));
+    assert!(!s.app.expanded_tags.contains("блог"));
+    let rename = s.app.catalog.tag_rename("работа", "Планы").unwrap();
+    assert_eq!(
+        remap_query(&s.app.query, &rename, &s.app.catalog),
+        format!("{title}  #Планы")
+    );
+}
+
 fn primary_button(pos: egui::Pos2, pressed: bool) -> Event {
     Event::PointerButton {
         pos,

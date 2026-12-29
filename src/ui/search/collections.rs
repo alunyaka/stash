@@ -57,6 +57,9 @@ impl Panel {
     }
 
     pub fn remember(&mut self, db: &Db, query: &str) -> anyhow::Result<()> {
+        if global_search::uses_sources(query) {
+            return Ok(());
+        }
         self.load(db);
         if self.cache.as_ref().is_some_and(|data| {
             data.remember && data.recent.first().is_none_or(|s| s != query.trim())
@@ -128,6 +131,11 @@ impl Panel {
                     .desired_width(f32::INFINITY)
                     .hint_text("Поисковый запрос"),
             );
+            if global_search::uses_sources(&form.query) {
+                ui.label(small(
+                    "Запрос останется в подборке даже после удаления источников.",
+                ));
+            }
             ui.checkbox(&mut form.pinned, "Закрепить в боковой панели");
             let mut save = (name.lost_focus() || query.lost_focus())
                 && ui.input(|i| i.key_pressed(Key::Enter));
@@ -282,14 +290,22 @@ impl Panel {
     }
 }
 
+pub(super) fn choice_row(ui: &mut Ui, title: &str, active: bool) -> bool {
+    search_row(ui, title, None, ui.available_width(), active)
+}
+
 fn row(ui: &mut Ui, title: &str, query: Option<&str>, width: f32) -> bool {
+    search_row(ui, title, query, width, false)
+}
+
+fn search_row(ui: &mut Ui, title: &str, query: Option<&str>, width: f32, active: bool) -> bool {
     let c = palette(ui.ctx());
     let height = if query.is_some() { 45. } else { 28. };
     let (area, r) = ui.allocate_exact_size(vec2(width.max(50.), height), Sense::click());
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
     let p = ui.painter();
-    if r.hovered() || r.has_focus() {
-        p.rect_filled(area, 7, c.hover);
+    if active || r.hovered() || r.has_focus() {
+        p.rect_filled(area, 7, if active { c.selected } else { c.hover });
     }
     let area = area.shrink2(vec2(8., 0.));
     if let Some(query) = query {

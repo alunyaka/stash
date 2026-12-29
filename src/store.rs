@@ -19,6 +19,7 @@ mod imports;
 mod origins;
 pub use origins::{CaptureSource, EntrySources};
 mod page;
+pub use page::{query_chunks, query_tokens};
 mod pins;
 mod quick_append;
 pub use imports::{ImportPlan, ReadyImport, SaveTo};
@@ -188,6 +189,7 @@ pub struct Store {
 // and tag changes all use the same rules, before applying LIMIT or pin order.
 fn register_sections(db: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
+    global_search::register_sources(db)?;
     db.create_scalar_function(
         "stash_note",
         1,
@@ -405,6 +407,12 @@ impl Store {
         projection: page::Projection,
         mut visit: impl FnMut(Entry),
     ) -> Result<()> {
+        // The list and the quick finder run on every keystroke. A partial
+        // filter must not reopen an unfiltered list or keep stale results.
+        let Ok((plain, sources)) = global_search::split_sources(q) else {
+            return Ok(());
+        };
+        let q = plain.as_ref();
         let (previews, first) = match projection {
             page::Projection::Full => (false, None),
             page::Projection::Preview { first } => (true, first),
@@ -427,7 +435,7 @@ impl Store {
         };
         // FTS can walk rowids backwards and stop at the page limit. Sorting
         // by the equivalent joined key makes SQLite classify every note first.
-        let (key, from) = page::source(q, filter);
+        let (key, from) = page::source(q, filter, !sources.is_empty());
         let mut sql = format!(
             "WITH matches AS NOT MATERIALIZED (
              SELECT {key} AS id,e.created_at,e.starred,e.folder,{body},c.tags,e.manual_tag_count,
@@ -438,6 +446,7 @@ impl Store {
              FROM {from} WHERE 1",
         );
         let mut args = Vec::new();
+        sources.append_sql(&mut sql, &mut args);
         append_search(&mut sql, &mut args, q, filter, include_nested);
         let scope = pin_scope(q).unwrap_or_default().to_lowercase();
         let unpinned = first.is_some() && rank.is_none();
