@@ -27,6 +27,7 @@ struct Plan {
     originals: Vec<Attachment>,
     sources: Vec<merge::Source>,
     snippet_source: Option<(links::Target, Option<usize>)>,
+    record_paths: bool,
     // Retaining the entire prefix avoids disturbing existing OCR, image widths,
     // manual links, bookmarks, renamed files and the attachment search index.
     retain: bool,
@@ -37,6 +38,7 @@ struct Plan {
 struct Staged {
     dir: Option<TempDir>,
     files: Vec<Attachment>,
+    paths: Vec<(usize, String)>,
     text: String,
     // If SQL fails, roll back files moved from staging to an existing folder.
     published: Vec<TempPath>,
@@ -68,7 +70,15 @@ impl Store {
         );
         let mut plan = self.plan(SaveTo::New, draft)?;
         plan.snippet_source = Some((source, line));
-        plan.commit(self, draft, None, Staged::default())
+        plan.commit(self, draft, None, Staged::default(), None)
+    }
+
+    /// One explicitly captured selection. The text and optional origin are
+    /// committed together, never copied into one another.
+    pub fn insert_captured(&mut self, draft: &Draft, source: &CaptureSource) -> Result<i64> {
+        ensure!(draft.files.is_empty(), "Для захвата нужен выделенный текст");
+        let plan = self.plan(SaveTo::New, draft)?;
+        plan.commit(self, draft, None, Staged::default(), Some(source))
     }
 
     pub fn plan_import(&self, destination: SaveTo, draft: Arc<Draft>) -> Result<ImportPlan> {
@@ -91,7 +101,7 @@ impl Store {
     ) -> Result<i64> {
         let plan = self.plan(destination, draft)?;
         let staged = plan.copy(draft, &AtomicBool::new(false))?;
-        plan.commit(self, draft, original, staged)
+        plan.commit(self, draft, original, staged, None)
     }
 
     fn plan(&self, destination: SaveTo, draft: &Draft) -> Result<Plan> {
@@ -106,6 +116,7 @@ impl Store {
             originals: Vec::new(),
             sources: Vec::new(),
             snippet_source: None,
+            record_paths: false,
             retain: false,
             budget: ENTRY_INDEX_LIMIT,
         };
@@ -137,6 +148,13 @@ impl Store {
 }
 
 impl ImportPlan {
+    /// Opt in per save, before the worker copies any new attachments.
+    /// Merging creates internal copies and never records new origins.
+    pub fn record_paths(mut self, enabled: bool) -> Self {
+        self.plan.record_paths = enabled && self.plan.sources.is_empty();
+        self
+    }
+
     pub fn draft(&self) -> Arc<Draft> {
         self.draft.clone()
     }
@@ -158,7 +176,8 @@ impl ReadyImport {
             matches!(self.plan.destination, SaveTo::Edit(_)) == original.is_some(),
             "Нет исходной версии записи"
         );
-        self.plan.commit(store, &self.draft, original, self.staged)
+        self.plan
+            .commit(store, &self.draft, original, self.staged, None)
     }
 }
 
@@ -199,6 +218,10 @@ impl Plan {
             .iter()
             .map(|f| (f.path.as_path(), f))
             .collect();
+        let managed = self
+            .record_paths
+            .then(|| self.root.canonicalize().ok())
+            .flatten();
         let mut budget = self.budget;
         for (i, input) in inputs.iter().enumerate() {
             ensure!(!cancel.load(Ordering::Relaxed), "Сохранение отменено");
@@ -206,7 +229,13 @@ impl Plan {
                 Incoming::File(path) => originals.get(path.as_path()).copied(),
                 Incoming::Png(_) => None,
             };
-            let file = save_file(dir.path(), self.first() + i, input, original, cancel)?;
+            let position = self.first() + i;
+            let file = save_file(dir.path(), position, input, original, cancel)?;
+            if let (Some(root), None, Incoming::File(path)) = (&managed, original, input) {
+                if let Some(path) = origins::external_path(root, path) {
+                    staged.paths.push((position, path));
+                }
+            }
             staged.text.push_str(&file.name);
             staged.text.push('\n');
             if matches!(input, Incoming::File(_)) && budget > 0 {
@@ -259,6 +288,7 @@ impl Plan {
         draft: &Draft,
         original: Option<&Entry>,
         mut staged: Staged,
+        capture: Option<&CaptureSource>,
     ) -> Result<i64> {
         ensure!(store.attachments == self.root, "Изменилось хранилище");
         let append = self.retain && self.previous.is_some();
@@ -349,7 +379,16 @@ impl Plan {
                         tag_icons::reconcile(&tx, None)?;
                     }
                     if !self.retain {
-                        links::move_files(&tx, id, &self.originals, &draft.files)?;
+                        let slots = links::move_files(&tx, id, &self.originals, &draft.files)?;
+                        // Read origins only under the write lock. An earlier
+                        // snapshot could revive a source the user just erased.
+                        if !slots.is_empty() {
+                            for (old, path) in origins::paths(&tx, id)? {
+                                if let Some(&next) = slots.get(&old) {
+                                    staged.paths.push((next, path));
+                                }
+                            }
+                        }
                         tx.execute("DELETE FROM files WHERE entry_id=?", [id])?;
                         if let Some(old) = &self.previous {
                             tx.execute("INSERT INTO pending_removal(folder) VALUES (?)", [old])?;
@@ -382,6 +421,7 @@ impl Plan {
                 .transpose()?;
             staged.publish(&tx, id, self.first(), existing.as_deref())?;
         }
+        origins::save(&tx, id, capture, &staged.paths)?;
         tx.commit()?;
         if !append {
             if let Some(dir) = staged.dir {

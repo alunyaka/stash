@@ -16,7 +16,7 @@ use crate::{
 };
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
 use stash::hotkeys::Bindings;
-use stash::location::Location;
+use stash::location::{Location, SourcePrefs};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -155,6 +155,8 @@ pub struct App {
     import: Option<(imports::Source, imports::ImportJob)>,
     pub quick: ui::Quick,
     pub quick_minutes: u32,
+    pub(crate) source_prefs: SourcePrefs,
+    pub(crate) sources: ui::sources::Sources,
     pub finder: ui::Finder,
     pub(crate) library_search: ui::search::LibrarySearch,
     pub catalog: Catalog,
@@ -196,7 +198,9 @@ impl App {
         let library = db.custom_icons();
         let keys = location.hotkeys();
         let quick_minutes = location.quick_minutes();
+        let source_prefs = location.source_prefs();
         let mut quick = ui::Quick::default();
+        quick.record_paths = source_prefs.files;
         quick.set_remember_minutes(quick_minutes);
         let mut app = Self {
             focus_mode: false,
@@ -273,6 +277,8 @@ impl App {
             import: None,
             quick,
             quick_minutes,
+            source_prefs,
+            sources: Default::default(),
             finder: ui::Finder::default(),
             library_search: Default::default(),
             catalog: Catalog::default(),
@@ -352,6 +358,7 @@ impl App {
         self.transform = None;
         self.link_dialog = None;
         self.review.dialog = None;
+        self.sources = Default::default();
         self.library_search.invalidate();
         self.overview.reset();
         self.gallery.dirty = true;
@@ -756,6 +763,7 @@ impl App {
     }
 
     fn show_page(&mut self, page: Page) {
+        self.sources.close();
         self.review.dialog = None;
         if self.filter != Filter::Untagged || !matches!(page, Page::List | Page::Detail) {
             self.review.enabled = false;
@@ -1743,17 +1751,38 @@ impl App {
                         self.select_filter(Filter::Notes);
                     }
                 }
-                Action::Capture(Ok(draft)) if !draft.files.is_empty() => {
-                    self.start_import(ctx, SaveTo::New, imports::Source::Capture, draft);
+                Action::Capture {
+                    data: Ok((draft, _)),
+                    paths,
+                } if !draft.files.is_empty() => {
+                    self.start_import(
+                        ctx,
+                        SaveTo::New,
+                        imports::Source::Capture,
+                        draft,
+                        paths && self.source_prefs.files,
+                    );
                     if self.importing() {
                         return;
                     }
                 }
-                Action::Capture(data) => {
-                    let result = data.and_then(|draft| {
-                        self.db.lock().unwrap().insert(&draft).map_err(|_| {
-                            "Не удалось сохранить запись. Проверьте место на диске.".to_owned()
-                        })
+                Action::Capture { data, .. } => {
+                    let result = data.and_then(|(draft, mut source)| {
+                        // A tray event can wait behind a save or a settings change.
+                        if !self.source_prefs.window {
+                            source.app.clear();
+                            source.title.clear();
+                        }
+                        if !self.source_prefs.url {
+                            source.url.clear();
+                        }
+                        self.db
+                            .lock()
+                            .unwrap()
+                            .insert_captured(&draft, &source)
+                            .map_err(|_| {
+                                "Не удалось сохранить запись. Проверьте место на диске.".to_owned()
+                            })
                     });
                     self.capture_result(result);
                 }
@@ -1868,10 +1897,22 @@ impl App {
             keys: self.hotkeys,
             compact_list: self.compact_list,
             quick_minutes: self.quick_minutes,
+            source_prefs: self.source_prefs,
             fonts: self.fonts.clone(),
             ..Default::default()
         };
         self.focus = false;
+    }
+
+    pub(crate) fn save_source_prefs(&mut self) -> bool {
+        let prefs = self.settings.source_prefs;
+        if let Err(err) = self.location.save_source_prefs(prefs) {
+            self.settings.error = Some(format!("Настройки источников не сохранены. {err:#}"));
+            return false;
+        }
+        self.source_prefs = prefs;
+        self.quick.record_paths = prefs.files;
+        true
     }
 
     pub fn save_quick_minutes(&mut self) -> bool {
@@ -2032,6 +2073,7 @@ impl App {
 
     pub(crate) fn modal_open(&self) -> bool {
         self.importing()
+            || self.sources.open()
             || self.review.dialog.is_some()
             || self.viewer.is_some()
             || self.commands.is_some()
@@ -2048,6 +2090,7 @@ impl App {
 
     fn keyboard(&mut self, ctx: &Context) {
         if self.file_browser.dialog.is_some()
+            || self.sources.open()
             || self.review.dialog.is_some()
             || self.viewer.is_some()
             || self.history.is_some()
@@ -2255,6 +2298,7 @@ impl eframe::App for App {
             self.commands = None;
             self.transform = None;
             self.review.dialog = None;
+            self.sources = Default::default();
             self.fragment = None;
             self.history = None;
             self.template_form = None;

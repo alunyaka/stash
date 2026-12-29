@@ -1,4 +1,5 @@
 mod appearance;
+mod sources;
 mod typefaces;
 #[cfg(windows)]
 mod updates;
@@ -14,6 +15,7 @@ pub enum Section {
     Fonts,
     Keys,
     Quick,
+    Sources,
     Storage,
     #[cfg(windows)]
     Updates,
@@ -26,6 +28,9 @@ pub struct Settings {
     pub section: Section,
     pub keys: Bindings,
     pub quick_minutes: u32,
+    pub source_prefs: stash::location::SourcePrefs,
+    pub clear_sources: bool,
+    pub cleared_sources: bool,
     pub themes: appearance::Browser,
     pub fonts: stash::typography::Fonts,
     pub faces: typefaces::Picker,
@@ -231,7 +236,9 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
         .frame(Frame::new().fill(colors.panel).stroke(Stroke::new(1_f32, colors.line)).corner_radius(14).inner_margin(20))
         .show(ctx, |ui| {
             let appearance = !moving && !app.applying_keys && !confirming && app.settings.section == Section::Appearance;
-            let width = (ctx.screen_rect().width()-84.).clamp(500.,870.);
+            // The Windows build has one additional tab for updates.
+            let max_width = if cfg!(windows) { 960. } else { 870. };
+            let width = (ctx.screen_rect().width()-84.).clamp(500.,max_width);
             ui.set_width(if appearance {width} else {width.min(790.)});
             if app.settings.export.running() {
                 export::progress(&mut app.settings, ui);
@@ -254,14 +261,15 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
             if !confirming {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.;
-                    let compact = ui.available_width() < 855.;
-                    let short = ui.available_width() < 725.;
+                    let compact = ui.available_width() < if cfg!(windows) { 945. } else { 855. };
+                    let short = ui.available_width() < if cfg!(windows) { 785. } else { 725. };
                     ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
                     for (section, glyph, name) in [
                         (Section::Appearance, icon::PALETTE, "Оформление"),
                         (Section::Fonts, icon::TEXT_AA, "Шрифты"),
                         (Section::Keys, icon::KEYBOARD, "Клавиши"),
                         (Section::Quick, icon::NOTE_PENCIL, "Быстрая запись"),
+                        (Section::Sources, icon::INFO, "Источники"),
                         (Section::Storage, icon::FOLDER, "Хранилище"),
                         #[cfg(windows)]
                         (Section::Updates, icon::CLOUD_ARROW_DOWN, "Обновления"),
@@ -277,6 +285,9 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                             app.settings.preview = None;
                             app.settings.keys = app.hotkeys;
                             app.settings.quick_minutes = app.quick_minutes;
+                            app.settings.source_prefs = app.source_prefs;
+                            app.settings.clear_sources = false;
+                            app.settings.cleared_sources = false;
                             app.settings.fonts = app.fonts.clone();
                             app.settings.error = None;
                         }
@@ -319,6 +330,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
             } else if !confirming && app.settings.updates_visible() {
                 #[cfg(windows)]
                 updates::show(ui, app, colors);
+            } else if !confirming && app.settings.section == Section::Sources {
+                sources::show(ui, app, colors);
             } else if !confirming && app.settings.section == Section::Quick {
                 quick_settings(ui, &mut app.settings.quick_minutes, colors);
             } else if !confirming && app.settings.section == Section::Appearance {
@@ -361,6 +374,8 @@ pub fn settings_window(app: &mut App, ctx: &Context) {
                 });
             } else if app.settings.section == Section::Keys {
                 close |= key_actions(ui, app);
+            } else if app.settings.section == Section::Sources {
+                close |= sources::actions(ui, app);
             } else if app.settings.section == Section::Quick {
                 ui.separator();
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 35.), Layout::right_to_left(Align::Center), |ui| {

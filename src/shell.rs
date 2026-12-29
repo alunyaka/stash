@@ -25,7 +25,10 @@ pub enum Action {
     Task,
     Search,
     Library,
-    Capture(Result<crate::store::Draft, String>),
+    Capture {
+        data: Result<(crate::store::Draft, crate::store::CaptureSource), String>,
+        paths: bool,
+    },
     Quit,
     Warning(String),
     Registered(Bindings),
@@ -372,7 +375,11 @@ fn run(
                         Command::Task => Action::Task,
                         Command::Search => Action::Search,
                         Command::Capture => {
-                            Action::Capture(crate::capture::selection(chord.key.into()))
+                            let prefs = location.source_prefs();
+                            Action::Capture {
+                                data: crate::capture::selection(chord.key.into(), prefs),
+                                paths: prefs.files,
+                            }
                         }
                     });
                 }

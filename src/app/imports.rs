@@ -20,10 +20,11 @@ impl ImportJob {
         ctx: &Context,
         destination: SaveTo,
         draft: Draft,
+        record_paths: bool,
     ) -> Result<Self, (Vec<Incoming>, anyhow::Error)> {
         let draft = Arc::new(draft);
         match db.plan_import(destination, draft.clone()) {
-            Ok(plan) => Self::launch(ctx, destination, plan),
+            Ok(plan) => Self::launch(ctx, destination, plan.record_paths(record_paths)),
             Err(err) => Err((Arc::unwrap_or_clone(draft).files, err)),
         }
     }
@@ -135,7 +136,7 @@ impl App {
             starred: draft.starred,
             files: std::mem::take(&mut draft.files),
         };
-        self.start_import(ctx, destination, source, saved);
+        self.start_import(ctx, destination, source, saved, self.source_prefs.files);
     }
 
     pub(super) fn start_import(
@@ -144,8 +145,15 @@ impl App {
         destination: SaveTo,
         source: Source,
         saved: Draft,
+        record_paths: bool,
     ) {
-        let started = ImportJob::start(&self.db.lock().unwrap(), ctx, destination, saved);
+        let started = ImportJob::start(
+            &self.db.lock().unwrap(),
+            ctx,
+            destination,
+            saved,
+            record_paths,
+        );
         match started {
             Ok(job) => self.import = Some((source, job)),
             #[cfg(windows)]

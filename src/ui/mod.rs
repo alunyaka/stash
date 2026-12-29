@@ -32,6 +32,7 @@ mod note_syntax;
 mod quick;
 pub(crate) mod search;
 mod settings;
+pub(crate) mod sources;
 mod suggest;
 pub(crate) mod tabs;
 mod tag_actions;
@@ -283,6 +284,7 @@ pub fn render(app: &mut App, ctx: &Context) {
     templates::show(app, ctx);
     commands::show(app, ctx);
     triage::dialog(app, ctx);
+    sources::dialog(app, ctx);
     transforms::show(app, ctx);
     if app.tasks.editing() && app.confirm.is_none() {
         tasks::dialog(app, ctx);

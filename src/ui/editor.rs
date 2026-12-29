@@ -690,6 +690,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
     let mut query = None;
     let mut toggle_task = None;
     let mut history = false;
+    let show_source = !app.moving();
     let mut template_enabled = entry.template;
     let mut apply_template = false;
     let mut file_action = None;
@@ -716,6 +717,9 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         ui.add_space(5.);
                         if !show_date {
                             ui.label(small(list::date(entry.created_at)).color(colors.muted));
+                        }
+                        if show_source {
+                            app.sources.entry_button(ui,&app.db,entry);
                         }
                         if let Some(deleted) = entry.trashed_at {
                             if let Some(date) = chrono::DateTime::from_timestamp(

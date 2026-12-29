@@ -52,6 +52,14 @@ pub enum UpdatePolicy {
     Download(PathBuf),
 }
 
+/// Per-profile, never inferred from metadata in an imported library.
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+pub struct SourcePrefs {
+    pub window: bool,
+    pub url: bool,
+    pub files: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct Location {
     default_dir: PathBuf,
@@ -231,6 +239,38 @@ impl Location {
         self.write_setting(&self.default_dir.join("updates.txt"), &value)
     }
 
+    /// Missing, unreadable and malformed preferences all fail closed.
+    pub fn source_prefs(&self) -> SourcePrefs {
+        let read = || -> Option<SourcePrefs> {
+            let path = self.default_dir.join("sources.txt");
+            let info = fs::symlink_metadata(&path).ok()?;
+            if !info.is_file() || info.len() > 64 {
+                return None;
+            }
+            let mut data = String::new();
+            fs::File::open(path)
+                .ok()?
+                .take(65)
+                .read_to_string(&mut data)
+                .ok()?;
+            let mut fields = data.split_ascii_whitespace();
+            let prefs = SourcePrefs {
+                window: fields.next()?.parse().ok()?,
+                url: fields.next()?.parse().ok()?,
+                files: fields.next()?.parse().ok()?,
+            };
+            (data.len() <= 64 && fields.next().is_none()).then_some(prefs)
+        };
+        read().unwrap_or_default()
+    }
+
+    pub fn save_source_prefs(&self, prefs: SourcePrefs) -> Result<()> {
+        self.write_setting(
+            &self.default_dir.join("sources.txt"),
+            &format!("{} {} {}", prefs.window, prefs.url, prefs.files),
+        )
+    }
+
     pub fn quick_minutes(&self) -> u32 {
         let read = || {
             let mut value = String::new();
@@ -355,6 +395,35 @@ fn check_store(target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_collection_is_off_unless_explicitly_configured() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let location = Location::new(dir.path())?;
+        let path = dir.path().join("sources.txt");
+        assert_eq!(location.source_prefs(), SourcePrefs::default());
+        assert!(!path.exists());
+        for bits in 0..8 {
+            let prefs = SourcePrefs {
+                window: bits & 1 != 0,
+                url: bits & 2 != 0,
+                files: bits & 4 != 0,
+            };
+            location.save_source_prefs(prefs)?;
+            assert_eq!(Location::new(dir.path())?.source_prefs(), prefs);
+        }
+        for content in [
+            "true",
+            "true false",
+            "true invalid false",
+            "true true true 1",
+            &"true true true ".repeat(9),
+        ] {
+            fs::write(&path, content)?;
+            assert_eq!(location.source_prefs(), SourcePrefs::default());
+        }
+        Ok(())
+    }
 
     #[test]
     fn backup_schedule_is_opt_in_atomic_and_bounded() -> Result<()> {

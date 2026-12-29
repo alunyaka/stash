@@ -9,6 +9,7 @@ use std::borrow::Cow;
 
 #[derive(Default)]
 pub struct Quick {
+    pub(crate) record_paths: bool,
     import: Option<ImportJob>,
     visible: bool,
     activate: bool,
@@ -183,7 +184,7 @@ impl Quick {
         };
         if !saved.files.is_empty() {
             let destination = target.map_or(SaveTo::New, SaveTo::Append);
-            match ImportJob::start(db, ctx, destination, saved) {
+            match ImportJob::start(db, ctx, destination, saved, self.record_paths) {
                 Ok(job) => self.import = Some(job),
                 Err((files, err)) => {
                     self.current().draft.files = files;
@@ -638,6 +639,34 @@ mod tests {
         assert_eq!(
             app.db.lock().unwrap().tasks().unwrap()[0].title,
             "Проверить"
+        );
+    }
+
+    #[test]
+    fn original_paths_follow_the_quick_import_preference_for_new_and_appended_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let path = tmp.path().join("отчёт.log");
+        std::fs::write(&path, "content").unwrap();
+        let mut quick = Quick::default();
+        quick.open();
+        quick.note.draft.body = "Первая".into();
+        quick.note.draft.files.push(Incoming::File(path.clone()));
+        assert!(save_with_files(&mut quick, &mut db, &ctx));
+        let id = db.search("Первая", false, 1).unwrap()[0].id;
+        assert!(db.sources(id).unwrap().is_empty());
+        quick.record_paths = true;
+        quick.open();
+        picker_click(&ctx, &mut quick, &mut db, "Новая заметка");
+        picker_click(&ctx, &mut quick, &mut db, "Первая");
+        assert_eq!(quick.destination.id(), Some(id));
+        quick.note.draft.files.push(Incoming::File(path.clone()));
+        assert!(save_with_files(&mut quick, &mut db, &ctx));
+        assert_eq!(
+            db.sources(id).unwrap().files,
+            [(1, path.display().to_string())]
         );
     }
 

@@ -1,7 +1,11 @@
 //! One-shot Windows clipboard access. Only called on explicit capture or paste.
-use crate::store::{Draft, Incoming};
+use crate::{
+    clipboard_source::{application, source_url, MAX_HEADER},
+    store::{CaptureSource, Draft, Incoming},
+};
 use arboard::Clipboard;
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+use stash::location::SourcePrefs;
 use std::{
     mem::size_of,
     thread::sleep,
@@ -65,29 +69,37 @@ fn focused_control() -> Option<HWND> {
     }
 }
 
-// Ctrl+C can interrupt a process in terminals, including ones embedded in
-// editors. Unknown applications therefore always use the manual path.
-fn allowed(name: &str) -> bool {
-    matches!(
-        name,
-        "notepad.exe"
-            | "notepad++.exe"
-            | "explorer.exe"
-            | "chrome.exe"
-            | "msedge.exe"
-            | "firefox.exe"
-            | "brave.exe"
-            | "opera.exe"
-            | "vivaldi.exe"
-            | "browser.exe"
-            | "yandex.exe"
-    )
+fn window_title(window: HWND) -> String {
+    let mut title = [0u16; 513];
+    // SAFETY: includes space for the terminating NUL. Only request the caption
+    // of the foreground window, never text of a child input control.
+    let len = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
+    String::from_utf16_lossy(&title[..len as usize])
+}
+
+// arboard's Get::text consumes the first clipboard guard. Only after a
+// successful capture, make one non-retrying attempt to read that exact
+// generation again, with another RAII guard. No unbounded HTML allocation.
+fn clipboard_url(copied: u32, pid: u32) -> Option<String> {
+    let format = clipboard_win::register_format("HTML Format")?.get();
+    let mut prefix = [0u8; MAX_HEADER];
+    let len = {
+        let _guard = clipboard_win::Clipboard::new().ok()?;
+        if sequence() != copied
+            || process_id(unsafe { GetClipboardOwner() }) != pid
+            || !clipboard_win::is_format_avail(format)
+        {
+            return None;
+        }
+        clipboard_win::raw::get(format, &mut prefix).ok()?
+    };
+    source_url(&prefix[..len])
 }
 
 fn check_target(name: &str, focus: HWND) -> Result<(), String> {
     let mut class = [0u16; 128];
     let len = unsafe { GetClassNameW(focus, class.as_mut_ptr(), class.len() as i32) };
-    if len == 0 || !allowed(name) {
+    if len == 0 {
         return Err(MANUAL.into());
     }
     let class = String::from_utf16_lossy(&class[..len as usize]).to_ascii_lowercase();
@@ -162,10 +174,11 @@ fn is_fresh(before: u32, now: u32, pid: u32, owner: u32) -> bool {
     before != 0 && now != 0 && before != now && pid != 0 && pid == owner
 }
 
-pub fn selection(trigger: u16) -> Result<Draft, String> {
+pub fn selection(trigger: u16, prefs: SourcePrefs) -> Result<(Draft, CaptureSource), String> {
     let window = unsafe { GetForegroundWindow() };
     let pid = process_id(window);
     let name = executable(pid).ok_or(MANUAL)?;
+    let app = application(&name).ok_or(MANUAL)?;
     let focus = focused_control().ok_or(MANUAL)?;
     let still_focused = || {
         (unsafe { GetForegroundWindow() == window })
@@ -236,7 +249,23 @@ pub fn selection(trigger: u16) -> Result<Draft, String> {
     {
         return Err(UNCHANGED.into());
     }
-    Ok(draft)
+    let mut source = CaptureSource::default();
+    if !draft.body.is_empty() && (prefs.window || prefs.url) {
+        let details = app.details(
+            prefs,
+            || window_title(window),
+            || clipboard_url(copied, pid),
+        );
+        // Optional provenance must not prevent a verified text capture. If
+        // context changed during the extra read, just discard the details.
+        if still_focused()
+            && sequence() == copied
+            && process_id(unsafe { GetClipboardOwner() }) == pid
+        {
+            source = details;
+        }
+    }
+    Ok((draft, source))
 }
 
 /// egui handles text itself, so manual paste only imports files and images.
@@ -292,9 +321,9 @@ mod tests {
             "keepass.exe",
             "unknown.exe",
         ] {
-            assert!(!allowed(name));
+            assert!(application(name).is_none());
         }
-        assert!(allowed("notepad.exe"));
-        assert!(allowed("explorer.exe"));
+        assert!(application("notepad.exe").is_some());
+        assert!(application("explorer.exe").is_some());
     }
 }

@@ -16,6 +16,8 @@ mod note_syntax;
 pub use crate::snippets::SYNTAXES;
 pub mod backup;
 mod imports;
+mod origins;
+pub use origins::{CaptureSource, EntrySources};
 mod page;
 mod pins;
 mod quick_append;
@@ -255,6 +257,7 @@ impl Store {
         page::init(&db)?;
         shelves::init(&db)?;
         templates::init(&db)?;
+        origins::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
         file_library::init(&db)?;
@@ -292,6 +295,7 @@ impl Store {
         page::init(&db)?;
         shelves::init(&db)?;
         templates::init(&db)?;
+        origins::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
         file_library::init(&db)?;

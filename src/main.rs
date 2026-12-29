@@ -3,6 +3,8 @@
 mod app;
 #[cfg(windows)]
 mod capture;
+#[cfg(any(windows, test))]
+mod clipboard_source;
 #[cfg(windows)]
 mod desktop;
 #[cfg(any(windows, test))]

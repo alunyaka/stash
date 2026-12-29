@@ -205,7 +205,7 @@ pub(in crate::store) fn move_files(
     id: i64,
     old: &[Attachment],
     new: &[Incoming],
-) -> Result<()> {
+) -> Result<HashMap<usize, usize>> {
     // The editor passes the path of any retained original. Two different
     // files can have identical display names and sizes, so don't match by name.
     let mut slots = HashMap::new();
@@ -219,7 +219,8 @@ pub(in crate::store) fn move_files(
         .enumerate()
         .filter_map(|(i, f)| Some((i, *slots.get(&f.path)?)))
         .collect();
-    relocate(tx, id, "file", &map)
+    relocate(tx, id, "file", &map)?;
+    Ok(map)
 }
 
 pub(in crate::store) fn move_tasks(

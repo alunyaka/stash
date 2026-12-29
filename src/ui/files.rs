@@ -325,6 +325,7 @@ impl Files {
 
 #[derive(Clone, Copy)]
 enum Action {
+    Source,
     Links,
     Rename,
     Parent,
@@ -344,6 +345,18 @@ impl Action {
         }
         let item = &app.file_browser.items[index];
         match self {
+            Self::Source => {
+                let path = app
+                    .db
+                    .lock()
+                    .unwrap()
+                    .file_source(item.entry_id, item.position);
+                match path {
+                    Ok(Some(path)) => app.sources.show_file(item, path),
+                    Ok(None) => app.say("Исходный путь не сохранялся"),
+                    Err(e) => app.error(e),
+                }
+            }
             Self::Links if app.file_browser.archive => {
                 app.say("Для работы со ссылками верните запись из архива")
             }
@@ -539,7 +552,11 @@ fn menu_items(manager: &mut menu::MenuRootManager, response: &Response) -> Optio
     menu::MenuRoot::context_click_interaction(response, manager);
     manager.show(response, |ui| {
         ui.set_min_width(184.);
-        for &(choice, glyph, label) in ACTIONS {
+        for &(choice, glyph, label) in
+            ACTIONS
+                .iter()
+                .chain(&[(Action::Source, icon::INFO, "Источник файла")])
+        {
             if ui
                 .add(Button::new(format!("{glyph}   {label}")).min_size(vec2(184., 32.)))
                 .clicked()
@@ -639,6 +656,7 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                 if !preview.binary {
                     preview.lines.bookmarks(&app.db, target, &item.file);
                 }
+                app.sources.file_button(&mut pane, &app.db, item);
                 if preview.show(&mut pane, &item.file, &mut files.wrap, c, target) {
                     files.preview = None;
                     ctx.request_repaint();
