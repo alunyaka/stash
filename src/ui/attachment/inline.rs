@@ -144,6 +144,7 @@ pub(crate) fn insert_inline(
 }
 
 struct Card {
+    task: Option<i64>,
     key: Id,
     bytes: Range<usize>,
     chars: Range<usize>,
@@ -163,24 +164,39 @@ impl cache::ComputerMut<(&str, &[(usize, String)]), Cards> for Parser {
             .collect();
         let mut byte = 0;
         let mut chars = 0;
-        crate::store::inline_attachments(body)
+        let mut spans: Vec<_> = crate::store::inline_attachments(body)
             .filter_map(|(bytes, key)| {
                 let (index, occurrence) = positions.get_mut(key)?;
                 // The same token can be pasted twice. Keep the widget id
                 // stable while editing the text before an illustration.
                 let key = Id::new(("draft-image", key, *occurrence));
                 *occurrence += 1;
-                let start = chars + body[byte..bytes.start].chars().count();
-                byte = bytes.end;
-                chars = start + body[bytes.clone()].chars().count();
                 Some(Card {
                     key,
                     bytes,
-                    chars: start..chars,
+                    chars: 0..0,
                     index: *index,
+                    task: None,
                 })
             })
-            .collect()
+            .collect();
+        for (bytes, task) in crate::store::embedded::blocks(body) {
+            spans.push(Card {
+                key: Id::new(("embedded", task, bytes.start)),
+                bytes,
+                chars: 0..0,
+                index: 0,
+                task: Some(task),
+            });
+        }
+        spans.sort_by_key(|card| card.bytes.start);
+        for card in &mut spans {
+            let start = chars + body[byte..card.bytes.start].chars().count();
+            byte = card.bytes.end;
+            chars = start + body[card.bytes.clone()].chars().count();
+            card.chars = start..chars;
+        }
+        spans.into()
     }
 }
 
@@ -280,7 +296,9 @@ impl Inline<'_, '_> {
                 if section.byte_range.is_empty() || range.start >= section.byte_range.end {
                     break;
                 }
-                if card.index >= self.draft_files.len() || range.end <= section.byte_range.start {
+                if (card.task.is_none() && card.index >= self.draft_files.len())
+                    || range.end <= section.byte_range.start
+                {
                     spans.next();
                     continue;
                 }
@@ -292,8 +310,9 @@ impl Inline<'_, '_> {
                 }
                 let mut row = section.clone();
                 row.byte_range.end = range.end.min(section.byte_range.end);
-                let height = if picture(&self.draft_files[card.index], self.originals(), card.index)
-                {
+                let height = if card.task.is_some() {
+                    38.
+                } else if picture(&self.draft_files[card.index], self.originals(), card.index) {
                     if self.quick {
                         116.
                     } else {
@@ -334,15 +353,19 @@ impl Inline<'_, '_> {
                 continue;
             }
             let card = cards.next().unwrap();
-            let Some(file) = self.draft_files.get(card.index) else {
-                continue;
-            };
             let mut rect = row.rect.translate(out.galley_pos.to_vec2());
             rect.max.x = out.galley_pos.x + out.galley.job.wrap.max_width;
             let rect = rect.shrink2(vec2(1., 3.));
             if !clip.intersects(rect) {
                 continue;
             }
+            if let Some(task) = card.task {
+                super::super::embedded::paint(ui, rect, task, card.key, self.quick);
+                continue;
+            }
+            let Some(file) = self.draft_files.get(card.index) else {
+                continue;
+            };
             let file_name = name(file, self.originals(), card.index);
             let id = out
                 .response
@@ -492,7 +515,7 @@ pub(in crate::ui) fn editor(
     mut options: suggest::Body<'_>,
 ) -> Response {
     let photos = images.as_ref().map_or(&[][..], |v| v.tail);
-    if draft.inline.is_empty() && photos.is_empty() {
+    if draft.inline.is_empty() && photos.is_empty() && !draft.body.contains("](stash-task:") {
         return suggest::body(ui, id, &mut draft.body, tags, options);
     }
     if !photos.is_empty() {
@@ -534,6 +557,7 @@ fn placed(ctx: &Context, draft: &Draft) -> HashSet<usize> {
     }
     cards(ctx, &draft.body, &draft.inline)
         .iter()
+        .filter(|c| c.task.is_none())
         .map(|c| c.index)
         .collect()
 }

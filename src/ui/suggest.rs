@@ -76,6 +76,17 @@ fn current(ctx: &Context) -> Option<Menu> {
 }
 
 /// Called before Esc can navigate away from the editor or hide the quick window.
+pub(super) fn choosing(ctx: &Context, id: Id) -> bool {
+    current(ctx).is_some_and(|m| {
+        m.field == id
+            && ctx.input(|i| {
+                i.pointer.interact_pos().is_some_and(|p| m.rect.contains(p))
+                    || i.key_pressed(Key::Enter)
+                    || i.key_pressed(Key::Escape)
+            })
+    })
+}
+
 pub(crate) fn dismiss_suggestions(ctx: &Context) -> bool {
     let Some(menu) = current(ctx) else {
         return false;
@@ -236,6 +247,18 @@ impl Menu {
     }
 
     fn apply(&self, ctx: &Context, text: &mut String) {
+        if (self.field == Id::new("draft") || self.field == Id::new("edit-body"))
+            && matches!(self.choices.as_ref(), Choices::Commands(commands) if commands.task(self.selected))
+        {
+            text.delete_char_range(self.span.clone());
+            let mut state = TextEdit::load_state(ctx, self.field).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::one(CCursor::new(self.span.start))));
+            state.store(ctx, self.field);
+            embedded::convert(ctx);
+            return;
+        }
         let replacement = self.choices.replacement(self.selected);
         let chosen = replacement.as_ref();
         text.delete_char_range(self.span.clone());
@@ -480,6 +503,18 @@ pub(super) fn field(
                 let selected_text = text.char_range(start.index..end.index);
                 crate::ui::transforms::menu(ui, selected_text);
                 crate::ui::fragments::editor(ui, selected_text);
+            }
+            if editor
+                && source == Source::Body
+                && ui
+                    .button(format!(
+                        "{}   Превратить строку в задачу    Ctrl+Shift+T",
+                        icon::CHECK_CIRCLE
+                    ))
+                    .clicked()
+            {
+                embedded::convert(ui.ctx());
+                ui.close_menu();
             }
             if links
                 && ui

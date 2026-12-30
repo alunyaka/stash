@@ -1,4 +1,5 @@
 mod article;
+mod embedded;
 mod live_notes;
 mod note_context;
 mod sources;
@@ -34,6 +35,7 @@ impl Session {
             Location::new(dir.path()).unwrap(),
         );
         let mut session = Self { app, ctx, dir };
+        session.app.open_notes();
         session.frame(RawInput::default());
         session
     }
@@ -176,7 +178,9 @@ fn pending_import_blocks_move_duplicate_save_and_close_and_can_be_cancelled() {
     );
     s.app.save(&s.ctx);
     s.finish_import();
-    assert_eq!(s.app.catalog.count, 1);
+    assert_eq!(s.app.catalog.count, 0);
+    assert_eq!(s.app.tasks.open_count(), 1);
+    assert!(s.app.page == Page::Tasks);
     assert_eq!(s.app.catalog.files, 1);
 }
 
@@ -923,11 +927,12 @@ fn tags_heading_toggles_the_entire_tree_without_hiding_roots_or_changing_filters
         finish_sidebar_animation(&mut s);
         assert!(s.ctx.read_response(egui::Id::new(root)).is_some());
         assert_eq!(s.ctx.read_response(egui::Id::new(child)).is_some(), expand);
-        for path in ["tasks", "snippets", "блог", "блог/макеты"] {
+        for path in ["блог", "блог/макеты"] {
             assert_eq!(s.app.expanded_tags.contains(path), expand, "{path}");
         }
+        assert!(!s.app.expanded_tags.contains("snippets"));
         assert_eq!(s.app.query, "#работа");
-        assert_eq!(s.app.rows.len(), 1);
+        assert!(s.app.page == Page::Tag);
     }
     // A partially opened tree collapses in one click as well.
     let arrow = widget_pos(&s, ("expand-tag", "блог"));
@@ -956,7 +961,7 @@ fn collapsed_tag_branches_leave_roots_available_for_drops() {
 }
 
 #[test]
-fn file_gallery_hides_results_and_clicking_a_tag_shows_matching_entries() {
+fn file_gallery_hides_results_and_clicking_a_tag_shows_the_overview() {
     let mut s = tag_session();
     click_label(&mut s, "работа");
     assert_eq!(s.app.query, "#работа");
@@ -966,8 +971,7 @@ fn file_gallery_hides_results_and_clicking_a_tag_shows_matching_entries() {
     assert!(s.app.page == Page::Gallery);
     assert!(s.ctx.read_response(egui::Id::new("query")).is_none());
     click_label(&mut s, "работа");
-    assert!(s.app.page == Page::List);
-    assert!(s.app.page == Page::List);
+    assert!(s.app.page == Page::Tag);
     assert_eq!(s.app.query, "#работа");
     assert_eq!(s.app.rows.len(), 1);
 }
@@ -1023,10 +1027,9 @@ fn sidebar_and_results_drag_independently_persist_and_reset_on_double_click() {
 }
 
 #[test]
-fn all_entries_filters_are_always_visible_while_task_scopes_collapse() {
+fn notes_and_tasks_expand_independently() {
     let mut s = tag_session();
     click_label(&mut s, "Без тегов");
-    assert!(s.ctx.read_response(egui::Id::new("fold-notes")).is_none());
     assert_eq!(s.app.filter, Filter::Untagged);
     let in_sidebar = |output: &FullOutput, label: &str| {
         output.shapes.iter().any(|sh| {
@@ -1035,33 +1038,43 @@ fn all_entries_filters_are_always_visible_while_task_scopes_collapse() {
         })
     };
     let output = s.frame(RawInput::default());
-    for label in ["Важные", "Без тегов", "tasks", "snippets"] {
-        assert!(in_sidebar(&output, label));
+    for label in [
+        "Избранное",
+        "Без тегов",
+        "Задачи",
+        "Сниппеты",
+        "Статьи",
+        "Входящие",
+        "Сегодня",
+        "В любое время",
+        "Предстоящие",
+        "Когда-нибудь",
+        "Журнал",
+    ] {
+        assert!(in_sidebar(&output, label), "{label}");
     }
     let tasks = widget_pos(&s, ("expand-tag", "tasks"));
     click(&mut s, tasks, egui::PointerButton::Primary);
     let output = s.frame(RawInput::default());
-    for label in ["Сегодня", "Без срока", "Предстоящие", "Выполненные"]
-    {
-        assert!(in_sidebar(&output, label));
-    }
-    click(&mut s, tasks, egui::PointerButton::Primary);
-    finish_sidebar_animation(&mut s);
-    let output = s.frame(RawInput::default());
-    for label in ["Сегодня", "Без срока"] {
+    for label in ["Сегодня", "Входящие"] {
         assert!(!in_sidebar(&output, label));
     }
-    assert!(in_sidebar(&output, "tasks"));
-    assert!(in_sidebar(&output, "Важные"));
+    assert!(in_sidebar(&output, "Задачи"));
+    assert!(in_sidebar(&output, "Избранное"));
     assert!(in_sidebar(&output, "Без тегов"));
-    click_label(&mut s, "tasks");
+    click_label(&mut s, "Задачи");
     assert!(s.app.page == Page::Tasks);
-    click(&mut s, tasks, egui::PointerButton::Primary);
-    finish_sidebar_animation(&mut s);
+    let output = s.frame(RawInput::default());
+    assert!(in_sidebar(&output, "Сегодня"));
+    let arrow = widget_pos(&s, ("fold-section", "notes"));
+    click(&mut s, arrow, egui::PointerButton::Primary);
+    let output = s.frame(RawInput::default());
+    assert!(in_sidebar(&output, "Сегодня"));
+    assert!(!in_sidebar(&output, "Без тегов"));
     click_label(&mut s, "Файлы");
-    click_label(&mut s, egui_phosphor::regular::IMAGES);
+    click_label(&mut s, "Изображения");
     assert!(s.app.page == Page::Gallery);
-    click_label(&mut s, "Все записи");
+    click_label(&mut s, "Заметки");
     assert_eq!(s.app.filter, Filter::All);
     assert!(s.app.page == Page::List);
 }
@@ -1308,7 +1321,7 @@ fn range_drag_from_the_middle_tags_only_the_selected_rows() {
     assert_eq!(s.app.catalog.untagged, 2);
     assert_checked(&s, &[]);
     assert!(s.app.filter == Filter::Untagged && s.app.errors.is_empty());
-    click_label(&mut s, "Все записи");
+    click_label(&mut s, "Заметки");
     let tagged: HashSet<_> = s
         .app
         .rows
@@ -1335,7 +1348,7 @@ fn range_anchor_follows_ids_on_load_more_and_refresh_but_resets_on_filter_change
     assert_checked(&s, &[1, 2]);
     click_card(&mut s, 5, "open", Modifiers::SHIFT);
     assert_checked(&s, &[2, 3, 4, 5]);
-    click_label(&mut s, "Все записи");
+    click_label(&mut s, "Заметки");
     assert!(s.app.selection.is_none());
     s.key(Modifiers::NONE, Key::ArrowDown);
     let pos = card_pos(&s, 3, "open");
@@ -1806,16 +1819,17 @@ fn untagged_sidebar_search_and_switches_are_scoped_to_the_active_filter() {
     assert_eq!(s.app.catalog.untagged, 2);
     assert_eq!(s.app.rows.len(), 1);
     assert_eq!(s.app.rows[0].id, plain);
-    click_label(&mut s, "Важные");
+    click_label(&mut s, "Избранное");
     assert!(s.app.query.is_empty() && s.app.filter == Filter::Starred);
     assert_eq!(s.app.rows.len(), 2);
     click_label(&mut s, "Без тегов");
-    click_label(&mut s, "работа");
+    let pos = tag_pos(&s, "работа");
+    click_with(&mut s, pos, egui::PointerButton::Primary, CTRL);
     assert!(s.app.page == Page::List);
     assert_eq!(s.app.filter, Filter::All);
     assert_eq!(s.app.rows.len(), 1);
     assert_eq!(s.app.query, "#работа");
-    click_label(&mut s, "Все записи");
+    click_label(&mut s, "Заметки");
     assert_eq!(s.app.rows.len(), 4);
 }
 
@@ -1860,9 +1874,9 @@ fn sorting_untagged_notes_keeps_the_position_and_shows_when_done() {
 #[test]
 fn task_dialog_parses_user_phrase_and_delivers_one_reminder_at_local_time() {
     let mut s = Session::new();
-    click_label(&mut s, "tasks");
+    click_label(&mut s, "Задачи");
     assert!(s.app.page == Page::Tasks);
-    s.key(CTRL, Key::N);
+    s.app.tasks.new_task(&s.ctx);
     s.frame(Default::default());
     assert!(s.app.tasks.editing());
     let tomorrow = chrono::Local::now().date_naive().succ_opt().unwrap();
@@ -1895,45 +1909,34 @@ fn task_dialog_parses_user_phrase_and_delivers_one_reminder_at_local_time() {
 }
 
 #[test]
-fn note_and_task_list_share_completion_and_cancel_pending_alarms() {
+fn planner_journal_reopens_a_completed_task_and_restores_its_alarm() {
     let mut s = Session::new();
     s.key(CTRL, Key::N);
     s.event(Event::Text("завтра в 10:00 сохранить макет".into()));
     s.key(CTRL, Key::Enter);
     assert_eq!(s.app.tasks.open_count(), 1);
     assert!(s.app.next_reminder.is_some());
-    click_label(&mut s, "tasks");
-    s.frame(Default::default());
     let task = s.app.db.lock().unwrap().tasks().unwrap().remove(0);
-    let id = egui::Id::new(("task", task.entry_id, task.marker)).with("done");
-    let pos = s.ctx.read_response(id).unwrap().rect.center();
-    click(&mut s, pos, egui::PointerButton::Primary);
-    assert_eq!(s.app.tasks.open_count(), 0);
-    assert!(s.app.next_reminder.is_none());
-    assert!(s.app.page == Page::Tasks);
-    assert_eq!(s.app.rows.len(), 1);
-    assert!(s.app.db.lock().unwrap().search("", false, 1).unwrap()[0]
-        .body
-        .starts_with("- [x] сохранить макет"));
-    click_label(&mut s, "Выполненные");
-    s.frame(RawInput::default());
-    let id = egui::Id::new(("task", task.entry_id, task.marker)).with("note");
-    let pos = s.ctx.read_response(id).unwrap().rect.center();
-    click(&mut s, pos, egui::PointerButton::Primary);
-    assert!(s.app.page == Page::Detail);
-    let task = s.app.db.lock().unwrap().tasks().unwrap().remove(0);
-    s.app.toggle_task(&task);
-    assert!(s.app.rows[0].body.starts_with("- [ ] сохранить макет"));
-    assert_eq!(s.app.tasks.open_count(), 1);
-    assert!(s.app.next_reminder.is_some());
+    for (label, done) in [("Предстоящие", true), ("Журнал", false)] {
+        click_label(&mut s, label);
+        s.frame(RawInput::default());
+        let pos = widget_pos(&s, ("planner-check", task.entry_id, task.marker));
+        click(&mut s, pos, egui::PointerButton::Primary);
+        assert_eq!(s.app.tasks.open_count(), usize::from(!done));
+        assert_eq!(s.app.next_reminder.is_some(), !done);
+        assert!(s.app.page == Page::Tasks);
+        assert_eq!(s.app.db.lock().unwrap().tasks().unwrap()[0].done, done);
+    }
+    s.app.open_notes();
+    assert!(s.app.rows.is_empty());
 }
 
 #[test]
 fn recurring_task_highlights_the_phrase_and_weekdays_can_be_changed_by_clicking() {
     use stash::recurrence::Repeat;
     let mut s = Session::new();
-    click_label(&mut s, "tasks");
-    s.key(CTRL, Key::N);
+    click_label(&mut s, "Задачи");
+    s.app.tasks.new_task(&s.ctx);
     s.frame(Default::default());
     let schedule = "каждый понедельник среду и пятницу в 16:30";
     let text = format!("{schedule} Статус по проекту");
@@ -2346,7 +2349,8 @@ fn snippet_tag_preserves_code_on_copy_edit_and_reopening() {
     let code = "#include <stdio.h>\n  // #пример\n- [ ] завтра в 10:00 звонок\n";
     insert_note(&mut s, code, vec!["код".into()]);
     assert_eq!(s.app.rows[0].tags, ["код", "пример"]);
-    click_label(&mut s, egui_phosphor::regular::PLUS);
+    let pos = widget_pos(&s, "sidebar-add-tag");
+    click(&mut s, pos, egui::PointerButton::Primary);
     click_label(&mut s, BRACKETS_CURLY);
     click_label(&mut s, "#snippets/cpp");
     click_label(&mut s, egui_phosphor::regular::CHECK);
@@ -2371,7 +2375,8 @@ fn snippet_tag_preserves_code_on_copy_edit_and_reopening() {
         .any(|cmd| matches!(cmd,egui::OutputCommand::CopyText(text) if text==&edited)));
     s.app.refresh();
     assert_eq!(s.app.rows[0].syntax.as_deref(), Some("cpp"));
-    click_label(&mut s, egui_phosphor::regular::PLUS);
+    let pos = widget_pos(&s, "sidebar-add-tag");
+    click(&mut s, pos, egui::PointerButton::Primary);
     click_label(&mut s, BRACKETS_CURLY);
     click_label(&mut s, "Убрать тег");
     click_label(&mut s, egui_phosphor::regular::CHECK);
@@ -3207,6 +3212,7 @@ fn recent_items_include_standalone_objects_opened_from_finder() {
         .unwrap()
         .insert(&Draft {
             body: "- [ ] Проверка".into(),
+            tags: vec!["tasks".into()],
             ..Default::default()
         })
         .unwrap();

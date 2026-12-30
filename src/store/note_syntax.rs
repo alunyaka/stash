@@ -345,7 +345,7 @@ mod tests {
         let id = db.insert(&Draft {
             body: body.into(),
             files: vec![Incoming::Png(vec![42; 16])],
-            tags: vec!["магазин".into()],
+            tags: vec!["магазин".into(), "tasks".into()],
             ..Default::default()
         })?;
         let original = db.search("#молоко", false, 1)?.remove(0);

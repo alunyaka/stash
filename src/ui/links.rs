@@ -117,7 +117,7 @@ pub(super) fn trail(app: &App, ctx: &Context) {
         return;
     };
     let label = match last {
-        Origin::Tag(q, _) | Origin::Search(q) | Origin::Item(_, q) => q,
+        Origin::Tag(q, _) | Origin::Search(q) | Origin::Item(_, q) | Origin::Place(_, q, _) => q,
     };
     let c = palette(ctx);
     TopBottomPanel::top("link-trail")
@@ -182,9 +182,15 @@ pub(super) fn related(ui: &mut Ui, index: &Links, source: Target, limit: usize) 
             show(ui.ctx(), source);
         }
     }
-    let incoming = index.backlinks(source);
+    let mut incoming = index.backlinks(source);
+    if let Target::Task(id, _) = source {
+        incoming.retain(
+            |i| !matches!(i.target,Target::Note(note) if index.task_parents(id).contains(&note)),
+        );
+    }
     let mut outgoing = index.outgoing(source);
-    if matches!(source, Target::Note(_)) {
+    // The title and description already render wiki links in place.
+    if matches!(source, Target::Note(_) | Target::Task(..)) {
         outgoing.retain(|i| index.manual(source, i.target));
     }
     let c = palette(ui.ctx());
@@ -531,7 +537,7 @@ pub(super) fn process(app: &mut App, ctx: &Context) {
     }
 }
 
-fn parts(title: &str, mut emit: impl FnMut(&str, Option<&str>)) {
+pub(super) fn parts(title: &str, mut emit: impl FnMut(&str, Option<&str>)) {
     let mut from = 0;
     for (span, label) in stash::store::links::spans(title) {
         if span.start > from {

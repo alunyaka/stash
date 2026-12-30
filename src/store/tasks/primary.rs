@@ -21,7 +21,7 @@ fn head(body: &str) -> Option<Range<usize>> {
     matches!(first[..range.start].trim(), "-" | "+" | "*").then_some(range)
 }
 
-/// For a non-snippet entry. Old quick tasks have no explicit type label;
+/// For a non-snippet entry. Old scheduled tasks may have no explicit type label;
 /// recognize them in place, without a migration or changes to their offsets.
 pub fn primary(body: &str, tags: &[String]) -> bool {
     !tags.iter().any(|s| snippets::is_snippet(s))
@@ -30,7 +30,9 @@ pub fn primary(body: &str, tags: &[String]) -> bool {
 
 pub(in crate::store) fn primary_marker(body: &str, tagged: bool) -> Option<usize> {
     let range = head(body)?;
-    (tagged || body[range.end..].trim().is_empty()).then_some(range.start)
+    (tagged
+        || (body[range.end..].trim().is_empty() && metadata_range(&body[range.clone()]).is_some()))
+    .then_some(range.start)
 }
 
 pub fn assign(tags: &mut Vec<String>) {

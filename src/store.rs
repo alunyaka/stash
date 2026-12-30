@@ -1,5 +1,7 @@
 //! Local SQLite store. External files are imported only on explicit saves.
 mod conversion;
+pub mod embedded;
+pub mod planner;
 pub use conversion::EntryKind;
 mod tabs;
 mod undo;
@@ -140,6 +142,7 @@ pub enum Filter {
     All,
     Notes,
     Snippets,
+    Articles,
     Starred,
     Untagged,
     Archive,
@@ -289,6 +292,8 @@ impl Store {
         templates::init(&tx)?;
         origins::init(&tx)?;
         article_images::init(&tx)?;
+        embedded::init(&tx)?;
+        planner::init(&tx)?;
         recognition::init(&tx)?;
         gallery::init(&tx)?;
         file_library::init(&tx)?;
@@ -329,6 +334,8 @@ impl Store {
         templates::init(&db)?;
         origins::init(&db)?;
         article_images::init(&db)?;
+        embedded::init(&db)?;
+        planner::init(&db)?;
         recognition::init(&db)?;
         gallery::init(&db)?;
         file_library::init(&db)?;
@@ -448,7 +455,9 @@ impl Store {
         let q = plain.as_ref();
         let (previews, first) = match projection {
             page::Projection::Full => (false, None),
-            page::Projection::Preview { first } => (true, first),
+            page::Projection::Preview { first } | page::Projection::Notebook { first } => {
+                (true, first)
+            }
         };
         let rank = if let Some(id) = first {
             self.page_rank(q, filter, id)?
@@ -481,6 +490,9 @@ impl Store {
         let mut args = Vec::new();
         sources.append_sql(&mut sql, &mut args);
         append_search(&mut sql, &mut args, q, filter, include_nested);
+        if matches!(projection, page::Projection::Notebook { .. }) {
+            page::notebook_filter(&mut sql, filter);
+        }
         let scope = pin_scope(q).unwrap_or_default().to_lowercase();
         let unpinned = first.is_some() && rank.is_none();
         if let Some(start) = first.filter(|_| unpinned) {
@@ -787,6 +799,7 @@ fn append_search_in(
         Filter::All => {}
         Filter::Notes => sql.push_str(" AND e.syntax IS NULL AND stash_note(c.body,c.tags)"),
         Filter::Snippets => sql.push_str(" AND e.syntax IS NOT NULL"),
+        Filter::Articles => sql.push_str(" AND e.syntax IS NULL AND e.id IN (SELECT entry_id FROM saved_articles) AND stash_note(c.body,c.tags)"),
         Filter::Starred => sql.push_str(" AND e.starred=1"),
         Filter::Untagged => sql.push_str(" AND stash_untagged(c.tags)"),
     }

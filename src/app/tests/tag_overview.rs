@@ -1,7 +1,7 @@
 use super::*;
 use stash::store::links::Target;
 
-const BODY: &str = "# Журнал\n- [ ] Проверить отчёт\n- [x] Сверить цифры";
+const BODY: &str = "# Журнал\n- [ ] Проверить отчёт @due(2030-01-05)\n- [x] Сверить цифры @due(2030-01-02)\n- [ ] Локальный чек-лист";
 
 fn overview() -> (Session, i64, i64) {
     let mut s = Session::new();
@@ -43,7 +43,7 @@ fn overview() -> (Session, i64, i64) {
     s.app.changed();
     finish_sidebar_animation(&mut s);
     let pos = tag_pos(&s, "проект");
-    click_with(&mut s, pos, egui::PointerButton::Primary, Modifiers::ALT);
+    click(&mut s, pos, egui::PointerButton::Primary);
     assert!(s.app.page == Page::Tag);
     (s, note, snippet)
 }
@@ -89,15 +89,17 @@ fn overview_opens_each_object_then_alt_left_returns_to_the_tag() {
 #[test]
 fn section_headings_keep_the_tag_when_drilling_down() {
     let (mut s, note, snippet) = overview();
-    for section in 0..4usize {
+    for section in 0..3usize {
         let pos = widget_pos(&s, ("tag-section", section));
         click(&mut s, pos, egui::PointerButton::Primary);
         match section {
-            0 | 2 => {
+            0 => {
                 assert!(s.app.page == Page::List);
                 assert_eq!(s.app.query, "#проект");
-                assert_eq!(s.app.rows.len(), 1);
-                assert_eq!(s.app.rows[0].id, if section == 0 { note } else { snippet });
+                assert_eq!(
+                    s.app.rows.iter().map(|e| e.id).collect::<Vec<_>>(),
+                    [snippet, note]
+                );
             }
             1 => {
                 assert!(s.app.page == Page::Tasks);
@@ -158,5 +160,83 @@ fn clicking_the_task_circle_updates_only_that_checkbox_in_place() {
         assert_eq!(tasks[0].done, expected);
         assert!(tasks[1].done);
         assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
+    }
+}
+
+#[test]
+fn overview_tabs_switch_in_place_and_new_note_inherits_the_shared_tag() {
+    let (mut s, note, snippet) = overview();
+    for tab in [1_usize, 2, 3, 0] {
+        let pos = widget_pos(&s, ("tag-tab", tab));
+        click(&mut s, pos, egui::PointerButton::Primary);
+        s.frame(RawInput::default());
+        for (section, item) in [
+            (1, Target::Note(note)),
+            (1, Target::Snippet(snippet)),
+            (2, Target::Task(note, BODY.find("[ ]").unwrap())),
+            (3, Target::File(note, 0)),
+        ] {
+            assert_eq!(
+                s.ctx
+                    .read_response(egui::Id::new(("tag-object", item)))
+                    .is_some(),
+                tab == 0 || tab == section
+            );
+        }
+        assert!(s.app.page == Page::Tag);
+        assert_eq!(s.app.query, "#проект");
+    }
+    let pos = widget_pos(&s, ("tag-create", 0_usize));
+    click(&mut s, pos, egui::PointerButton::Primary);
+    assert!(s.app.page == Page::Compose);
+    assert_eq!(s.app.draft_tags, "проект");
+}
+
+#[test]
+fn one_linked_task_inherits_either_note_tag_and_appears_once_per_tag() {
+    let mut s = Session::new();
+    resize_main_window(&mut s, 1160., 780.);
+    let (a, b, task) = {
+        let mut db = s.app.db.lock().unwrap();
+        let note = |body: &str| Draft {
+            body: body.into(),
+            ..Default::default()
+        };
+        let a = db
+            .insert(&note("# Первая\n#общий #офис\n- [ ] Пункт"))
+            .unwrap();
+        let b = db.insert(&note("# Вторая\n#общий #дом")).unwrap();
+        let task = db
+            .insert_linked_task(
+                &Draft {
+                    tags: vec!["tasks".into()],
+                    ..note("Закончить")
+                },
+                a,
+            )
+            .unwrap();
+        db.embed_task(b, task).unwrap();
+        (a, b, task)
+    };
+    s.app.changed();
+    finish_sidebar_animation(&mut s);
+    for (tag, notes) in [("общий", vec![a, b]), ("офис", vec![a]), ("дом", vec![b])] {
+        let pos = tag_pos(&s, tag);
+        click(&mut s, pos, egui::PointerButton::Primary);
+        assert!(s.app.page == Page::Tag);
+        for id in [a, b] {
+            assert_eq!(
+                s.ctx
+                    .read_response(egui::Id::new(("tag-object", Target::Note(id))))
+                    .is_some(),
+                notes.contains(&id)
+            );
+        }
+        assert!(s
+            .ctx
+            .read_response(egui::Id::new(("tag-object", Target::Task(task, 2))))
+            .is_some());
+        assert!(painted_text(&mut s, "Задачи  1").is_some());
+        assert!(painted_text(&mut s, "Пункт").is_none());
     }
 }

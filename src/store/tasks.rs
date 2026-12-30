@@ -11,6 +11,17 @@ use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use pulldown_cmark::{Event, Options, Parser};
 use std::{collections::HashSet, ops::Range};
 
+/// Undated sorting destinations and the optional evening block. A date still
+/// lives in @due so older reminders and exported Markdown remain readable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Slot {
+    #[default]
+    Inbox,
+    Anytime,
+    Someday,
+    Evening,
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Task {
@@ -24,6 +35,9 @@ pub struct Task {
     pub tags: Vec<String>,
     pub inherited_tags: Vec<String>,
     pub done: bool,
+    pub deadline: Option<NaiveDate>,
+    pub slot: Slot,
+    pub completed: Option<NaiveDate>,
     pub due: Option<NaiveDate>,
     pub time: Option<NaiveTime>,
     pub repeat: Option<Repeat>,
@@ -40,6 +54,9 @@ impl Task {
 pub struct TaskDraft {
     pub title: String,
     pub tags: Vec<String>,
+    pub deadline: Option<NaiveDate>,
+    pub slot: Slot,
+    pub completed: Option<NaiveDate>,
     pub due: Option<NaiveDate>,
     pub time: Option<NaiveTime>,
     pub repeat: Option<Repeat>,
@@ -51,6 +68,9 @@ impl Default for TaskDraft {
         Self {
             title: String::new(),
             tags: Vec::new(),
+            deadline: None,
+            completed: None,
+            slot: Slot::Inbox,
             due: None,
             time: None,
             repeat: None,
@@ -64,6 +84,9 @@ impl From<&Task> for TaskDraft {
         Self {
             title: task.title.clone(),
             tags: task.tags.clone(),
+            deadline: task.deadline,
+            completed: task.completed,
+            slot: task.slot,
             due: task.due,
             time: task.time,
             repeat: task.repeat,
@@ -74,6 +97,9 @@ impl From<&Task> for TaskDraft {
 
 #[derive(Default)]
 struct Suffix {
+    deadline: Option<NaiveDate>,
+    completed: Option<NaiveDate>,
+    slot: Option<Slot>,
     range: Option<Range<usize>>,
     due: Option<NaiveDate>,
     time: Option<NaiveTime>,
@@ -101,7 +127,7 @@ fn metadata(source: &str) -> Suffix {
     let line = source.trim_end();
     let mut start = line.len();
     let mut result = Suffix::default();
-    for word in line.split_whitespace().rev().take(3) {
+    for word in line.split_whitespace().rev().take(6) {
         if let Some(value) = word.strip_prefix("@due(").and_then(|s| s.strip_suffix(')')) {
             let Some((day, time)) = parse_due(value) else {
                 break;
@@ -111,6 +137,39 @@ fn metadata(source: &str) -> Suffix {
             }
             result.due = Some(day);
             result.time = time;
+        } else if let Some(raw) = word
+            .strip_prefix("@deadline(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let Some((date, None)) = parse_due(raw) else {
+                break;
+            };
+            if result.deadline.replace(date).is_some() {
+                return Suffix::default();
+            }
+        } else if let Some(raw) = word
+            .strip_prefix("@done(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let Some((date, None)) = parse_due(raw) else {
+                break;
+            };
+            if result.completed.replace(date).is_some() {
+                return Suffix::default();
+            }
+        } else if let Some(raw) = word
+            .strip_prefix("@slot(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let slot = match raw {
+                "anytime" => Slot::Anytime,
+                "someday" => Slot::Someday,
+                "evening" => Slot::Evening,
+                _ => break,
+            };
+            if result.slot.replace(slot).is_some() {
+                return Suffix::default();
+            }
         } else if let Some(raw) = word.strip_prefix("@repeat(") {
             let Some(rule) = raw.strip_suffix(')').and_then(|v| v.parse().ok()) else {
                 return Suffix::default();
@@ -174,8 +233,8 @@ fn distinct(names: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
-/// A checklist remains a note. Without an explicit #tasks label only a
-/// single, standalone checkbox is displayed as its own entry.
+/// Untagged checkboxes stay local unless an old standalone item carries
+/// explicit scheduling metadata.
 pub fn is_note(body: &str) -> bool {
     !body.trim().is_empty() && primary_marker(body, false).is_none()
 }
@@ -246,6 +305,9 @@ pub fn parse(entry_id: i64, body: &str, manual: &[String]) -> Vec<Task> {
             tags: distinct(own.into_iter().filter(|tag| !builtin(tag))),
             inherited_tags: Vec::new(),
             done,
+            deadline: suffix.deadline,
+            completed: suffix.completed,
+            slot: suffix.slot.unwrap_or_default(),
             due: suffix.due,
             time: suffix.time,
             repeat: suffix.repeat,
@@ -356,6 +418,29 @@ impl TaskDraft {
         if self.priority < 4 {
             line.push_str(&format!(" @p{}", self.priority));
         }
+        if let Some(day) = self.deadline {
+            ensure!(
+                (1..=9999).contains(&day.year()),
+                "Недопустимый крайний срок"
+            );
+            line.push_str(&format!(" @deadline({day})"));
+        }
+        if self.slot != Slot::Inbox {
+            let slot = match self.slot {
+                Slot::Anytime => "anytime",
+                Slot::Someday => "someday",
+                Slot::Evening => "evening",
+                Slot::Inbox => unreachable!(),
+            };
+            line.push_str(&format!(" @slot({slot})"));
+        }
+        if let Some(day) = self.completed {
+            ensure!(
+                (1..=9999).contains(&day.year()),
+                "Недопустимая дата выполнения"
+            );
+            line.push_str(&format!(" @done({day})"));
+        }
         if let Some(task) = original {
             line.push_str(&task.source[task.source.trim_end().len()..]);
         }
@@ -419,7 +504,7 @@ impl Store {
         today: NaiveDate,
     ) -> Result<Option<NaiveDate>> {
         let mut next = None;
-        self.patch_task(task, |current| {
+        self.patch_task(task, None, |current, primary| {
             let mut line = current.source.clone();
             if current.done == done {
                 return Ok(line);
@@ -432,8 +517,28 @@ impl Store {
                 // examples in the title and preserve spacing and token order.
                 let start = line.rfind("@due(").context("Не найден срок задачи")? + "@due(".len();
                 line.replace_range(start..start + 10, &date.to_string());
+                // Keep the same gap between the next planned date and its
+                // deadline. An absolute deadline from last week is obsolete.
+                if let Some(deadline) = current.deadline {
+                    let next_deadline = deadline
+                        .checked_add_signed(date - day)
+                        .filter(|d| d.year() <= 9999)
+                        .context("Не удалось перенести крайний срок")?;
+                    let start = line.rfind("@deadline(").context("Не найден крайний срок")?
+                        + "@deadline(".len();
+                    line.replace_range(start..start + 10, &next_deadline.to_string());
+                }
                 next = Some(date);
             } else {
+                // The journal is for tasks only. Leave plain Markdown
+                // checkboxes byte-identical apart from the tick.
+                if primary || current.completed.is_some() {
+                    line = TaskDraft {
+                        completed: done.then_some(today),
+                        ..current.into()
+                    }
+                    .line(Some(current))?;
+                }
                 line.replace_range(1..2, if done { "x" } else { " " });
             }
             Ok(line)
@@ -442,13 +547,27 @@ impl Store {
     }
 
     pub fn edit_task(&mut self, task: &Task, draft: &TaskDraft) -> Result<()> {
-        self.patch_task(task, |current| draft.line(Some(current)))
+        self.patch_task(task, None, |current, _| draft.line(Some(current)))
+    }
+
+    /// Descriptions own everything following the first newline. Write only
+    /// the Markdown, without staging or renaming any existing attachments.
+    pub fn edit_task_description(
+        &mut self,
+        task: &Task,
+        previous: &str,
+        value: &str,
+    ) -> Result<()> {
+        self.patch_task(task, Some((previous, value)), |current, _| {
+            Ok(current.source.clone())
+        })
     }
 
     fn patch_task(
         &mut self,
         task: &Task,
-        edit: impl FnOnce(&Task) -> Result<String>,
+        description: Option<(&str, &str)>,
+        edit: impl FnOnce(&Task, bool) -> Result<String>,
     ) -> Result<()> {
         let tx = self
             .db
@@ -462,15 +581,38 @@ impl Store {
             .into_iter()
             .find(|t| t.marker == task.marker && t.source == task.source)
             .context("Задача была изменена или удалена. Откройте её заново.")?;
-        let line = edit(&current)?;
-        if line != current.source {
+        let primary = primary_marker(&body, labels.lines().any(builtin)) == Some(current.marker);
+        let line = edit(&current, primary)?;
+        if let Some((previous, value)) = description {
+            let first = body.split_once('\n');
+            ensure!(
+                primary && first.map_or("", |(_, s)| s) == previous,
+                "Описание уже изменилось. Откройте задачу заново."
+            );
+            if first.is_none() && !value.is_empty() {
+                body.push('\n');
+            }
+            body.truncate(body.find('\n').map_or(body.len(), |n| n + 1));
+            body.push_str(value);
+            if !manual.iter().any(|s| builtin(s)) {
+                assign(&mut manual);
+            }
+        }
+        if line != current.source || description.is_some() {
             // The task dialog edits user labels. A typed system hashtag
             // belongs to the card, even if a title rewrite removes its span.
             let typed = labels.lines().any(builtin)
                 && !manual.iter().any(|s| builtin(s))
                 && primary_marker(&body, true) == Some(current.marker);
             body.replace_range(current.marker..current.marker + current.source.len(), &line);
-            if typed && !tags::inline(&body).iter().any(|s| builtin(s)) {
+            // Removing the last scheduling token from an old single-line
+            // capture must not demote that task to a local checkbox.
+            if (typed
+                || primary
+                    && !labels.lines().any(builtin)
+                    && primary_marker(&body, false).is_none())
+                && !tags::inline(&body).iter().any(|s| builtin(s))
+            {
                 assign(&mut manual);
             }
             let index = TagIndex::new(&body, &manual);
@@ -500,6 +642,38 @@ mod tests {
     use super::*;
     use crate::store::Incoming;
     use std::fs;
+
+    #[test]
+    fn planner_metadata_and_description_survive_journal_and_local_checklist_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let day = NaiveDate::from_ymd_opt(2026, 1, 14).unwrap();
+        let draft = TaskDraft {
+            title: "Статус".into(),
+            due: Some(day),
+            time: NaiveTime::from_hms_opt(19, 0, 0),
+            deadline: day.succ_opt(),
+            slot: Slot::Evening,
+            priority: 2,
+            ..Default::default()
+        };
+        let id = store.create_task(&draft)?;
+        let task = store.tasks()?.remove(0);
+        assert_eq!(TaskDraft::from(&task), draft);
+        store.edit_task_description(&task, "", "Подготовка\n- [ ] Обновить")?;
+        assert!(store
+            .edit_task_description(&task, "", "Старая версия")
+            .is_err());
+        let item = store.tasks()?.remove(1);
+        store.set_task_done_on(&item, true, day)?;
+        assert!(store.editor_entry(id)?.body.ends_with("- [x] Обновить"));
+        store.set_task_done_on(&task, true, day)?;
+        let task = store.tasks()?.remove(0);
+        assert_eq!(task.completed, Some(day));
+        store.set_task_done_on(&task, false, day)?;
+        assert_eq!(TaskDraft::from(&store.tasks()?[0]), draft);
+        Ok(())
+    }
 
     #[test]
     fn only_real_markers_are_indexed_and_task_tags_do_not_leak() {

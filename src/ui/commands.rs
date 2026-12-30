@@ -225,9 +225,10 @@ impl App {
                 Action::Settings,
             );
             for (name, filter) in [
-                ("Все записи", Filter::All),
+                ("Заметки", Filter::All),
+                ("Статьи", Filter::Articles),
                 ("Сниппеты", Filter::Snippets),
-                ("Важные", Filter::Starred),
+                ("Избранное", Filter::Starred),
                 ("Без тегов", Filter::Untagged),
                 ("Архив", Filter::Archive),
                 ("Корзина", Filter::Trash),
@@ -356,7 +357,7 @@ impl App {
             }
             Action::Task => {
                 self.open_tasks();
-                self.tasks.new_task(ctx);
+                self.new_planner_task();
             }
             #[cfg(windows)]
             Action::ImportArticle => {

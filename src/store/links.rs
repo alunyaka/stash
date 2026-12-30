@@ -43,8 +43,21 @@ pub enum Anchor {
     Line(usize),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TaskBlock {
+    pub marker: usize,
+    pub done: bool,
+    pub date: Option<chrono::NaiveDate>,
+    pub time: Option<chrono::NaiveTime>,
+}
+
 #[derive(Default, Debug)]
 pub struct Links {
+    blocks: HashMap<i64, TaskBlock>,
+    // Unlike a normal wiki mention, an embedded task inherits the tags
+    // of every active note that contains its block.
+    task_parents: HashMap<i64, Vec<i64>>,
+    inherited: HashMap<i64, Vec<String>>,
     items: Vec<Item>,
     positions: HashMap<Target, usize>,
     names: HashMap<String, Target>,
@@ -60,6 +73,17 @@ pub struct Links {
 }
 
 impl Links {
+    pub fn task_block(&self, id: i64) -> Option<TaskBlock> {
+        self.blocks.get(&id).copied()
+    }
+    pub fn task_parents(&self, id: i64) -> &[i64] {
+        self.task_parents.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn inherited_tags(&self, id: i64) -> &[String] {
+        self.inherited.get(&id).map_or(&[], Vec::as_slice)
+    }
+
     pub fn items(&self) -> &[Item] {
         &self.items
     }

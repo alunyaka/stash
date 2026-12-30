@@ -31,7 +31,13 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "Задача",
-        alias: "чекбокс task todo checkbox",
+        alias: "task todo",
+        hint: "○",
+        template: "- [ ] ¦",
+    },
+    Command {
+        name: "Чек-лист",
+        alias: "чекбокс checklist checkbox",
         hint: "[ ]",
         template: "- [ ] ¦",
     },
@@ -119,6 +125,9 @@ pub(super) fn active(text: &str, cursor: usize, source: Source) -> Option<(Range
 }
 
 impl Matches {
+    pub(super) fn task(&self, index: usize) -> bool {
+        self.0[index].alias == "task todo"
+    }
     pub(super) fn len(&self) -> usize {
         self.0.len()
     }

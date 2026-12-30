@@ -753,7 +753,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                     );
                                     hidden.iter().collect()
                                 } else {
-                                    app.tasks.for_entry(entry.id)
+                                    app.index.checkboxes(entry.id).iter().collect::<Vec<_>>()
                                 };
                                 if let Some(&main) = tasks
                                     .first()
@@ -982,8 +982,16 @@ mod unified {
         db.insert(&draft)?;
         let ctx = Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let app = App::new(&cc, db, Location::new(dir.path())?);
+        let mut app = App::new(&cc, db, Location::new(dir.path())?);
+        reader_entry(&mut app);
         Ok((dir, ctx, app))
+    }
+
+    // Exercise the standalone Markdown renderer directly. The notebook
+    // normally excludes these entries, except when the shelf is hidden.
+    fn reader_entry(app: &mut App) {
+        app.navigate(Page::Detail);
+        app.rows = app.db.lock().unwrap().search("", false, 10).unwrap();
     }
 
     fn frame(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
@@ -1059,6 +1067,7 @@ mod unified {
             })
             .expect("child checkbox");
         click(&ctx, &mut app, child);
+        reader_entry(&mut app);
         assert_eq!(
             app.rows[0].body,
             body.replace("[ ] Выгрузка", "[x] Выгрузка")
@@ -1069,6 +1078,7 @@ mod unified {
         let menu = frame(&ctx, &mut app, vec![]);
         click(&ctx, &mut app, label(&menu, "Без повтора"));
         assert!(!TaskView::properties_open(&ctx));
+        reader_entry(&mut app);
         assert!(app.primary_task(&app.rows[0]).unwrap().repeat.is_none());
         assert!(app.rows[0]
             .body
@@ -1137,6 +1147,7 @@ mod unified {
         assert_eq!(app.active_draft().body, expected);
         app.leave_editor(&ctx);
         assert!(!app.editing());
+        reader_entry(&mut app);
         assert_eq!(app.rows[0].body, expected);
         Ok(())
     }
@@ -1152,6 +1163,7 @@ mod unified {
         frame(&ctx, &mut app, vec![Event::Paste("Готово".into())]);
         assert_eq!(app.active_draft().body, format!("{head}\n\nГотово"));
         app.leave_editor(&ctx);
+        reader_entry(&mut app);
         assert_eq!(app.rows[0].body, format!("{head}\n\nГотово"));
         assert!(app.primary_task(&app.rows[0]).is_some());
         app.append_at_end(&ctx);

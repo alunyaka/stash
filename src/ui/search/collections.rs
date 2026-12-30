@@ -332,7 +332,7 @@ fn search_row(ui: &mut Ui, title: &str, query: Option<&str>, width: f32, active:
 }
 
 pub(in crate::ui) fn pinned(app: &mut App, ui: &mut Ui, c: Palette) {
-    if app.moving() || ui.available_height() < 130. {
+    if app.moving() {
         return;
     }
     let panel = &mut app.library_search.collections;

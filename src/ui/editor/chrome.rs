@@ -336,6 +336,14 @@ pub(super) fn detail_footer(app: &mut App, ctx: &Context) -> Option<String> {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if editable {
                     attach(ui, app);
+                    let entry = &app.rows[idx];
+                    if entry.syntax.is_none()
+                        && !app.filter.hidden()
+                        && !entry.body.is_empty()
+                        && app.primary_task(entry).is_none()
+                    {
+                        super::super::embedded::button(ui, Some(entry.id));
+                    }
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let entry = &app.rows[idx];
@@ -411,7 +419,11 @@ pub(super) fn compose_footer(app: &mut App, ctx: &Context, snippet: bool, body_i
                     Err(e) => app.error(e),
                 }
             }
-            if !snippet && tool(ui, icon::CHECK_SQUARE, "Добавить задачу", c.muted).clicked()
+            if !snippet {
+                super::super::embedded::button(ui, None);
+            }
+            if !snippet
+                && tool(ui, icon::CHECK_SQUARE, "Пункт чек-листа в заметке", c.muted).clicked()
             {
                 insert_task(ctx, body_id, &mut app.active_draft().body);
                 changed = true;

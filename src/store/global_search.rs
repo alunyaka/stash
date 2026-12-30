@@ -238,11 +238,17 @@ pub fn run(
             for task in tasks::parse(id, body, &tags[..manual]) {
                 let target = Target::Task(id, task.marker);
                 let parent = main == Some(task.marker);
+                if !super::embedded::scheduled(&task, parent) {
+                    continue;
+                }
                 if (q.pinned && !parent) || !accepts(target, "") || !q.matches_task(&task, now) {
                     continue;
                 }
                 let mut labels = task.tags;
                 labels.extend(task.inherited_tags);
+                if parent {
+                    labels.extend_from_slice(links.inherited_tags(id));
+                }
                 if !q.matches_tags(&labels, true) {
                     continue;
                 }

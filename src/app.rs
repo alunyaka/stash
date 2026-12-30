@@ -121,8 +121,12 @@ pub struct App {
     pub fonts: stash::typography::Fonts,
     pub page: Page,
     pub tasks: ui::TaskView,
+    pub(crate) planner: crate::store::planner::Planner,
+    pub(crate) articles: HashSet<i64>,
+    pub(crate) jump_task: Option<(i64, i64)>,
     pub(crate) overview: ui::tag_overview::Overview,
-    index: crate::store::LibraryIndex,
+    pub(crate) index: crate::store::LibraryIndex,
+    pub(crate) task_insert: Option<ui::embedded::Insert>,
     pub(crate) links: Arc<crate::store::links::Links>,
     pub(crate) trail: Vec<Origin>,
     pub(crate) future: Vec<Origin>,
@@ -254,10 +258,14 @@ impl App {
             fonts: ui::fonts::current(&cc.egui_ctx).as_ref().clone(),
             writer: None,
             move_job: None,
-            page: Page::List,
+            page: Page::Tasks,
+            planner: Default::default(),
             tasks: ui::TaskView::default(),
+            articles: HashSet::new(),
+            jump_task: None,
             overview: Default::default(),
             index: Default::default(),
+            task_insert: None,
             links: Arc::default(),
             trail: vec![],
             future: vec![],
@@ -349,6 +357,7 @@ impl App {
             Ok(icons) => app.icons.load(icons),
             Err(err) => app.error(format!("Не удалось загрузить значки. {err}")),
         }
+        app.tasks.today();
         app.changed();
         app.restore_drafts();
         app
@@ -391,9 +400,20 @@ impl App {
         self.finder.invalidate();
         let result = self.db.lock().unwrap().refresh_index(&mut self.index);
         match result {
-            Ok((links, tasks, catalog)) => {
+            Ok((links, mut tasks, mut catalog)) => {
+                self.index.agenda(&links, &mut tasks, &mut catalog);
+                let plan = self.db.lock().unwrap().planner(&tasks);
+                match plan {
+                    Ok(view) => self.planner = view,
+                    Err(err) => self.error(err),
+                }
+                let article_ids = self.db.lock().unwrap().articles();
+                match article_ids {
+                    Ok(ids) => self.articles = ids,
+                    Err(err) => self.error(err),
+                }
                 self.links = Arc::new(links);
-                self.tasks.replace(tasks);
+                self.tasks.replace_in(tasks, &self.planner);
                 self.sync_tabs();
                 self.next_reminder = self.tasks.next_time(None);
                 if catalog.icons != self.catalog.icons {
@@ -440,7 +460,7 @@ impl App {
             return;
         }
         let selected_id = self.rows.get(self.selected).map(|e| e.id);
-        let result = self.db.lock().unwrap().list_page(
+        let result = self.db.lock().unwrap().notebook_page(
             &self.query,
             self.filter,
             self.limit + 1,
@@ -662,6 +682,27 @@ impl App {
         self.select_filter(Filter::All);
     }
 
+    pub(crate) fn new_planner_task(&mut self) {
+        if self.tasks.place().is_some() {
+            self.tasks.create_here();
+        } else {
+            self.quick.open_planned_task(self.tasks.new_draft());
+        }
+    }
+
+    pub(crate) fn go_place(&mut self, id: i64) {
+        if self.editing()
+            || self.edit_tags
+            || self.tasks.editing()
+            || self.moving()
+            || self.planner.place(id).is_none()
+        {
+            return;
+        }
+        self.open_tasks();
+        self.tasks.show_place(id);
+    }
+
     pub(crate) fn open_tasks(&mut self) {
         if self.editing() || self.edit_tags || self.tasks.editing() || self.moving() {
             return;
@@ -795,7 +836,7 @@ impl App {
         // Only a fresh draft inherits the selected tags. Going
         // back without typing should not leave a new, invisible draft behind.
         if page == Page::Compose
-            && matches!(self.page, Page::List | Page::Detail)
+            && matches!(self.page, Page::List | Page::Detail | Page::Tag)
             && !self.editing()
             && !self.has_draft()
         {
@@ -1000,11 +1041,7 @@ impl App {
         if self.live.from_new {
             self.disable_schedule = false;
         }
-        let task_origin = self
-            .live
-            .from_tasks
-            .then(|| self.edit.as_ref().map(|e| e.original.id))
-            .flatten();
+        let edited = self.edit.as_ref().map(|e| e.original.id);
         self.live = Default::default();
         if let Some(edit) = &self.edit {
             self.forget_draft(edit.original.id);
@@ -1017,12 +1054,8 @@ impl App {
             .retain(|err| !err.starts_with("Изменения не сохранены."));
         self.show_page(Page::Detail);
         self.changed();
-        if task_origin.is_some_and(|id| {
-            self.rows
-                .get(self.selected)
-                .is_some_and(|row| row.id == id && self.primary_task(row).is_some())
-        }) {
-            self.show_page(Page::Tasks);
+        if let Some(id) = edited {
+            self.show_standalone(id);
         }
     }
 
@@ -1404,6 +1437,11 @@ impl App {
         ctx.request_repaint();
     }
 
+    pub(crate) fn remember_change(&mut self, point: Option<crate::store::Change>) {
+        self.changed();
+        self.undo = point.map(Undo::Library);
+    }
+
     pub(crate) fn toggle_task(&mut self, task: &crate::store::tasks::Task) {
         if self.editing() || self.edit_tags || self.moving() || self.tasks.editing() {
             return;
@@ -1456,6 +1494,23 @@ impl App {
         Ok(id)
     }
 
+    pub(crate) fn task_sources(&self, task_id: i64) -> Vec<(i64, String)> {
+        self.links
+            .task_parents(task_id)
+            .iter()
+            .filter_map(|&id| {
+                self.links
+                    .get(stash::store::links::Target::Note(id))
+                    .map(|n| (id, n.title.clone()))
+            })
+            .collect()
+    }
+
+    pub(crate) fn open_task_source(&mut self, task_id: i64, note_id: i64) {
+        self.open_target(stash::store::links::Target::Note(note_id));
+        self.jump_task = Some((note_id, task_id));
+    }
+
     pub(crate) fn open_task_note(&mut self, entry_id: i64) {
         self.open_parent_note(entry_id, false);
     }
@@ -1466,6 +1521,9 @@ impl App {
         } else {
             Filter::All
         });
+        if !archive && self.show_standalone(entry_id) {
+            return;
+        }
         if self.select_by_id(entry_id) {
             self.navigate(Page::Detail);
         } else {
@@ -1495,10 +1553,13 @@ impl App {
     }
 
     fn newer_rows(&self, id: i64, count: usize) -> anyhow::Result<Vec<i64>> {
-        self.db
-            .lock()
-            .unwrap()
-            .preceding(&self.query, self.filter, self.include_nested, id, count)
+        self.db.lock().unwrap().previous_notes(
+            &self.query,
+            self.filter,
+            self.include_nested,
+            id,
+            count,
+        )
     }
 
     pub(crate) fn load_newer(&mut self) {
@@ -1567,7 +1628,8 @@ impl App {
         if self.editing() || self.edit_tags || self.moving() || self.filter.hidden() {
             return;
         }
-        let selected = self.rows.get(self.selected).is_some_and(|row| row.id == id);
+        let selected = self.rows.get(self.selected).is_some_and(|row| row.id == id)
+            || self.page == Page::Tasks;
         let result = self
             .db
             .lock()
@@ -1619,6 +1681,7 @@ impl App {
                 }
                 self.review.remember(&tags);
                 self.changed();
+                self.show_standalone(id);
                 self.undo = point.map(|p| Undo::Triage(p, id));
                 self.say("Теги обновлены");
             }
@@ -1704,7 +1767,28 @@ impl App {
         self.limit = PAGE_SIZE;
     }
 
+    fn show_standalone(&mut self, id: i64) -> bool {
+        if let Some(marker) = self
+            .tasks
+            .first_for_entry(id)
+            .map(|t| t.marker)
+            .filter(|_| {
+                self.links
+                    .get(stash::store::links::Target::Note(id))
+                    .is_none()
+            })
+        {
+            self.navigate(Page::Tasks);
+            self.tasks.show_target(id, marker);
+            return true;
+        }
+        false
+    }
+
     fn reveal_created(&mut self, id: i64) {
+        if self.page != Page::Compose && self.show_standalone(id) {
+            return;
+        }
         if !self.select_by_id(id) && (!self.query.is_empty() || self.filter != Filter::All) {
             self.filter = Filter::All;
             self.query.clear();
@@ -1736,8 +1820,10 @@ impl App {
         self.filter = Filter::All;
         self.include_nested = true;
         self.filter_changed();
-        if self.select_by_id(id) {
-            self.navigate(Page::Detail);
+        if self.show_standalone(id) || self.select_by_id(id) {
+            if self.page != Page::Tasks {
+                self.navigate(Page::Detail);
+            }
             if let Some(t) = self.current_target() {
                 self.visit(t);
             }
@@ -2333,6 +2419,7 @@ impl App {
             || self.viewer.is_some()
             || self.commands.is_some()
             || self.transform.is_some()
+            || self.task_insert.is_some()
             || self.fragment.is_some()
             || self.history.is_some()
             || self.template_form.is_some()
@@ -2345,6 +2432,8 @@ impl App {
 
     fn keyboard(&mut self, ctx: &Context) {
         if ui::TaskView::properties_open(ctx)
+            || ui::planner::dialog_open(ctx)
+            || self.task_insert.is_some()
             || self.file_browser.dialog.is_some()
             || self.article.is_some()
             || self.sources.open()
@@ -2435,7 +2524,7 @@ impl App {
             if self.task_in_reader() && ctrl(Key::E) {
                 self.edit_selected();
             } else if ctrl(Key::N) {
-                self.tasks.new_task(ctx);
+                self.new_planner_task();
             } else if ctrl(Key::F) {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("task-search")));
             }
@@ -2522,6 +2611,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        ui::TaskView::before_input(self, ctx);
         #[cfg(windows)]
         if self.updates.launch.is_some() {
             if !self.update_blocked() {

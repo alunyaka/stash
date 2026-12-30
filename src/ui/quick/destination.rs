@@ -1,10 +1,139 @@
-//! The destination belongs to quick notes only. The choice never changes the
-//! draft, and choosing “new” does not pin the note that is about to be saved.
+//! Appending text and inserting an independent task use separate selections.
+//! Only the former has a timeout. A task never inherits a remembered note.
 use super::*;
 use std::time::Duration;
 
 const NEW: &str = "Новая запись";
 const PAGE: usize = 50;
+
+#[derive(Default)]
+pub(super) struct Link {
+    selected: Option<(i64, String)>,
+    pub(super) inherited: Vec<String>,
+    picker: Picker,
+}
+
+impl Link {
+    pub(super) fn id(&self) -> Option<i64> {
+        self.selected.as_ref().map(|(id, _)| *id)
+    }
+
+    pub(super) fn select(&mut self, id: i64, title: &str) {
+        self.selected = Some((id, title.to_owned()));
+        self.inherited.clear();
+    }
+
+    // Read the source only on selection/reopening. The tags are for display
+    // only, never copied into the persisted task.
+    pub(super) fn refresh(&mut self, db: &Store) -> anyhow::Result<()> {
+        self.inherited.clear();
+        if let Some(id) = self.id() {
+            let (_, title, _) = db
+                .task_destinations("", Some(id), 1)?
+                .pop()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Заметка недоступна. Выберите другую или уберите связь.")
+                })?;
+            self.selected = Some((id, title));
+            self.inherited = db
+                .editor_entry(id)?
+                .tags
+                .into_iter()
+                .filter(|tag| !stash::tags::builtin(tag))
+                .collect();
+        }
+        Ok(())
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, db: &Store, c: Palette) -> anyhow::Result<bool> {
+        let popup = popup_id();
+        let title = self.selected.as_ref().map(|(_, title)| title.as_str());
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 39.), Sense::hover());
+        let mut body = area;
+        if title.is_some() {
+            body.max.x -= 36.;
+        }
+        let button = ui.interact(body, popup.with("bind"), Sense::click());
+        let hot = button.hovered() || button.has_focus();
+        let p = ui.painter();
+        p.rect_filled(area, 8, if hot { c.selected } else { c.pale });
+        let blue = super::super::tasks::priority_color(3, &c);
+        let text = "Вставить в заметку";
+        button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
+        let origin = area.left_center();
+        glyph(p, origin + vec2(19., 0.), icon::NOTE, 17., blue);
+        let font = FontId::proportional(13.5);
+        let mut end = p
+            .text(
+                pos2(
+                    origin.x + 35.,
+                    controls::label_top(p, origin.y, font.clone()),
+                ),
+                Align2::LEFT_TOP,
+                text,
+                font,
+                c.muted,
+            )
+            .right();
+        if let Some(title) = title {
+            let font = bold_font(13.5);
+            let mut line = body;
+            line.min.x = end + 9.;
+            line.max.x -= 28.;
+            list::line(p, line, title, font.clone(), blue);
+            end = (line.left() + p.layout_no_wrap(title.into(), font, blue).size().x)
+                .min(line.right());
+            let center = area.right_center() - vec2(18., 0.);
+            let remove = ui.interact(
+                Rect::from_center_size(center, Vec2::splat(30.)),
+                popup.with("remove"),
+                Sense::click(),
+            );
+            if remove.hovered() || remove.has_focus() {
+                p.rect_filled(remove.rect, 6, c.hover);
+            }
+            glyph(p, center, icon::X, 15., c.muted);
+            if remove
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Убрать связь с заметкой")
+                .clicked()
+            {
+                *self = Self::default();
+                return Ok(true);
+            }
+        }
+        glyph(p, pos2(end + 14., origin.y), icon::CARET_DOWN, 13., c.muted);
+        let button = button
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(title.unwrap_or("Создать задачу и добавить её в выбранную заметку"));
+        if button.clicked() {
+            self.picker = Picker {
+                link: true,
+                ..Picker::default()
+            };
+            ui.memory_mut(|m| m.toggle_popup(popup));
+            text_edit::TextEditState::default().store(ui.ctx(), popup.with("search"));
+        }
+        let selected = self.id();
+        let picked = popup_above_or_below_widget(
+            ui,
+            popup,
+            &button,
+            AboveOrBelow::Above,
+            PopupCloseBehavior::CloseOnClickOutside,
+            |ui| self.picker.show(ui, db, selected, c),
+        )
+        .flatten();
+        if let Some(selection) = picked {
+            ui.memory_mut(|m| m.close_popup());
+            self.selected = selection;
+            self.refresh(db)?;
+            ui.ctx().request_repaint();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
 
 pub(super) struct Destination {
     selected: Option<(i64, String)>,
@@ -133,6 +262,7 @@ pub(super) fn popup_id() -> Id {
 
 #[derive(Default)]
 struct Picker {
+    link: bool,
     query: String,
     limit: usize,
     rows: Vec<(i64, String, i64)>,
@@ -144,7 +274,12 @@ impl Picker {
     fn search(&mut self, db: &Store, limit: usize) {
         self.limit = limit;
         self.error = None;
-        match db.quick_targets(&self.query, None, limit + 1) {
+        let rows = if self.link {
+            db.task_destinations(&self.query, None, limit + 1)
+        } else {
+            db.quick_targets(&self.query, None, limit + 1)
+        };
+        match rows {
             Ok(rows) => self.rows = rows,
             Err(err) => {
                 self.rows.clear();
@@ -219,7 +354,12 @@ impl Picker {
             .scope(|ui| {
                 ui.visuals_mut().selection.bg_fill = c.selected;
                 ui.visuals_mut().selection.stroke.color = c.accent;
-                ui.selectable_label(self.cursor == 0, format!("{}   {NEW}", icon::PLUS))
+                let label = if self.link {
+                    format!("{}   Без привязки к заметке", icon::X)
+                } else {
+                    format!("{}   {NEW}", icon::PLUS)
+                };
+                ui.selectable_label(self.cursor == 0, label)
             })
             .inner
             .on_hover_cursor(CursorIcon::PointingHand);

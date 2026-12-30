@@ -1,8 +1,8 @@
 [package]
 name = "stash"
-version = "0.4.4"
+version = "0.5.0"
 edition = "2021"
-description = "A local, keyboard-first desktop shelf for notes, snippets, screenshots and files"
+description = "A local, keyboard-first planner with linked notes, articles, snippets and files"
 publish = false
 
 [dependencies]

@@ -233,6 +233,16 @@ pub(super) fn row(
         );
         title_area.min.x += 22.;
     }
+    if app.articles.contains(&item.id) {
+        controls::glyph(
+            p,
+            title_area.left_center() + vec2(7.5, 0.),
+            icon::GLOBE,
+            16.,
+            colors.muted,
+        );
+        title_area.min.x += 22.;
+    }
     summary(p, item, task, title_area, text_area, colors);
     let y = rect.bottom()
         - if rect.height() < 100. {
@@ -248,6 +258,7 @@ pub(super) fn row(
         right
     };
     metadata(
+        app,
         p,
         Rect::from_center_size(pos2((left + right) / 2., y), vec2(right - left, 20.)),
         item,
@@ -403,7 +414,7 @@ fn summary(p: &Painter, item: &Entry, task: Option<&Task>, heading: Rect, area: 
     p.galley(area.min + vec2(0., 28.), p.layout_job(job), color);
 }
 
-fn metadata(p: &Painter, area: Rect, item: &Entry, task: Option<&Task>, c: Palette) {
+fn metadata(app: &App, p: &Painter, area: Rect, item: &Entry, task: Option<&Task>, c: Palette) {
     let today = Local::now().date_naive();
     let mut color = c.muted;
     let mut label = if let Some(task) = task {
@@ -416,16 +427,8 @@ fn metadata(p: &Painter, area: Rect, item: &Entry, task: Option<&Task>, c: Palet
             when.push_str(&format!(", {}", time.format("%H:%M")));
         }
         when
-    } else if let Some(local) =
-        DateTime::from_timestamp(item.created_at, 0).map(|dt| dt.with_timezone(&Local))
-    {
-        if local.date_naive() == today {
-            local.format("%H:%M").to_string()
-        } else {
-            task_date::label(Some(local.date_naive()), today)
-        }
     } else {
-        String::new()
+        short_date(item.created_at, today)
     };
     let font = FontId::proportional(if area.width() < 205. { 12. } else { 13.5 });
     let mut area = area;
@@ -453,6 +456,24 @@ fn metadata(p: &Painter, area: Rect, item: &Entry, task: Option<&Task>, c: Palet
         mark(&mut area, icon::REPEAT, color);
     }
     area.min.x += 4.;
+    use crate::store::links::Target;
+    let task_count = app
+        .links
+        .outgoing(Target::Note(item.id))
+        .iter()
+        .filter(|link| matches!(link.target, Target::Task(..)))
+        .count();
+    if task_count > 0 && area.width() > 38. {
+        mark(&mut area, icon::CHECK_CIRCLE, c.muted);
+        let count = p.text(
+            area.left_top() + vec2(0., top - area.top()),
+            Align2::LEFT_TOP,
+            task_count,
+            font.clone(),
+            c.muted,
+        );
+        area.min.x = count.right() + 10.;
+    }
     if !item.files.is_empty() && (item.files.len() > 1 || !is_image(&item.files[0].name)) {
         mark(&mut area, icon::PAPERCLIP, c.muted);
         label.push_str(&format!("{}   ", item.files.len()));
@@ -465,7 +486,13 @@ fn metadata(p: &Painter, area: Rect, item: &Entry, task: Option<&Task>, c: Palet
         .tags
         .iter()
         .filter(|t| Some(*t) != syntax && !task_tags::builtin(t));
-    for tag in syntax.into_iter().chain(others).take(5) {
+    if let Some(code) = &item.syntax {
+        label.push_str(&format!("{}   ", syntax_label(code)));
+    }
+    if app.articles.contains(&item.id) {
+        label.push_str("Статья   ");
+    }
+    for tag in others.take(5) {
         label.push_str(&format!("#{tag}   "));
     }
     if !label.is_empty() {

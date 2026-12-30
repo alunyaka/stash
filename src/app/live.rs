@@ -113,6 +113,10 @@ impl App {
         if self.page != Page::Compose {
             return;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::T)) {
+            ui::embedded::convert(ctx);
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::S)) {
             self.flush_live(ctx);
             return;

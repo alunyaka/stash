@@ -763,6 +763,23 @@ fn render_blocks(
         let folded = sections
             .as_ref()
             .is_some_and(|s| s.hidden.contains(&span.start));
+        if let Event::Start(Tag::Link { dest_url, .. }) = &event {
+            if let Some(task_id) = crate::store::embedded::id_at(body, span.clone(), dest_url) {
+                let _ = article::caption(&mut events);
+                events.next_if(|(e, _)| matches!(e, Event::SoftBreak | Event::HardBreak));
+                if !folded {
+                    block.flush(ui, lists.len(), quotes, &colors);
+                    ui.add_space(Kind::Paragraph.gap(block.previous));
+                    ui.push_id(("task-block", span.start), |ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
+                        super::embedded::paint(ui, rect, task_id, ui.id(), read_only);
+                    });
+                    block.previous = Some(Kind::Paragraph);
+                }
+                continue;
+            }
+        }
         if let Some((images, token)) = images
             .as_deref_mut()
             .zip(article::token(body, &event, &span))

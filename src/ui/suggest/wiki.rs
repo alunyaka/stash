@@ -219,6 +219,7 @@ mod tests {
             },
             Draft {
                 body: "- [ ] Подготовить доклад".into(),
+                tags: vec!["tasks".into()],
                 ..Draft::default()
             },
             Draft {

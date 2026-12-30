@@ -6,6 +6,7 @@ pub(crate) enum Origin {
     Tag(String, bool),
     Search(String),
     Item(Target, String),
+    Place(Target, String, i64),
 }
 
 impl App {
@@ -19,27 +20,8 @@ impl App {
             || ctx.input(|i| i.modifiers.command || i.modifiers.ctrl)
         {
             self.toggle_tag(query);
-        } else if ctx.input(|i| i.modifiers.alt) {
-            self.show_tag(query, true);
         } else {
-            let clear = matches!(self.page, Page::List | Page::Detail)
-                && self.filter == Filter::All
-                && self.query.to_lowercase() == query.to_lowercase();
-            self.filter = Filter::All;
-            self.query = if clear { String::new() } else { query };
-            self.include_nested = true;
-            self.filter_changed();
-            // A label assigned exclusively to attachments has no parent
-            // rows in the feed. Go straight to the matching files instead.
-            if self.rows.is_empty()
-                && self
-                    .query
-                    .strip_prefix('#')
-                    .is_some_and(|path| self.catalog.contains_tag(path))
-            {
-                self.open_files();
-                self.file_browser.set_query(self.query.clone());
-            }
+            self.show_tag(query, true);
         }
     }
 
@@ -126,6 +108,15 @@ impl App {
         }
     }
 
+    fn item_origin(&self, target: Target, label: String) -> Origin {
+        if self.page == Page::Tasks && matches!(target, Target::Task(..)) {
+            if let Some(place) = self.tasks.place() {
+                return Origin::Place(target, label, place);
+            }
+        }
+        Origin::Item(target, label)
+    }
+
     pub(crate) fn open_target(&mut self, target: Target) {
         self.follow_link(self.current_target(), target);
     }
@@ -143,7 +134,7 @@ impl App {
             .filter(|s| *s != target)
             .and_then(|s| self.links.get(s))
         {
-            trail.push(Origin::Item(item.target, item.label.clone()));
+            trail.push(self.item_origin(item.target, item.label.clone()));
         }
         if trail.len() > 32 {
             trail.remove(0);
@@ -159,24 +150,17 @@ impl App {
                 self.go_to_entry(id);
             }
             Target::Task(id, marker) => {
-                // A standalone task has its own row. A checklist item
-                // needs a marker as well as the parent entry's ID.
                 if self
                     .tasks
-                    .first_for_entry(id)
-                    .is_some_and(|task| task.marker == marker)
-                    && self.links.get(Target::Note(id)).is_none()
-                    && self.select_feed_entry(id)
-                    && self
-                        .rows
-                        .get(self.selected)
-                        .and_then(|e| self.primary_task(e))
-                        .is_some()
+                    .for_entry(id)
+                    .iter()
+                    .any(|task| task.marker == marker)
                 {
-                    self.navigate(Page::Detail);
-                } else {
                     self.navigate(Page::Tasks);
                     self.tasks.show_target(id, marker);
+                } else {
+                    // Legacy links to local checklist rows lead to their note.
+                    self.go_to_entry(id);
                 }
             }
             Target::File(id, index) => {
@@ -240,7 +224,7 @@ impl App {
         } else {
             self.current_target()
                 .and_then(|t| self.links.get(t))
-                .map(|item| Origin::Item(item.target, item.label.clone()))
+                .map(|item| self.item_origin(item.target, item.label.clone()))
         };
         let mut trail = std::mem::take(&mut self.trail);
         let mut future = std::mem::take(&mut self.future);
@@ -253,14 +237,21 @@ impl App {
             match previous {
                 Origin::Tag(query, nested) => self.show_tag(query, nested),
                 Origin::Search(query) => self.open_search(query),
-                Origin::Item(target, label) => {
+                Origin::Place(target, ref label, _) | Origin::Item(target, ref label) => {
                     let Some(item) = self.links.get(target) else {
                         continue;
                     };
-                    if item.label != label {
+                    if item.label != *label {
                         continue;
                     }
                     self.go_to(target);
+                    if let Origin::Place(Target::Task(id, marker), _, place) = previous {
+                        if self.page == Page::Tasks
+                            && self.planner.location(id).is_some_and(|p| p.place == place)
+                        {
+                            self.tasks.restore_place(place, id, marker);
+                        }
+                    }
                 }
             }
             if let Some(origin) = current {

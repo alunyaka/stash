@@ -86,16 +86,17 @@ pub(in crate::ui) fn tags_header(app: &mut App, ui: &mut Ui, c: Palette) {
     title.max.x -= 36.;
     let response = ui.interact(title, ui.make_persistent_id("fold-tags"), Sense::click());
     let hot = response.hovered() || response.has_focus();
-    let expand = app.expanded_tags.is_empty();
+    let shared = |s: &str| !snippets::is_snippet(s) && !crate::store::tasks::builtin(s);
+    let expand = !app.expanded_tags.iter().any(|s| shared(s));
     if response.clicked() {
         if expand {
             for (i, (tag, _)) in app.catalog.tags.iter().enumerate() {
-                if app.catalog.has_children(i) || crate::store::tasks::builtin(tag) {
+                if shared(tag) && app.catalog.has_children(i) {
                     app.expanded_tags.insert(tag.to_lowercase());
                 }
             }
         } else {
-            app.expanded_tags.clear();
+            app.expanded_tags.retain(|s| !shared(s));
         }
     }
     let hint = if expand {
@@ -178,6 +179,7 @@ enum Level {
     Rail,
     Main,
     Child,
+    Section,
 }
 
 fn nav(
@@ -191,8 +193,12 @@ fn nav(
     let colors = palette(ui.ctx());
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ui.spacing().interact_size.y));
     let id = ui.make_persistent_id(("navigation", title));
+    let mut hit = rect;
+    if level == Level::Section {
+        hit.min.x += 19.;
+    }
     let response = ui
-        .interact(rect, id, Sense::click())
+        .interact(hit, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, title)
@@ -202,31 +208,27 @@ fn nav(
     rail_highlight(ui, id, rect, active, hovered, colors);
     let center = match level {
         Level::Rail => rect.center(),
-        Level::Child => rect.left_center() + vec2(48., 0.),
-        _ => rect.left_center() + vec2(32., 0.),
+        Level::Child => rect.left_center() + vec2(40., 0.),
+        _ => rect.left_center() + vec2(26., 0.),
     };
     controls::glyph(
         p,
         center,
         glyph,
-        if level == Level::Child { 16. } else { 18. },
-        if active || hovered {
-            colors.rail_accent
-        } else {
-            colors.rail_text
-        },
+        if level == Level::Child { 15.5 } else { 17. },
+        rail_ink(colors, glyph, active || hovered),
     );
     if level == Level::Rail {
         return response.on_hover_text(title);
     }
     let mut label = rect;
-    label.min.x = center.x + 20.;
+    label.min.x = center.x + 16.;
     label.max.x -= 8.;
     if let Some(count) = count {
-        let font = FontId::proportional(13.5);
+        let font = FontId::proportional(12.);
         let y = label_top(p, rect.center().y, font.clone());
         let badge = p.text(
-            pos2(rect.right() - 13., y),
+            pos2(rect.right() - 8., y),
             Align2::RIGHT_TOP,
             count,
             font,
@@ -238,12 +240,12 @@ fn nav(
         );
         label.max.x = badge.left() - 5.;
     }
-    let size = if level == Level::Child || rect.width() < 184. {
-        14.5
+    let size = if level == Level::Child || rect.width() < 169. {
+        13.
     } else {
-        16.
+        14.
     };
-    let font = if active {
+    let font = if active || level == Level::Section {
         bold_font(size)
     } else {
         FontId::proportional(size)
@@ -254,54 +256,168 @@ fn nav(
         colors.rail_text
     };
     line(p, label, title, font, text);
-    response
+    if p.layout_no_wrap(title.to_owned(), FontId::proportional(size), text)
+        .size()
+        .x
+        > label.width()
+    {
+        response.on_hover_text(title)
+    } else {
+        response
+    }
 }
 
-fn note_filters(app: &mut App, ui: &mut Ui, level: Level) {
-    let notes = !app.task_filter()
-        && !matches!(
-            app.page,
-            Page::Tasks | Page::Gallery | Page::Files | Page::Tag | Page::Search
-        );
-    for (filter, glyph, title, count) in [
-        (Filter::Starred, icon::STAR, "Важные", app.catalog.starred),
-        (
-            Filter::Untagged,
-            icon::TRAY,
-            "Без тегов",
-            app.catalog.untagged,
+/// Keep the small scheduling marks legible on the dark rail of light themes.
+fn rail_ink(c: Palette, glyph: &str, hot: bool) -> Color32 {
+    let dark = Rgba::from(c.rail).intensity() < 0.5;
+    let tint = |bright, dim| if dark { bright } else { dim };
+    match glyph {
+        icon::NOTE => c.rail_accent,
+        icon::TRAY | icon::CHECK_CIRCLE => tint(
+            Color32::from_rgb(149, 188, 250),
+            Color32::from_rgb(53, 101, 175),
         ),
-    ] {
-        let active = notes
-            && app.filter == filter
-            && (filter == Filter::Untagged || !app.query.starts_with('#'));
-        let count = app.counters.entries.then_some(count);
-        if nav(ui, glyph, title, count, active, level).clicked() {
-            app.select_filter(filter);
-        }
+        icon::SUN => tint(Color32::from_rgb(248, 202, 121), c.gold),
+        icon::MOON => tint(
+            Color32::from_rgb(199, 176, 252),
+            Color32::from_rgb(123, 87, 185),
+        ),
+        icon::CALENDAR => tint(Color32::from_rgb(243, 160, 176), c.red),
+        icon::PAPERCLIP | icon::BOOK_OPEN => tint(
+            Color32::from_rgb(148, 212, 201),
+            Color32::from_rgb(28, 128, 119),
+        ),
+        _ if hot => c.rail_accent,
+        _ => c.rail_text,
+    }
+}
+
+fn section_arrow(ui: &Ui, response: &Response, key: &str, default: bool) -> bool {
+    let id = Id::new(("fold-section", key));
+    let mut open = ui.data(|data| data.get_temp(id)).unwrap_or(default);
+    let rect = Rect::from_min_max(
+        response.rect.min - vec2(19., 0.),
+        response.rect.left_bottom(),
+    );
+    let arrow = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if open {
+            "Свернуть"
+        } else {
+            "Развернуть"
+        });
+    if arrow.clicked() || response.clicked() && !open {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    let c = palette(ui.ctx());
+    controls::glyph(
+        ui.painter(),
+        rect.center(),
+        if open {
+            icon::CARET_DOWN
+        } else {
+            icon::CARET_RIGHT
+        },
+        12.,
+        if arrow.hovered() {
+            c.rail_title
+        } else {
+            c.rail_muted
+        },
+    );
+    open
+}
+
+fn notes_active(app: &App) -> bool {
+    !app.task_filter() && matches!(app.page, Page::List | Page::Detail | Page::Compose)
+}
+
+fn note_filter(app: &mut App, ui: &mut Ui, level: Level, filter: Filter) {
+    let (title, glyph, count) = match filter {
+        Filter::Starred => ("Избранное", icon::STAR, app.catalog.starred),
+        Filter::Articles => ("Статьи", icon::NEWSPAPER, app.articles.len()),
+        Filter::Untagged => ("Без тегов", icon::TAG, app.catalog.untagged),
+        Filter::Snippets => ("Сниппеты", icon::CODE, app.catalog.snippets),
+        _ => return,
+    };
+    if nav(
+        ui,
+        glyph,
+        title,
+        app.counters.entries.then_some(count),
+        notes_active(app) && app.filter == filter,
+        level,
+    )
+    .clicked()
+    {
+        app.select_filter(filter);
+    }
+}
+
+pub(in crate::ui) fn notes_start(app: &mut App, ui: &mut Ui, rail: bool, expanded: bool) -> bool {
+    let notes = nav(
+        ui,
+        icon::NOTE,
+        "Заметки",
+        app.counters.entries.then_some(app.catalog.count),
+        notes_active(app)
+            && matches!(app.filter, Filter::All | Filter::Notes)
+            && app.shared_tag().is_none()
+            && app.snippet_scope().is_none(),
+        if rail { Level::Rail } else { Level::Section },
+    );
+    if notes.clicked() && !app.edit_tags {
+        app.open_notes()
+    }
+    let open = rail || section_arrow(ui, &notes, "notes", expanded);
+    if open {
+        note_filter(
+            app,
+            ui,
+            if rail { Level::Rail } else { Level::Child },
+            Filter::Starred,
+        );
+    }
+    open
+}
+
+pub(in crate::ui) fn note_filters(app: &mut App, ui: &mut Ui, rail: bool) {
+    for filter in [Filter::Articles, Filter::Untagged] {
+        note_filter(
+            app,
+            ui,
+            if rail { Level::Rail } else { Level::Child },
+            filter,
+        );
     }
 }
 
 pub(in crate::ui) fn task_scopes(app: &mut App, ui: &mut Ui) {
     for (scope, title) in tasks::SCOPES {
         let glyph = match scope {
-            tasks::Scope::Active => continue,
-            tasks::Scope::Today => icon::CALENDAR_BLANK,
+            tasks::Scope::Active | tasks::Scope::Place(_) => continue,
+            tasks::Scope::Inbox => icon::TRAY,
+            tasks::Scope::Today => icon::SUN,
             tasks::Scope::Upcoming => icon::CALENDAR,
             tasks::Scope::Backlog => icon::STACK,
-            tasks::Scope::Done => icon::CHECK,
+            tasks::Scope::Someday => icon::MOON,
+            tasks::Scope::Done => icon::BOOK_OPEN,
         };
         let active = app.task_filter() && app.tasks.scope() == scope;
-        let count = (app.counters.tasks == stash::location::TaskCounter::BySection).then(|| {
-            app.tasks.scope_count(
-                scope,
-                if app.task_filter() {
-                    &app.tasks.tag
-                } else {
-                    ""
-                },
-            )
-        });
+        let count = (app.counters.tasks == stash::location::TaskCounter::BySection)
+            .then(|| {
+                app.tasks.scope_count(
+                    scope,
+                    if app.task_filter() {
+                        &app.tasks.tag
+                    } else {
+                        ""
+                    },
+                )
+            })
+            .filter(|n| *n > 0);
         if nav(ui, glyph, title, count, active, Level::Child).clicked() {
             app.open_tasks();
             app.tasks.set_scope(scope);
@@ -312,109 +428,82 @@ pub(in crate::ui) fn task_scopes(app: &mut App, ui: &mut Ui) {
 pub(in crate::ui) fn separator(ui: &mut Ui, c: Palette, height: f32) {
     let (_, line) = ui.allocate_space(vec2(ui.available_width(), height));
     ui.painter().hline(
-        line.left() + 12. ..=line.right() - 12.,
+        line.left() + 8. ..=line.right() - 8.,
         line.center().y,
         Stroke::new(1_f32, mix(c.rail, c.rail_text, 14)),
     );
 }
 
+pub(in crate::ui) fn files_link(app: &mut App, ui: &mut Ui, rail: bool) {
+    let files = nav(
+        ui,
+        icon::PAPERCLIP,
+        "Файлы",
+        app.counters.files.then_some(app.catalog.files),
+        app.page == Page::Files,
+        if rail { Level::Rail } else { Level::Section },
+    );
+    if files.clicked() {
+        app.open_files();
+    }
+    if (rail || section_arrow(ui, &files, "files", false))
+        && nav(
+            ui,
+            icon::IMAGES,
+            "Изображения",
+            app.counters.files.then_some(app.catalog.images),
+            app.page == Page::Gallery,
+            if rail { Level::Rail } else { Level::Child },
+        )
+        .clicked()
+    {
+        app.open_gallery();
+    }
+}
+
 pub(super) fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     let colors = palette(ui.ctx());
     let h = ui.available_height();
-    let spacious = !narrow && h >= 750.;
     let row = if narrow {
         (h / 13.).clamp(21., 35.)
     } else {
-        (h / 22.).clamp(22., 38.)
+        (h / 25.).clamp(22., 34.)
     };
-    let gap = if spacious { 4. } else { 1. };
-    ui.spacing_mut().item_spacing.y = gap;
+    ui.spacing_mut().item_spacing.y = 1.;
     ui.spacing_mut().interact_size.y = row;
-    if spacious {
-        ui.add_space(7.);
-    }
     sidebar_header(app, ui, narrow, can_expand);
-    ui.add_space(if spacious { 16. } else { 5. });
-    let level = if narrow { Level::Rail } else { Level::Main };
-    let list_page =
-        !app.task_filter() && matches!(app.page, Page::List | Page::Detail | Page::Compose);
-    let notes = nav(
-        ui,
-        icon::STACK,
-        "Все записи",
-        app.counters.entries.then_some(app.catalog.count),
-        list_page
-            && matches!(app.filter, Filter::All | Filter::Notes)
-            && app.shared_tag().is_none()
-            && app.snippet_scope().is_none(),
-        level,
-    );
-    if notes.clicked() && !app.edit_tags {
-        app.open_notes();
-    }
+    ui.add_space(if h > 580. { 10. } else { 4. });
+    // Main navigation scrolls with the tree. Archive and Trash stay anchored
+    // even with all six lists and a long branch of languages expanded.
+    let footer = if h > 580. { 18. } else { 10. };
+    let reserve = footer + 2. * (row + 1.) + 3.;
+    let height = (ui.available_height() - reserve).max(0.);
     if narrow {
-        note_filters(app, ui, Level::Rail);
         if nav(
             ui,
-            icon::CHECK_SQUARE,
-            "tasks",
+            icon::CHECK_CIRCLE,
+            "Задачи",
             None,
             app.task_filter(),
             Level::Rail,
         )
         .clicked()
         {
-            app.tag_clicked(ui.ctx(), format!("#{}", crate::store::tasks::ROOT));
+            app.open_tasks();
+            app.tasks.set_scope(tasks::Scope::Active);
         }
-        if nav(
-            ui,
-            icon::CODE,
-            "snippets",
-            None,
-            list_page && app.snippet_scope().is_some(),
-            Level::Rail,
-        )
-        .clicked()
-        {
-            app.tag_clicked(ui.ctx(), format!("#{}", snippets::ROOT));
-        }
+        notes_start(app, ui, true, true);
+        note_filter(app, ui, Level::Rail, Filter::Snippets);
+        note_filters(app, ui, true);
+        files_link(app, ui, true);
         app.tag_menu.take();
+        ui.add_space((ui.available_height() - reserve).max(0.));
     } else {
-        note_filters(app, ui, Level::Main);
-        separator(ui, colors, if spacious { 32. } else { 12. });
-    }
-    // Keep the library links at the bottom, reachable even with a large tree.
-    let footer = if spacious { 30. } else { 10. };
-    let reserve = footer + 3. * (row + gap) + if spacious { 10. } else { 0. };
-    let height = (ui.available_height() - reserve).max(0.);
-    if narrow {
-        ui.add_space(height);
-    } else {
-        let (_, rect) = ui.allocate_space(vec2(ui.available_width(), (height - gap).max(0.)));
+        let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
         let mut tree = ui.new_child(UiBuilder::new().id_salt("sidebar-tree").max_rect(rect));
-        if spacious {
-            tree.spacing_mut().item_spacing.y = 3.;
-        }
         tag_tree::show(app, &mut tree, colors);
     }
     separator(ui, colors, footer);
-    library_links(app, ui, narrow);
-}
-
-fn library_links(app: &mut App, ui: &mut Ui, narrow: bool) {
-    let level = if narrow { Level::Rail } else { Level::Main };
-    if nav(
-        ui,
-        icon::PAPERCLIP,
-        "Файлы",
-        app.counters.files.then_some(app.catalog.files),
-        matches!(app.page, Page::Files | Page::Gallery),
-        level,
-    )
-    .clicked()
-    {
-        app.open_files();
-    }
     for (filter, glyph, title, count) in [
         (
             Filter::Archive,
@@ -429,11 +518,16 @@ fn library_links(app: &mut App, ui: &mut Ui, narrow: bool) {
             app.counters.trash.then_some(app.catalog.trashed),
         ),
     ] {
-        let active = !matches!(
-            app.page,
-            Page::Tasks | Page::Gallery | Page::Files | Page::Tag | Page::Search
-        ) && app.filter == filter;
-        if nav(ui, glyph, title, count, active, level).clicked() {
+        if nav(
+            ui,
+            glyph,
+            title,
+            count,
+            notes_active(app) && app.filter == filter,
+            if narrow { Level::Rail } else { Level::Main },
+        )
+        .clicked()
+        {
             app.select_filter(filter);
         }
     }

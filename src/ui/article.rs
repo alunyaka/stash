@@ -72,6 +72,12 @@ impl App {
         if files.is_empty() {
             return;
         }
+        if self.page == Page::Tasks {
+            if let Some(crate::store::links::Target::Task(id, _)) = self.tasks.current_target() {
+                self.import_task_files(ctx, id, files);
+                return;
+            }
+        }
         if self.page == Page::Compose {
             let snippet = match &self.edit {
                 Some(edit) => note_syntax::snippet(&edit.draft.body, &edit.tags),

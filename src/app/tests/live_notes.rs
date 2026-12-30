@@ -402,8 +402,18 @@ fn inline_images_keep_aspect_and_resize_in_the_live_editor() {
                 matches!(&s.shape, egui::Shape::Rect(r) if r.brush.is_some() && r.rect.size() == size)
             })
         };
-        if rendered(vec2(360., 180.)) && rendered(vec2(180., 270.)) {
-            break out;
+        // A decoded texture can be drawn one frame before its placeholder
+        // is relaid out. Drag the handle only after both hit boxes match.
+        if rendered(vec2(360., 180.))
+            && rendered(vec2(180., 270.))
+            && rect(&s, ids[0]).size() == vec2(360., 180.)
+            && rect(&s, ids[1]).size() == vec2(180., 270.)
+        {
+            let grip = rect(&s, ids[0].with("resize"));
+            let settled = s.frame(Default::default());
+            if rect(&s, ids[0].with("resize")) == grip {
+                break settled;
+            }
         }
         assert!(Instant::now() < limit, "{:?}", s.app.errors);
         thread::sleep(Duration::from_millis(3));

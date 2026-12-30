@@ -32,7 +32,7 @@ fn prefix(tag: &str) -> bool {
         })
 }
 
-fn caret(ctx: &Context, id: Id, index: usize) {
+pub(super) fn caret(ctx: &Context, id: Id, index: usize) {
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
     state
         .cursor
@@ -41,6 +41,56 @@ fn caret(ctx: &Context, id: Id, index: usize) {
 }
 
 impl QuickDraft {
+    pub(super) fn tabs(&mut self, ui: &mut Ui, id: Id, slot: bool) -> bool {
+        let c = palette(ui.ctx());
+        let task = self.is_task(slot);
+        let snippet = self.snippet().is_some();
+        let mut clicked = false;
+        for (key, title, mark, active) in [
+            ("", "Заметка", icon::NOTE, !task && !snippet),
+            (tasks::ROOT, "Задача", icon::CHECK_CIRCLE, task),
+            (snippets::ROOT, "Сниппет", icon::CODE, snippet),
+        ] {
+            let font = if active {
+                bold_font(14.)
+            } else {
+                FontId::proportional(14.)
+            };
+            let ink = if active { c.accent } else { c.muted };
+            let width = ui
+                .painter()
+                .layout_no_wrap(title.into(), font.clone(), ink)
+                .size()
+                .x;
+            let (rect, r) = ui.allocate_exact_size(vec2(width + 44., 32.), Sense::click());
+            let r = r.on_hover_cursor(CursorIcon::PointingHand);
+            r.widget_info(|| {
+                WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, title)
+            });
+            let hot = r.hovered() || r.has_focus();
+            if active || hot {
+                ui.painter()
+                    .rect_filled(rect, 8, if active { c.selected } else { c.hover });
+            }
+            let color = if hot && !active { c.ink } else { ink };
+            glyph(
+                ui.painter(),
+                rect.left_center() + vec2(17., 0.),
+                mark,
+                17.,
+                color,
+            );
+            let mut line = rect;
+            line.min.x += 32.;
+            list::line(ui.painter(), line, title, font, color);
+            if r.clicked() && (!active || key.is_empty()) {
+                self.set_system(ui.ctx(), id, key);
+                clicked = true;
+            }
+        }
+        clicked
+    }
+
     pub(super) fn is_task(&self, slot: bool) -> bool {
         (slot && !self.task_disabled) || parse_tags(&self.tags).iter().any(|t| tasks::builtin(t))
     }
@@ -225,49 +275,53 @@ impl QuickDraft {
         }
         let mut seen = std::collections::HashSet::new();
         all.retain(|t| !system(t) && seen.insert(t.to_lowercase()));
-        let special = if is_task {
-            Some(tasks::ROOT.to_owned())
-        } else {
-            manual.iter().find(|s| snippets::is_snippet(s)).cloned()
-        };
+        let own = all.len();
+        if is_task {
+            all.extend(
+                self.link
+                    .inherited
+                    .iter()
+                    .filter(|s| seen.insert(s.to_lowercase()))
+                    .cloned(),
+            );
+        }
         let mut remove = None;
         let available = ui.available_width();
         let mut visible = 0;
-        for tag in special.iter().chain(&all) {
-            let special = system(tag);
-            let color = if !special {
+        for (i, tag) in all.iter().enumerate() {
+            let inherited = i >= own;
+            let color = if inherited {
                 colors.muted
-            } else if code {
-                super::super::tasks::priority_color(3, &colors)
             } else {
                 colors.accent
             };
             let text = format!("#{tag}");
-            let font = if special {
-                bold_font(13.5)
-            } else {
-                FontId::proportional(13.5)
-            };
+            let font = FontId::proportional(13.);
             let measured = ui
                 .painter()
                 .layout_no_wrap(text.clone(), font.clone(), color)
                 .size()
                 .x;
-            let extra = if special { 34. } else { 18. };
-            let width = (measured + extra).min((available - 87.).max(80.));
-            if ui.available_width() < width + 78. {
+            let width = (measured + 33.).min((available - 87.).max(80.));
+            let reserve = if i + 1 < all.len() { 80. } else { 39. };
+            if ui.available_width() < width + reserve {
                 break;
             }
-            let (rect, response) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
-            let fill = if special {
-                theme::mix(colors.panel, color, if colors.dark { 20 } else { 10 })
+            let sense = if inherited {
+                Sense::hover()
             } else {
+                Sense::click()
+            };
+            let (rect, response) = ui.allocate_exact_size(vec2(width, 26.), sense);
+            let fill = if inherited {
                 colors.pale
+            } else {
+                theme::mix(colors.panel, color, if colors.dark { 13 } else { 9 })
             };
             let hover = response.hovered() || response.has_focus();
             ui.painter().rect_filled(
                 rect,
-                7,
+                13,
                 if hover {
                     theme::mix(fill, color, 14)
                 } else {
@@ -275,32 +329,38 @@ impl QuickDraft {
                 },
             );
             let mut line = rect.shrink2(vec2(8., 0.));
-            if special {
+            if inherited {
+                line.min.x += 15.;
+                glyph(
+                    ui.painter(),
+                    rect.left_center() + vec2(13., 0.),
+                    icon::LINK,
+                    12.,
+                    color,
+                );
+            } else {
                 line.max.x -= 16.;
-                ui.painter().text(
+                glyph(
+                    ui.painter(),
                     rect.right_center() - vec2(12., 0.),
-                    Align2::CENTER_CENTER,
                     icon::X,
-                    FontId::proportional(12.),
+                    11.,
                     color,
                 );
             }
             list::line(ui.painter(), line, &text, font, color);
-            let hint = if special {
-                format!("Убрать {text} и вернуть заметку")
-            } else {
-                format!("Убрать {text}")
-            };
-            if response
+            if inherited {
+                response.on_hover_text(format!("{text} из связанной заметки"));
+            } else if response
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(hint)
+                .on_hover_text(format!("Убрать {text}"))
                 .clicked()
             {
                 remove = Some(tag.clone());
             }
             visible += 1;
         }
-        let count = all.len() + usize::from(special.is_some());
+        let count = all.len();
         let more = if visible < count {
             Some(compact_button(ui, format!("+{}", count - visible)))
         } else {
@@ -324,13 +384,13 @@ impl QuickDraft {
             PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
                 self.picker
-                    .show(ui, tags_id, catalog, &all, special.as_deref())
+                    .show(ui, tags_id, catalog, &all[..own], &all[own..])
             },
         )
         .flatten();
         if let Some(chosen) = choice {
             ui.memory_mut(|m| m.close_popup());
-            if chosen.is_empty() || system(&chosen) {
+            if system(&chosen) {
                 self.set_system(ui.ctx(), body_id, &chosen);
                 return;
             }
@@ -344,19 +404,15 @@ impl QuickDraft {
             ui.ctx().request_repaint();
         }
         if let Some(tag) = remove {
-            if system(&tag) {
-                self.set_system(ui.ctx(), body_id, "");
-            } else {
-                manual.retain(|t| !tag.eq_ignore_ascii_case(t));
-                self.tags = manual.join(" ");
-                if !code {
-                    self.draft.body = tags::rewrite(&self.draft.body, |t| {
-                        tag.eq_ignore_ascii_case(t).then(String::new)
-                    });
-                }
-                ui.memory_mut(|m| m.request_focus(body_id));
-                ui.ctx().request_repaint();
+            manual.retain(|t| !tag.eq_ignore_ascii_case(t));
+            self.tags = manual.join(" ");
+            if !code {
+                self.draft.body = tags::rewrite(&self.draft.body, |t| {
+                    tag.eq_ignore_ascii_case(t).then(String::new)
+                });
             }
+            ui.memory_mut(|m| m.request_focus(body_id));
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -368,7 +424,7 @@ impl Picker {
         id: Id,
         catalog: &[(String, usize)],
         active: &[String],
-        special: Option<&str>,
+        inherited: &[String],
     ) -> Option<String> {
         ui.set_width(266.);
         ui.spacing_mut().item_spacing.y = 2.;
@@ -396,20 +452,23 @@ impl Picker {
                 items.push(tag.to_owned())
             }
         };
-        if special.is_some() {
-            push("")
+        if !query.is_empty() {
+            for name in ["tasks", "snippets/python", "snippets/yara"] {
+                push(name)
+            }
         }
-        for name in ["tasks", "snippets/python", "snippets/yara"] {
-            push(name)
-        }
-        for name in active {
+        for name in active.iter().chain(inherited) {
             push(name)
         }
         for (name, _) in catalog {
-            push(name)
+            if !query.is_empty() || !system(name) {
+                push(name)
+            }
         }
-        for (lang, _) in snippets::SYNTAXES {
-            push(&snippets::path(lang))
+        if !query.is_empty() {
+            for (lang, _) in snippets::SYNTAXES {
+                push(&snippets::path(lang))
+            }
         }
         if !query.is_empty() && !query.contains([',', ' ']) && !seen.contains(&query) {
             items.push(query);
@@ -435,24 +494,20 @@ impl Picker {
         scroll.show_rows(ui, 26., items.len(), |ui, range| {
             for i in range {
                 let tag = &items[i];
-                let label = if tag.is_empty() {
-                    "Убрать тег".to_owned()
-                } else if tags::task_child(tag).is_some() {
+                let label = if tags::task_child(tag).is_some() {
                     format!("#{}", parse_tags(tag).join("  #"))
                 } else {
                     format!("#{tag}")
                 };
-                let marked = active.iter().any(|t| t.eq_ignore_ascii_case(tag))
-                    || special == Some(tag.as_str());
+                let marked = active.iter().any(|t| t.eq_ignore_ascii_case(tag));
+                let linked = inherited.iter().any(|t| t.eq_ignore_ascii_case(tag));
                 let (area, r) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click());
                 let c = palette(ui.ctx());
                 if i == self.cursor || r.hovered() {
                     ui.painter().rect_filled(area, 5, c.pale);
                 }
-                let glyph = if tag.is_empty() {
-                    icon::X
-                } else if tasks::builtin(tag) {
+                let glyph = if tasks::builtin(tag) {
                     icon::CHECK_CIRCLE
                 } else if snippets::is_snippet(tag) {
                     icon::CODE
@@ -476,22 +531,27 @@ impl Picker {
                     FontId::proportional(14.),
                     c.ink,
                 );
-                if marked {
+                if marked || linked {
                     ui.painter().text(
                         area.right_center() - vec2(14., 0.),
                         Align2::CENTER_CENTER,
-                        icon::CHECK,
+                        if linked { icon::LINK } else { icon::CHECK },
                         FontId::proportional(16.),
                         color,
                     );
                 }
-                if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                if linked {
+                    r.on_hover_text("Из связанной заметки");
+                } else if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     selected = Some(tag.clone());
                 }
             }
         });
         if enter {
-            selected = Some(items[self.cursor].clone());
+            let tag = &items[self.cursor];
+            if !inherited.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                selected = Some(tag.clone());
+            }
         }
         selected
     }

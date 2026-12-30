@@ -122,13 +122,24 @@ fn other_actions_converts_the_open_entry_from_every_type_and_refreshes_the_reade
         ("Преобразовать в сниппет", Target::Snippet(id)),
         ("Преобразовать в заметку", Target::Note(id)),
     ] {
-        if target == Target::Snippet(id) {
-            click_label(&mut s, "tasks");
-        } else if target == Target::Note(id) {
-            click_label(&mut s, "snippets");
-        }
         finish_sidebar_animation(&mut s);
-        let dots = label_pos(&mut s, egui_phosphor::regular::DOTS_THREE, 510.);
+        let dots = if s.app.page == Page::Tasks {
+            s.frame(RawInput::default())
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t)
+                        if t.galley.text() == egui_phosphor::regular::DOTS_THREE =>
+                    {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+                .expect("task menu")
+        } else {
+            label_pos(&mut s, egui_phosphor::regular::DOTS_THREE, 510.)
+        };
         click(&mut s, dots, egui::PointerButton::Primary);
         click_label(&mut s, action);
         s.frame(RawInput::default());

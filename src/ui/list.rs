@@ -18,12 +18,33 @@ pub fn date(ts: i64) -> String {
     }
 }
 
+pub(super) fn short_date(ts: i64, today: chrono::NaiveDate) -> String {
+    let Some(local) = DateTime::from_timestamp(ts, 0).map(|dt| dt.with_timezone(&Local)) else {
+        return String::new();
+    };
+    if local.date_naive() == today {
+        local.format("%H:%M").to_string()
+    } else {
+        task_date::label(Some(local.date_naive()), today)
+    }
+}
+
+pub(super) fn syntax_label(syntax: &str) -> &str {
+    snippets::SYNTAXES
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(syntax))
+        .map_or(syntax, |(_, title)| *title)
+}
+
 mod rows;
 pub(crate) use rows::RowLayout;
 use rows::{row, RowState};
 mod sidebar;
 use sidebar::sidebar;
-pub(super) use sidebar::{rail_highlight, separator, tags_header, task_scopes, SECTION_HEIGHT};
+pub(super) use sidebar::{
+    files_link, note_filters, notes_start, rail_highlight, separator, tags_header, task_scopes,
+    SECTION_HEIGHT,
+};
 
 /// The heading and menu are shared by the entry list and the task filter.
 pub(super) fn results_header(
@@ -75,10 +96,10 @@ pub(super) fn results_header(
 
 fn heading(app: &mut App, ui: &mut Ui, colors: Palette) {
     let title = match app.filter {
-        Filter::All => "Все записи",
-        Filter::Notes => "Заметки",
+        Filter::All | Filter::Notes => "Заметки",
+        Filter::Articles => "Статьи",
         Filter::Snippets => "Сниппеты",
-        Filter::Starred => "Важные",
+        Filter::Starred => "Избранное",
         Filter::Untagged => "Без тегов",
         Filter::Archive => "Архив",
         Filter::Trash => "Корзина",
@@ -434,14 +455,18 @@ pub fn show(app: &mut App, ctx: &Context) {
     let colors = palette(ctx);
     let bounds = ctx.available_rect();
     let width = bounds.width();
-    let narrow = width < 910. || app.collapsed;
+    // The planner is a single column, so its project and scheduling lists
+    // still fit beside it at widths where the notebook needs its icon rail.
+    let planner = app.task_filter();
+    let can_expand = width >= if planner { 620. } else { 910. };
+    let narrow = !can_expand || app.collapsed;
     let full_rail = panel_width(
         app,
         ctx,
         0,
         (width * 0.161).round().clamp(195., 232.),
         176.,
-        (width - MIN_LIST - MIN_READER).min(390.),
+        (width - if planner { 420. } else { MIN_LIST + MIN_READER }).min(390.),
     );
     let rail = if narrow { 56. } else { full_rail };
     SidePanel::left("nav")
@@ -455,7 +480,7 @@ pub fn show(app: &mut App, ctx: &Context) {
             }
             Frame::new()
                 .inner_margin(10)
-                .show(ui, |ui| sidebar(app, ui, narrow, width >= 910.));
+                .show(ui, |ui| sidebar(app, ui, narrow, can_expand));
             if !narrow {
                 divider(ui, 0, colors);
             }
@@ -579,8 +604,11 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 }
                             } else if app.snippet_scope().is_some() {
                                 "Здесь пока нет сниппетов"
+                            } else if app.filter == Filter::Articles && app.query.trim().is_empty()
+                            {
+                                "Здесь появятся статьи из Stash Clipper"
                             } else if app.catalog.count == 0 {
-                                "Здесь появятся записи"
+                                "Здесь появятся заметки"
                             } else if app.filter == Filter::Untagged && app.query.trim().is_empty()
                             {
                                 "Нет записей без тегов"
@@ -914,7 +942,7 @@ fn note_actions(
     menu_button(ui, icon::TRASH, label, colors.red).then_some(NoteAction::Shelf(delete))
 }
 
-fn menu_button(ui: &mut Ui, glyph: &str, label: &str, color: Color32) -> bool {
+pub(super) fn menu_button(ui: &mut Ui, glyph: &str, label: &str, color: Color32) -> bool {
     let text = RichText::new(format!("{glyph}   {label}")).color(color);
     let clicked = ui
         .add(Button::new(text).min_size(vec2(204., 32.)))

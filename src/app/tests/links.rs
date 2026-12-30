@@ -35,7 +35,7 @@ fn clickable_alias_and_backlinks_between_note_file_task_and_snippet() {
         let mut db = s.app.db.lock().unwrap();
         let parent = db
             .insert(&Draft {
-                body: "# Таблица\n- [ ] Проверить [[Данные]]".into(),
+                body: "# Таблица\n- [ ] Проверить [[Данные]] @p2".into(),
                 files: vec![Incoming::File(path)],
                 ..Default::default()
             })
@@ -81,12 +81,13 @@ fn clickable_alias_and_backlinks_between_note_file_task_and_snippet() {
     assert!(s.app.tasks.for_entry(parent)[0]
         .title
         .contains("[[Данные]]"));
-    hit_text(&mut s, "Проверить Данные", "Данные", 266.);
+    finish_sidebar_animation(&mut s);
+    hit_text(&mut s, "Данные", "Данные", 266.);
     assert!(s.app.page == Page::Detail);
     assert!(!s.app.tasks.editing());
     assert_eq!(s.app.rows[s.app.selected].id, source);
     hit_text(&mut s, "#тест", "#тест", 515.);
-    assert!(s.app.page == Page::List);
+    assert!(s.app.page == Page::Tag);
     assert_eq!(s.app.query, "#тест");
     assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
 }

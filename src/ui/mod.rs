@@ -3,6 +3,7 @@ pub(crate) mod cleartype;
 pub(crate) mod commands;
 mod controls;
 mod editor;
+pub(crate) mod embedded;
 mod export;
 mod files;
 mod finder;
@@ -42,8 +43,10 @@ pub(crate) mod tag_overview;
 mod tag_svg;
 mod tag_tree;
 pub(crate) use tag_tree::{tag_rows, TagRow};
+pub(crate) mod planner;
 mod task_date;
 pub(crate) mod task_input;
+mod task_links;
 mod task_repeat;
 mod tasks;
 pub(crate) mod templates;
@@ -250,14 +253,13 @@ pub fn render(app: &mut App, ctx: &Context) {
             });
     } else {
         list::show(app, ctx);
-        if app.task_filter() {
-            tasks::results(app, ctx);
-        }
+
         tabs::bar(app, ctx);
         links::trail(app, ctx);
         triage::bar(app, ctx);
     }
     fragments::begin(app, ctx);
+    embedded::begin(app, ctx);
     match app.page {
         Page::Tag | Page::Search => {
             CentralPanel::default()
@@ -283,6 +285,8 @@ pub fn render(app: &mut App, ctx: &Context) {
         Page::Compose => editor::compose(app, ctx),
         _ => editor::detail(app, ctx),
     }
+    embedded::process(app, ctx);
+    planner::modal(app, ctx);
     tasks::properties::finish(ctx);
     fragments::show(app, ctx);
     viewer::show(app, ctx);

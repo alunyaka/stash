@@ -52,9 +52,13 @@ fn opening_sections_resets_implicit_filters_but_keeps_explicit_ctrl_clicks() {
     let file = s.dir.path().join("report.txt");
     std::fs::write(&file, "sample").unwrap();
     for (body, tags, attach) in [
-        ("Встреча\n- [ ] Вложенная задача", vec!["проект/план"], true),
-        ("- [ ] Без срока", vec!["проект"], false),
-        ("- [ ] Посторонняя", vec!["личное"], false),
+        (
+            "Встреча\n- [ ] Вложенная задача @p2",
+            vec!["проект/план"],
+            true,
+        ),
+        ("- [ ] Без срока", vec!["проект", "tasks"], false),
+        ("- [ ] Посторонняя", vec!["личное", "tasks"], false),
         ("print(5)", vec!["snippets/python", "проект"], false),
         ("print(6)", vec!["snippets/python", "личное"], false),
         ("", vec!["личное"], true),
@@ -80,13 +84,11 @@ fn opening_sections_resets_implicit_filters_but_keeps_explicit_ctrl_clicks() {
     assert_eq!(s.app.catalog.notes, 1);
     assert_eq!(s.app.catalog.snippets, 2);
     assert_eq!(s.app.catalog.files, 2);
-    assert_eq!(s.app.rows.len(), 6);
+    assert_eq!(s.app.rows.len(), 4);
     assert_eq!(s.app.tasks.open_count(), 3);
     click_label(&mut s, "проект");
-    assert_eq!(s.app.rows.len(), 3);
-    let tasks = widget_pos(&s, ("expand-tag", "tasks"));
-    click(&mut s, tasks, egui::PointerButton::Primary);
-    click_label(&mut s, "Без срока");
+    assert!(s.app.page == Page::Tag);
+    click_label(&mut s, "Входящие");
     assert!(s.app.tasks.tag.is_empty());
     assert!(s.app.page == Page::Tasks);
     assert!(painted_text(&mut s, "Посторонняя").is_some());
@@ -96,7 +98,7 @@ fn opening_sections_resets_implicit_filters_but_keeps_explicit_ctrl_clicks() {
     assert!(painted_text(&mut s, "Без срока").is_some());
     assert!(painted_text(&mut s, "Вложенная задача").is_some());
     assert!(painted_text(&mut s, "Посторонняя").is_none());
-    click_label(&mut s, "snippets");
+    click_label(&mut s, "Сниппеты");
     assert_eq!(s.app.filter, Filter::Snippets);
     assert_eq!(s.app.query, "#snippets");
     assert_eq!(s.app.rows.len(), 2);
@@ -114,14 +116,14 @@ fn opening_sections_resets_implicit_filters_but_keeps_explicit_ctrl_clicks() {
     assert_eq!(s.app.file_browser.query, "#личное");
     assert_eq!(s.app.file_browser.items.len(), 1);
     assert_eq!(s.app.file_browser.items[0].title, "");
-    click_label(&mut s, "Все записи");
+    click_label(&mut s, "Заметки");
     assert_eq!(s.app.filter, Filter::All);
     assert!(s.app.query.is_empty());
-    assert_eq!(s.app.rows.len(), 6);
+    assert_eq!(s.app.rows.len(), 4);
     let pos = tag_pos(&s, "личное");
     click_with(&mut s, pos, egui::PointerButton::Primary, CTRL);
     assert_eq!(s.app.query, "#личное");
-    assert_eq!(s.app.rows.len(), 3);
+    assert_eq!(s.app.rows.len(), 2);
     click_label(&mut s, "Файлы");
     assert!(s.app.file_browser.query.is_empty());
     assert_eq!(s.app.file_browser.items.len(), 2);
@@ -155,7 +157,7 @@ fn quick_note_settings_apply_or_cancel() {
 }
 
 #[test]
-fn main_editor_keeps_plain_attachments_and_tasks_in_the_common_list() {
+fn local_checkboxes_and_plain_attachments_stay_in_notes_until_explicit_promotion() {
     let mut s = Session::new();
     s.key(CTRL, Key::N);
     s.app.draft.files.push(Incoming::Png(vec![1, 2, 3]));
@@ -169,13 +171,23 @@ fn main_editor_keeps_plain_attachments_and_tasks_in_the_common_list() {
     s.app.draft.body = "- [ ] Купить хлеб".into();
     s.key(CTRL, Key::Enter);
     assert!(s.app.page == Page::List);
-    assert_eq!(s.app.tasks.open_count(), 1);
+    assert_eq!(s.app.tasks.open_count(), 0);
     assert_eq!(s.app.rows.len(), 2);
     assert_eq!(s.app.filter, Filter::All);
+    let id = s.app.rows[0].id;
+    s.app.convert_entry(id, stash::store::EntryKind::Task);
+    assert!(s.app.page == Page::Tasks);
+    assert_eq!(s.app.tasks.open_count(), 1);
+    assert_eq!(
+        s.app.tasks.first_for_entry(id).unwrap().title,
+        "Купить хлеб"
+    );
+    s.app.open_notes();
+    assert_eq!(s.app.rows.len(), 1);
 }
 
 #[test]
-fn mixed_list_converts_notes_and_toggles_only_the_primary_checkbox() {
+fn dragging_to_tasks_moves_the_note_without_promoting_an_unrelated_checklist() {
     let mut s = Session::new();
     resize_main_window(&mut s, 1440., 900.);
     insert_note(
@@ -196,28 +208,25 @@ fn mixed_list_converts_notes_and_toggles_only_the_primary_checkbox() {
     drag_to_tag(&mut s, card, "tasks");
     s.frame(RawInput::default());
     assert_eq!(s.app.filter, Filter::All);
-    assert_eq!(s.app.rows.len(), 3);
-    assert_eq!(s.app.rows[0].id, id);
-    assert_eq!(s.app.tasks.open_count(), 2);
+    assert_eq!(s.app.rows.len(), 2);
+    assert_eq!(s.app.rows[0].id, note_id);
+    assert_eq!(s.app.tasks.open_count(), 1);
     assert_eq!(
-        s.app.primary_task(&s.app.rows[0]).unwrap().title,
+        s.app.tasks.first_for_entry(id).unwrap().title,
         "Проверить импорт логов"
     );
-    assert!(s
-        .ctx
-        .read_response(egui::Id::new(("list-task", note_id)))
-        .is_none());
-    let checkbox = widget_pos(&s, ("list-task", id));
-    click(&mut s, checkbox, egui::PointerButton::Primary);
-    assert_eq!(s.app.tasks.open_count(), 1);
-    assert!(s.app.rows[0].body.starts_with("- [x]"));
-    assert!(s.app.rows[0].body.ends_with("Не хватает 12 строк."));
-    assert!(s.app.rows[1].body.ends_with("- [ ] Вложенная"));
-    let checkbox = widget_pos(&s, ("list-task", id));
-    click(&mut s, checkbox, egui::PointerButton::Primary);
-    assert_eq!(s.app.tasks.open_count(), 2);
+    assert!(s.app.tasks.for_entry(note_id).is_empty());
     click_label(&mut s, "общий");
-    assert_eq!(s.app.rows.len(), 3);
+    for done in [true, false] {
+        let circle =
+            egui::Id::new(("tag-object", stash::store::links::Target::Task(id, 2))).with("done");
+        let pos = s.ctx.read_response(circle).unwrap().rect.center();
+        click(&mut s, pos, egui::PointerButton::Primary);
+        assert_eq!(s.app.tasks.first_for_entry(id).unwrap().done, done);
+        let list = s.app.db.lock().unwrap().search("", false, 3).unwrap();
+        assert!(list[0].body.ends_with("Не хватает 12 строк."));
+        assert!(list[1].body.ends_with("- [ ] Вложенная"));
+    }
     assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
 }
 
@@ -234,41 +243,38 @@ fn sidebar_add_tag_focuses_the_tag_field_in_an_empty_library() {
 }
 
 #[test]
-fn task_reader_follows_a_link_and_keeps_the_filter_while_editing() {
+fn task_link_opens_the_planner_and_inline_edits_preserve_tags_and_other_notes() {
     use stash::store::links::Target;
     let mut s = Session::new();
-    let title = "- [ ] Проверить отчёт @due(2038-04-18T09:30) @p2";
-    insert_note(&mut s, title, vec!["отчёт".into()]);
-    let id = s.app.rows[0].id;
+    resize_main_window(&mut s, 1200., 800.);
+    insert_note(
+        &mut s,
+        "- [ ] Проверить отчёт @due(2038-04-18T09:30) @p2",
+        vec!["отчёт".into(), "tasks".into()],
+    );
+    let id = s.app.db.lock().unwrap().tasks().unwrap()[0].entry_id;
     insert_note(&mut s, "Встреча\n- [ ] Согласовать заказ", vec![]);
     let list_id = s.app.rows[0].id;
     let target = Target::Task(id, 2);
     s.app.open_target(target);
-    assert!(s.app.page == Page::Detail);
+    finish_sidebar_animation(&mut s);
+    assert!(s.app.page == Page::Tasks);
     assert_eq!(s.app.current_target(), Some(target));
-    s.app.open_tasks();
-    s.frame(RawInput::default());
-    assert!(s.app.task_in_reader());
-    assert_eq!(s.app.current_target(), Some(target));
-    s.key(CTRL, Key::E);
-    assert!(s.app.editing() && s.app.task_filter());
-    s.app.active_draft().body.push_str("\n\nСверить итоги");
-    s.key(CTRL, Key::Enter);
-    assert!(s.app.task_in_reader());
-    let row = &s.app.rows[s.app.selected];
-    assert_eq!(row.body, format!("{title}\n\nСверить итоги"));
-    assert_eq!(s.app.primary_task(row).unwrap().priority, 2);
-    s.app.detail_tags = "отчёт".into();
-    s.app.update_tags();
-    assert!(s.app.page == Page::Detail);
-    assert_eq!(s.app.current_target(), Some(Target::Note(id)));
-    assert_eq!(
-        s.app.rows[s.app.selected].body,
-        "Проверить отчёт\n\nСверить итоги"
-    );
-    assert!(s.app.next_reminder.is_none());
-    assert!(s.app.tasks.for_entry(id).is_empty());
-    assert_eq!(s.app.tasks.for_entry(list_id).len(), 1);
+    let pos = widget_pos(&s, ("planner-title", id, 2_usize));
+    click(&mut s, pos, egui::PointerButton::Primary);
+    s.key(CTRL, Key::A);
+    s.event(Event::Text("Сверить итоги".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    let task = s.app.tasks.first_for_entry(id).unwrap();
+    assert_eq!(task.title, "Сверить итоги");
+    assert_eq!(task.priority, 2);
+    assert!(task
+        .inherited_tags
+        .iter()
+        .chain(&task.tags)
+        .any(|t| t == "отчёт"));
+    assert!(s.app.next_reminder.is_some());
+    assert!(s.app.tasks.for_entry(list_id).is_empty());
     assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
 }
 
@@ -286,25 +292,35 @@ fn create_in_shared_tag_and_convert_while_keeping_the_same_entry() {
     assert_eq!(s.app.rows.len(), 2);
     let id = s.app.rows[s.app.selected].id;
     s.app.open_tab(id);
-    for (tags, target) in [
-        ("проект #snippets/python", Target::Snippet(id)),
-        ("проект #snippets/python #tasks", Target::Task(id, 2)),
-        ("проект #tasks #snippets/python", Target::Snippet(id)),
-        ("проект", Target::Note(id)),
+    s.app.detail_tags = "проект #snippets/python".into();
+    s.app.update_tags();
+    assert_eq!(s.app.current_target(), Some(Target::Snippet(id)));
+    assert_eq!(s.app.query, "#проект");
+    for (kind, target) in [
+        (stash::store::EntryKind::Task, Target::Task(id, 2)),
+        (stash::store::EntryKind::Snippet, Target::Snippet(id)),
+        (stash::store::EntryKind::Note, Target::Note(id)),
     ] {
-        s.app.detail_tags = tags.into();
-        s.app.update_tags();
+        s.app.convert_entry(id, kind);
         s.frame(RawInput::default());
-        assert_eq!(s.app.query, "#проект");
-        assert_eq!(s.app.rows.len(), 2);
         assert_eq!(s.app.current_target(), Some(target));
-        let expected = if matches!(target, Target::Task(..)) {
-            "- [ ] print(42)"
-        } else {
-            "print(42)"
-        };
-        assert_eq!(s.app.rows[s.app.selected].body, expected);
-        s.app.open_tab(id);
+        let entries = s
+            .app
+            .db
+            .lock()
+            .unwrap()
+            .search("#проект", false, 3)
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, id);
+        assert_eq!(
+            entries[0].body,
+            if kind == stash::store::EntryKind::Task {
+                "- [ ] print(42)"
+            } else {
+                "print(42)"
+            }
+        );
         assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
     }
 }
@@ -317,14 +333,10 @@ fn unassigning_a_task_in_live_editor_does_not_resurrect_it_after_next_save() {
         "- [ ] Проверить почту @due(2038-10-20T21:00)",
         vec![],
     );
+    let id = s.app.db.lock().unwrap().tasks().unwrap()[0].entry_id;
+    s.app.open_target(stash::store::links::Target::Task(id, 2));
+    s.app.convert_entry(id, stash::store::EntryKind::Note);
     s.app.edit_selected();
-    let id = s.app.rows[0].id;
-    let edit = s.app.edit.as_mut().unwrap();
-    assert_eq!(edit.tags, "tasks");
-    assert!(!edit.dirty());
-    edit.tags.clear();
-    s.app.live.edited();
-    s.app.flush_live(&s.ctx);
     assert_eq!(s.app.active_draft().body, "Проверить почту");
     s.app.active_draft().body.push_str(" позже");
     s.app.live.edited();
@@ -411,7 +423,7 @@ fn task_filter_reuses_results_and_reveals_a_distant_checkbox() {
     let body = format!(
         "Список\n{}",
         (0..350)
-            .map(|i| format!("- [ ] Строка {i}\n"))
+            .map(|i| format!("- [ ] Строка {i} @p2\n"))
             .collect::<String>()
     );
     insert_note(&mut s, &body, vec![]);
@@ -424,22 +436,26 @@ fn task_filter_reuses_results_and_reveals_a_distant_checkbox() {
     assert_eq!(s.app.current_target(), Some(Target::Task(id, marker)));
     assert!(s
         .ctx
-        .read_response(egui::Id::new(("task", id, marker)))
+        .read_response(egui::Id::new(("planner-title", id, marker)))
         .is_some());
     let first = body.find("[ ]").unwrap();
     assert!(s
         .ctx
-        .read_response(egui::Id::new(("task", id, first)))
+        .read_response(egui::Id::new(("planner-row", id, first)))
         .is_none());
     s.key(CTRL, Key::F);
     s.event(Event::Text("Ничего".into()));
+    s.frame(RawInput::default());
     assert_eq!(s.app.current_target(), None);
     s.key(CTRL, Key::A);
     s.event(Event::Text("Строка 249".into()));
-    assert_eq!(
-        s.app.current_target(),
-        Some(Target::Task(id, body.find("[ ] Строка 249").unwrap()))
-    );
+    s.frame(RawInput::default());
+    let desired = body.find("[ ] Строка 249").unwrap();
+    assert!(s
+        .ctx
+        .read_response(egui::Id::new(("planner-title", id, desired)))
+        .is_some());
+    assert_eq!(s.app.current_target(), Some(Target::Task(id, desired)));
     assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
 }
 
@@ -497,7 +513,7 @@ fn sidebar_counters_show_only_requested_totals_and_apply_on_confirmation() {
     click_label(&mut s, "Применить");
     assert_eq!(s.app.counters.tasks, TaskCounter::BySection);
     assert_eq!(s.app.location.sidebar_counters(), s.app.counters);
-    assert_eq!(badges(&mut s), [2, 0, 1]);
+    assert_eq!(badges(&mut s), [1, 1, 0, 1]);
 
     open(&mut s);
     click_label(&mut s, "По умолчанию");
@@ -514,7 +530,7 @@ fn sidebar_counters_show_only_requested_totals_and_apply_on_confirmation() {
 }
 
 #[test]
-fn only_tags_exclusive_to_attachments_go_directly_to_matching_files() {
+fn files_with_exclusive_tags_also_open_in_the_shared_overview() {
     let mut s = Session::new();
     let id = open_file_library(&mut s, vec![Incoming::Png(vec![1]), Incoming::Png(vec![2])]);
     let item = s.app.file_browser.items[1].clone();
@@ -528,6 +544,9 @@ fn only_tags_exclusive_to_attachments_go_directly_to_matching_files() {
     s.app.open_notes();
     resize_main_window(&mut s, 1200., 780.);
     click_label(&mut s, "вложения");
+    assert!(s.app.page == Page::Tag);
+    let section = widget_pos(&s, ("tag-section", 2_usize));
+    click(&mut s, section, egui::PointerButton::Primary);
     assert!(s.app.page == Page::Files);
     assert_eq!(s.app.file_browser.query, "#вложения");
     assert_eq!(s.app.file_browser.items.len(), 1);
@@ -536,8 +555,101 @@ fn only_tags_exclusive_to_attachments_go_directly_to_matching_files() {
     s.app.open_notes();
     insert_note(&mut s, "Общий тег #вложения", vec![]);
     click_label(&mut s, "вложения");
+    assert!(s.app.page == Page::Tag);
+    let section = widget_pos(&s, ("tag-section", 0_usize));
+    click(&mut s, section, egui::PointerButton::Primary);
     assert!(s.app.page == Page::List);
     assert_eq!(s.app.rows.len(), 1);
     assert_eq!(s.app.rows[0].body, "Общий тег #вложения");
     assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
+}
+
+#[test]
+fn planner_area_project_creation_collapse_rename_and_delete_preserve_the_task() {
+    let mut s = Session::new();
+    resize_main_window(&mut s, 1210., 855.);
+    let pos = widget_pos(&s, "add-place");
+    click(&mut s, pos, egui::PointerButton::Primary);
+    click_label(&mut s, "Новая область");
+    let submit = |s: &mut Session, name: &str| {
+        s.frame(RawInput::default());
+        assert!(s.ctx.memory(|m| m.has_focus(egui::Id::new("place-title"))));
+        s.key(CTRL, Key::A);
+        s.event(Event::Text(name.to_owned()));
+        s.key(Modifiers::NONE, Key::Enter);
+        s.frame(RawInput::default());
+        assert!(!ui::planner::dialog_open(&s.ctx));
+        assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
+    };
+    submit(&mut s, "Работа");
+    let area = s.app.tasks.place().unwrap();
+    let menu = |s: &mut Session, id: i64, action: &str| {
+        let pos = widget_pos(s, ("place", id));
+        click(s, pos, egui::PointerButton::Secondary);
+        click_label(s, action);
+    };
+    menu(&mut s, area, "Новый проект");
+    submit(&mut s, "Обновление");
+    let project = s.app.tasks.place().unwrap();
+    assert_ne!(area, project);
+    assert_eq!(s.app.planner.place(project).unwrap().area, Some(area));
+    let fold = widget_pos(&s, ("area-closed", area));
+    for visible in [false, true] {
+        click(&mut s, fold, egui::PointerButton::Primary);
+        assert_eq!(
+            s.ctx
+                .read_response(egui::Id::new(("place", project)))
+                .is_some(),
+            visible
+        );
+    }
+    menu(&mut s, project, "Изменить");
+    submit(&mut s, "Поставка");
+    assert_eq!(s.app.planner.place(project).unwrap().title, "Поставка");
+    let task = s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .insert_at(
+            &Draft {
+                body: "Выставить счёт".into(),
+                tags: vec!["tasks".into()],
+                ..Default::default()
+            },
+            Some(stash::store::planner::Location {
+                place: project,
+                section: None,
+            }),
+        )
+        .unwrap();
+    s.app.changed();
+    s.frame(RawInput::default());
+    assert_eq!(s.app.planner.progress(project), (0, 1));
+    menu(&mut s, project, "Удалить");
+    click_label(&mut s, "Удалить");
+    assert!(s.app.planner.place(project).is_none());
+    assert!(s.app.planner.location(task).is_none());
+    assert_eq!(
+        s.app.tasks.first_for_entry(task).unwrap().title,
+        "Выставить счёт"
+    );
+    assert_eq!(s.app.tasks.place(), None);
+}
+
+#[test]
+fn planner_keeps_navigation_on_a_compact_window_and_ctrl_n_starts_quick_entry() {
+    let mut s = Session::new();
+    resize_main_window(&mut s, 710., 610.);
+    click_label(&mut s, egui_phosphor::regular::CHECK_CIRCLE);
+    assert!(s.app.page == Page::Tasks);
+    finish_sidebar_animation(&mut s);
+    assert!(s.ctx.read_response(egui::Id::new("add-place")).is_some());
+    let today = label_pos(&mut s, "Сегодня", 0.);
+    let notes = label_pos(&mut s, "Заметки", 0.);
+    assert!(today.y < notes.y);
+    click(&mut s, today, egui::PointerButton::Primary);
+    s.key(CTRL, Key::N);
+    assert!(s.app.quick.visible());
+    assert!(!s.app.tasks.editing());
 }

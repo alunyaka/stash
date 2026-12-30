@@ -135,7 +135,7 @@ pub(super) fn peek_sidebar(app: &App, ctx: &Context, rail: f32) -> bool {
 
 #[derive(Clone, Copy)]
 struct Target {
-    // The fixed header is the root, always reachable even in a long list.
+    // Dropping on the heading moves a tag to the root.
     row: Option<usize>,
     rect: Rect,
     // For an expanded pinned branch the insertion line belongs below its children.
@@ -161,47 +161,9 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
     let mut target = None;
     let mut menu_shown = false;
     let mut tag = None;
-    if moving_tag || assigning {
-        let (header, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), list::SECTION_HEIGHT),
-            Sense::hover(),
-        );
-        if moving_tag && !sorting_tag {
-            if ui.rect_contains_pointer(header) {
-                target = Some(Target {
-                    row: None,
-                    rect: header,
-                    branch_bottom: None,
-                });
-            }
-            ui.painter().rect_filled(header, 7, colors.rail_hover);
-            ui.painter().text(
-                header.center(),
-                Align2::CENTER_CENTER,
-                format!("{}  В корень", icon::ARROW_BEND_UP_LEFT),
-                FontId::proportional(14.),
-                colors.rail_title,
-            );
-        } else {
-            ui.painter().text(
-                header.left_center() + vec2(10., 0.),
-                Align2::LEFT_CENTER,
-                if sorting_tag {
-                    "ПОРЯДОК ТЕГОВ"
-                } else {
-                    "ДОБАВИТЬ ТЕГ"
-                },
-                bold_font(11.5),
-                colors.rail_muted,
-            );
-        }
-    } else {
-        list::tags_header(app, ui, colors);
-    }
-    if ui.spacing().interact_size.y > 35. {
-        ui.add_space(3.);
-    }
+
     let height = ui.available_height();
+    let gap = if height >= 490. { 16. } else { 8. };
     if height >= 1. {
         ScrollArea::vertical()
             .id_salt("tags")
@@ -212,43 +174,95 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
                 if moving_tag || assigning {
                     scroll_at_edge(ui);
                 }
-                let mut section = |app: &mut App, ui: &mut Ui, group| {
-                    if let Some(path) = rows(app, ui, colors, &mut target, group, &mut menu_shown) {
-                        tag = Some(path);
-                    }
-                };
-                section(app, ui, Part::Tasks);
-                if app.expanded_tags.contains(task_tags::ROOT) {
+                tag =
+                    rows(app, ui, colors, &mut target, Part::Tasks, &mut menu_shown).or(tag.take());
+                if tasks_expanded(ui) {
                     list::task_scopes(app, ui);
                 }
-                section(app, ui, Part::Snippets);
-                if app.expanded_tags.contains(snippets::ROOT) {
-                    section(app, ui, Part::Languages);
+                list::separator(ui, colors, gap);
+                planner::sidebar(app, ui, colors);
+                if !app.planner.places.is_empty() {
+                    list::separator(ui, colors, gap);
                 }
-                if app
-                    .tag_rows
-                    .last()
-                    .is_some_and(|row| row.part == Part::Shared)
-                {
-                    list::separator(
+                if list::notes_start(app, ui, false, height >= 320.) {
+                    tag = rows(
+                        app,
                         ui,
                         colors,
-                        if ui.spacing().interact_size.y > 35. {
-                            20.
-                        } else {
-                            10.
-                        },
-                    );
+                        &mut target,
+                        Part::Snippets,
+                        &mut menu_shown,
+                    )
+                    .or(tag.take());
+                    if app.expanded_tags.contains(snippets::ROOT) {
+                        tag = rows(
+                            app,
+                            ui,
+                            colors,
+                            &mut target,
+                            Part::Languages,
+                            &mut menu_shown,
+                        )
+                        .or(tag.take());
+                    }
+                    list::note_filters(app, ui, false);
                 }
+
+                list::files_link(app, ui, false);
+                list::separator(ui, colors, gap);
+                if moving_tag || assigning {
+                    let (header, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), list::SECTION_HEIGHT),
+                        Sense::hover(),
+                    );
+                    if moving_tag && !sorting_tag {
+                        if ui.rect_contains_pointer(header) {
+                            target = Some(Target {
+                                row: None,
+                                rect: header,
+                                branch_bottom: None,
+                            });
+                        }
+                        ui.painter().rect_filled(header, 7, colors.rail_hover);
+                        ui.painter().text(
+                            header.center(),
+                            Align2::CENTER_CENTER,
+                            format!("{}  В корень", icon::ARROW_BEND_UP_LEFT),
+                            FontId::proportional(14.),
+                            colors.rail_title,
+                        );
+                    } else {
+                        ui.painter().text(
+                            header.left_center() + vec2(10., 0.),
+                            Align2::LEFT_CENTER,
+                            if sorting_tag {
+                                "ПОРЯДОК ТЕГОВ"
+                            } else {
+                                "ДОБАВИТЬ ТЕГ"
+                            },
+                            bold_font(11.5),
+                            colors.rail_muted,
+                        );
+                    }
+                } else {
+                    list::tags_header(app, ui, colors);
+                }
+
                 search::pinned(app, ui, colors);
-                section(app, ui, Part::Shared);
+                tag = rows(app, ui, colors, &mut target, Part::Shared, &mut menu_shown)
+                    .or(tag.take());
             });
     }
     if !menu_shown {
         app.tag_menu.take();
     }
     if let Some(query) = tag {
-        app.tag_clicked(ui.ctx(), query);
+        if query == "#tasks" && !app.edit_tags {
+            app.open_tasks();
+            app.tasks.set_scope(tasks::Scope::Active);
+        } else {
+            app.tag_clicked(ui.ctx(), query);
+        }
     }
     if let Some(source) = DragAndDrop::payload::<Drag>(ui.ctx()) {
         if !can_change(app) || !ui.input(|i| i.focused) {
@@ -263,6 +277,11 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
             _ => {}
         }
     }
+}
+
+fn tasks_expanded(ui: &Ui) -> bool {
+    ui.data(|data| data.get_temp(Id::new("tasks-open")))
+        .unwrap_or_else(|| ui.clip_rect().height() >= 400.)
 }
 
 pub(crate) struct TagRow {
@@ -359,7 +378,7 @@ fn languages_menu(ui: &mut Ui, c: Palette) -> bool {
     button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     controls::glyph(
         ui.painter(),
-        rect.left_center() + vec2(45., 0.),
+        rect.left_center() + vec2(54., 0.),
         if open {
             icon::CARET_DOWN
         } else {
@@ -370,9 +389,9 @@ fn languages_menu(ui: &mut Ui, c: Palette) -> bool {
     );
     list::line(
         ui.painter(),
-        Rect::from_min_max(rect.min + vec2(64., 0.), rect.max),
+        Rect::from_min_max(rect.min + vec2(70., 0.), rect.max),
         label,
-        FontId::proportional(14.),
+        FontId::proportional(13.),
         if hot { c.rail_title } else { c.rail_text },
     );
     open
@@ -436,11 +455,17 @@ fn rows(
             || rows
                 .get(position + 1)
                 .is_some_and(|next| next.depth > depth);
-        let expanded = app.expanded_tags.contains(&path);
+        let expanded = if group == Part::Tasks {
+            tasks_expanded(ui)
+        } else {
+            app.expanded_tags.contains(&path)
+        };
         hidden_under = (parent && !expanded).then_some(depth);
         let selected = match group {
             Part::Tasks => {
-                app.task_filter() && (!expanded || app.tasks.scope() == tasks::Scope::Active)
+                app.task_filter()
+                    && app.tasks.place().is_none()
+                    && (!expanded || app.tasks.scope() == tasks::Scope::Active)
             }
             Part::Shared => shared.as_ref() == Some(&path),
             Part::Snippets | Part::Languages => {
@@ -448,7 +473,8 @@ fn rows(
                     || group == Part::Snippets && language.is_some() && !expanded
             }
         };
-        let indent = depth.min(5) as f32 * 14.;
+        let inset = usize::from(matches!(group, Part::Snippets | Part::Languages));
+        let indent = (depth + inset).min(5) as f32 * 14.;
         let height = ui.spacing().interact_size.y;
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         if reveal.as_ref() == Some(&path) {
@@ -501,8 +527,12 @@ fn rows(
             } else {
                 icon::FOLDER_SIMPLE
             };
-            if arrow.clicked() && !app.expanded_tags.remove(&path) {
-                app.expanded_tags.insert(path.clone());
+            if arrow.clicked() {
+                if group == Part::Tasks {
+                    ui.data_mut(|d| d.insert_temp(Id::new("tasks-open"), !expanded));
+                } else if !app.expanded_tags.remove(&path) {
+                    app.expanded_tags.insert(path.clone());
+                }
             }
             arrow_response = Some(arrow);
         }
@@ -528,7 +558,7 @@ fn rows(
                 colors.rail_muted
             };
             ui.painter()
-                .layout_no_wrap(n.to_string(), FontId::proportional(13.5), color)
+                .layout_no_wrap(n.to_string(), FontId::proportional(12.), color)
         });
         let gutter = badge.as_ref().map_or(8., |text| text.size().x + 18.);
         let grip = Rect::from_center_size(
@@ -562,7 +592,9 @@ fn rows(
             );
         }
         if row.clicked() {
-            if root && !selected {
+            if group == Part::Tasks {
+                ui.data_mut(|d| d.insert_temp(Id::new("tasks-open"), true));
+            } else if root && !selected {
                 app.expanded_tags.insert(path);
             }
             tag = Some(format!("#{name}"));
@@ -617,7 +649,7 @@ fn rows(
                             ui.label("Счётчик показывает только просроченные задачи");
                         }
                         if !builtin {
-                            ui.label("Alt+щелчок — обзор тега. Ctrl+щелчок — фильтр в разделе");
+                            ui.label("Щелчок — обзор тега. Ctrl+щелчок — фильтр в разделе");
                         }
                     }
                 });
@@ -625,13 +657,13 @@ fn rows(
         }
         let p = ui.painter();
         list::rail_highlight(ui, id, area, selected, hovered || menu_here, colors);
-        let icon_color = if group == Part::Snippets {
+        let icon_color = if group == Part::Tasks {
             if Rgba::from(colors.rail).intensity() < 0.5 {
                 Color32::from_rgb(152, 189, 217)
             } else {
                 Color32::from_rgb(74, 109, 147)
             }
-        } else if group == Part::Tasks || selected {
+        } else if selected {
             colors.rail_accent
         } else if hovered {
             colors.rail_title
@@ -660,17 +692,24 @@ fn rows(
             );
         }
         // Reserve the same gutter on every level, including leaves.
-        let x = indent + 32.;
+        let x = indent + 26.;
         let mark = if group == Part::Tasks {
-            tag_icons::Mark::Glyph(icon::CHECK_SQUARE)
+            tag_icons::Mark::Glyph(icon::CHECK_CIRCLE)
         } else if group == Part::Snippets {
             tag_icons::Mark::Glyph(icon::CODE)
         } else {
             tag_icons::get(ui.ctx(), name).unwrap_or(tag_icons::Mark::Glyph(glyph))
         };
-        mark.paint(ui, area.left_center() + vec2(x, 0.), 18., icon_color);
-        let leaf = if root {
-            name.as_str()
+        mark.paint(
+            ui,
+            area.left_center() + vec2(x, 0.),
+            if group == Part::Tasks { 17. } else { 15.5 },
+            icon_color,
+        );
+        let leaf = if group == Part::Tasks {
+            "Задачи"
+        } else if group == Part::Snippets {
+            "Сниппеты"
         } else if builtin {
             let key = name.rsplit('/').next().unwrap_or(name);
             snippets::SYNTAXES
@@ -701,10 +740,10 @@ fn rows(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(name)
         };
-        let size = if area.width() < 184. || depth > 0 {
-            14.5
+        let size = if group == Part::Tasks && area.width() >= 169. {
+            14.
         } else {
-            16.
+            13.
         };
         let gutter = if pinned {
             area.right() - grip.left() + 2.
@@ -713,9 +752,9 @@ fn rows(
         };
         list::line(
             p,
-            Rect::from_min_max(area.min + vec2(x + 20., 0.), area.max - vec2(gutter, 0.)),
+            Rect::from_min_max(area.min + vec2(x + 16., 0.), area.max - vec2(gutter, 0.)),
             leaf,
-            if selected {
+            if selected || group == Part::Tasks {
                 bold_font(size)
             } else {
                 FontId::proportional(size)
@@ -729,8 +768,8 @@ fn rows(
             },
         );
         if let Some(badge) = badge {
-            let y = label_top(p, area.center().y, FontId::proportional(13.5));
-            let pos = pos2(area.right() - 13. - badge.size().x, y);
+            let y = label_top(p, area.center().y, FontId::proportional(12.));
+            let pos = pos2(area.right() - 8. - badge.size().x, y);
             p.galley(pos, badge, colors.rail_muted);
         }
     }
@@ -754,7 +793,9 @@ pub(super) fn scroll_at_edge(ui: &Ui) {
     }
     // Stop before the centre of a fully visible target: moving from the
     // footer back onto it must not scroll the next tag under the pointer.
-    let edge = 15_f32.min(view.height() / 3.);
+    let edge = 15_f32
+        .min(ui.spacing().interact_size.y * 0.45)
+        .min(view.height() / 3.);
     let speed = (edge - (pos.y - view.top())).max(0.) - (edge - (view.bottom() - pos.y)).max(0.);
     if speed != 0. {
         let dy = speed * 18. * ui.input(|i| i.stable_dt.min(0.03));

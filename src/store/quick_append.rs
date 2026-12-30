@@ -25,7 +25,29 @@ impl Store {
         id: Option<i64>,
         limit: usize,
     ) -> Result<Vec<(i64, String, i64)>> {
+        self.destinations(query, id, limit, false)
+    }
+
+    pub fn task_destinations(
+        &self,
+        query: &str,
+        id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, i64)>> {
+        self.destinations(query, id, limit, true)
+    }
+
+    fn destinations(
+        &self,
+        query: &str,
+        id: Option<i64>,
+        limit: usize,
+        only_notes: bool,
+    ) -> Result<Vec<(i64, String, i64)>> {
         let (mut sql, mut args) = notes("e.id,substr(c.body,1,200),e.created_at", query);
+        if only_notes {
+            sql.push_str(" AND stash_note(c.body,c.tags)");
+        }
         if let Some(id) = id {
             sql.push_str(" AND e.id=?");
             args.push(id.into());
@@ -44,7 +66,7 @@ impl Store {
                 .trim();
             let title = if first.is_empty() {
                 "Без названия".to_owned()
-            } else if tasks::primary(first, &[]) {
+            } else if tasks::contains_task(first) {
                 tasks::parse(0, first, &[])
                     .into_iter()
                     .next()
@@ -119,7 +141,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path())?;
         let id = store.insert(&note("# Дневник\nСписок #проект/июнь\n- [ ] Перезвонить"))?;
-        let task = store.insert(&note("- [ ] Купить хлеб"))?;
+        let task = store.insert(&Draft {
+            tags: vec!["tasks".into()],
+            ..note("- [ ] Купить хлеб")
+        })?;
         let snippet = store.insert(&note("print(1) #snippets/python"))?;
         let archived = store.insert(&note("Старый проект"))?;
         store.change_shelf(&[archived], ShelfAction::Archive, 1)?;

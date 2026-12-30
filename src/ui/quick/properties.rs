@@ -7,8 +7,12 @@ use stash::recurrence::Repeat;
 
 #[derive(Default)]
 pub(super) struct Properties {
+    pub(super) location: Option<Location>,
     // None follows the text. Some(None) explicitly removes a detected value.
     day: Option<Option<NaiveDate>>,
+    preset_day: Option<NaiveDate>,
+    deadline: Option<Option<NaiveDate>>,
+    slot: Option<tasks::Slot>,
     clock: Option<Option<NaiveTime>>,
     repeat: Option<Option<Repeat>>,
     priority: Option<u8>,
@@ -18,8 +22,21 @@ pub(super) struct Properties {
 }
 
 impl Properties {
+    pub(super) fn preset(&mut self, input: &tasks::TaskDraft) {
+        self.preset_day = input.due;
+        self.clock = input.time.map(Some);
+        self.deadline = input.deadline.map(Some);
+        self.repeat = input.repeat.map(Some);
+        self.priority = (input.priority != 4).then_some(input.priority);
+        self.slot = (input.slot != tasks::Slot::Inbox).then_some(input.slot);
+    }
+
     pub(super) fn changed(&self) -> bool {
-        self.day.is_some()
+        self.location.is_some()
+            || self.day.is_some()
+            || self.preset_day.is_some()
+            || self.slot.is_some()
+            || self.deadline.is_some()
             || self.clock.is_some()
             || self.repeat.is_some()
             || self.priority.is_some()
@@ -28,7 +45,9 @@ impl Properties {
 
     fn resolve(&self, mut draft: tasks::TaskDraft, now: NaiveDateTime) -> tasks::TaskDraft {
         draft.priority = self.priority.unwrap_or(draft.priority);
-        draft.due = self.day.unwrap_or(draft.due);
+        draft.due = self.day.unwrap_or(draft.due.or(self.preset_day));
+        draft.deadline = self.deadline.unwrap_or(draft.deadline);
+        draft.slot = self.slot.unwrap_or(draft.slot);
         draft.time = self.clock.unwrap_or(draft.time);
         draft.repeat = self.repeat.unwrap_or(draft.repeat);
         if let Some(rule) = draft.repeat {
@@ -38,6 +57,17 @@ impl Properties {
             };
         } else if draft.time.is_some() {
             draft.due.get_or_insert(now.date());
+        }
+        match (draft.due, draft.slot) {
+            (None, tasks::Slot::Inbox | tasks::Slot::Evening) if self.location.is_some() => {
+                draft.slot = tasks::Slot::Anytime;
+            }
+            (Some(_), tasks::Slot::Anytime | tasks::Slot::Someday)
+            | (None, tasks::Slot::Evening) => draft.slot = tasks::Slot::Inbox,
+            _ => {}
+        }
+        if let Some(done) = self.done {
+            draft.completed = done.then_some(now.date());
         }
         draft
     }
@@ -98,16 +128,14 @@ impl Properties {
             WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), done, &draft.title)
         });
         let c = palette(ui.ctx());
-        let color = if done || response.hovered() || response.has_focus() || draft.priority == 4 {
+        let color = if done || response.hovered() || response.has_focus() {
             c.accent
+        } else if draft.priority == 4 {
+            c.muted
         } else {
             priority_color(draft.priority, &c)
         };
-        let fill = if done {
-            color
-        } else {
-            theme::mix(c.panel, color, 7)
-        };
+        let fill = if done { color } else { Color32::TRANSPARENT };
         ui.painter()
             .circle(rect.center(), 10., fill, Stroke::new(1.6_f32, color));
         if done {
@@ -146,161 +174,250 @@ impl Properties {
         let today = now.date();
         let (draft, _) = self.preview(body, now);
         let c = palette(ui.ctx());
-        let ink = theme::mix(c.ink, c.muted, 55);
-        let mut date = draft.due.map_or_else(
-            || "Срок".to_owned(),
-            |day| {
-                let name = task_date::label(Some(day), today);
-                if name.chars().count() > 12 {
-                    day.format("%d.%m.%Y").to_string()
-                } else {
-                    name
-                }
-            },
-        );
-        if let Some(time) = draft.time {
-            date.push_str(&format!(", {}", time.format("%H:%M")));
-        }
-        let repeat = draft
-            .repeat
-            .map_or_else(|| "Повтор".to_owned(), Repeat::label);
-        let due_color = if draft.due.is_some() { c.accent } else { ink };
+        let ink = theme::mix(c.ink, c.muted, 46);
+        let when = match (draft.due, draft.slot) {
+            (Some(day), tasks::Slot::Evening) if day == today => "Этим вечером".into(),
+            (Some(day), _) => date_name(day, today),
+            (None, tasks::Slot::Anytime) => "В любое время".into(),
+            (None, tasks::Slot::Someday) => "Когда-нибудь".into(),
+            _ => "Входящие".into(),
+        };
+        let day = draft.due.unwrap_or(today);
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 7.;
-            ui.spacing_mut().button_padding = vec2(3., 3.);
-            let calendar = property(ui, icon::CALENDAR_BLANK, &date, due_color, due_color);
-            let day = draft.due.unwrap_or(today);
+            ui.spacing_mut().item_spacing.x = 6.;
+            ui.spacing_mut().button_padding = vec2(5., 3.);
+            let (symbol, color) = if draft.slot == tasks::Slot::Evening {
+                (icon::MOON, c.accent)
+            } else if draft.due == Some(today) {
+                (icon::SUN, c.gold)
+            } else {
+                (
+                    icon::CALENDAR_BLANK,
+                    if draft.due.is_some() { c.accent } else { ink },
+                )
+            };
+            let calendar = property(ui, symbol, &when, color).on_hover_text("Запланировать задачу");
             if calendar.clicked() {
                 self.month = Some(day);
             }
             changed |= popup(ui, &calendar, |ui| self.calendar(ui, &draft, today));
+            let clock = draft
+                .time
+                .map_or_else(|| "Напомнить".into(), |t| t.format("%H:%M").to_string());
+            let alarm = property(
+                ui,
+                icon::BELL,
+                &clock,
+                if draft.time.is_some() { c.accent } else { ink },
+            );
+            changed |= popup(ui, &alarm, |ui| self.clock_menu(ui, &draft));
             ui.separator();
-            let rule = property(ui, icon::REPEAT, &repeat, c.muted, ink);
-            changed |= popup(ui, &rule, |ui| {
-                if let Some(next) = menus::repetition(ui, draft.repeat, day) {
-                    if next.is_none() {
-                        self.day = Some(draft.due);
+            let end = draft.deadline.map_or_else(
+                || "Крайний срок".into(),
+                |day| {
+                    if day == today {
+                        "Сегодня".into()
+                    } else if today.succ_opt() == Some(day) {
+                        "До завтра".into()
+                    } else if day < today {
+                        format!("До {}", day.format("%d.%m.%Y"))
+                    } else {
+                        format!("До {}", date_name(day, today))
                     }
-                    self.repeat = Some(next);
+                },
+            );
+            let flag = property(
+                ui,
+                icon::FLAG,
+                &end,
+                if draft.deadline.is_some() {
+                    c.gold
+                } else {
+                    ink
+                },
+            )
+            .on_hover_text("Крайний срок");
+            if flag.clicked() {
+                self.month = Some(draft.deadline.unwrap_or(day));
+            }
+            changed |= popup(ui, &flag, |ui| {
+                ui.set_width(290.);
+                let mut end = draft.deadline;
+                let month = self.month.get_or_insert(today);
+                if task_date::picker(ui, &mut end, month, today) {
+                    self.deadline = Some(end);
+                    ui.memory_mut(|m| m.close_popup());
                     return true;
                 }
                 false
             });
-            ui.separator();
-            let flag = property(
-                ui,
-                icon::FLAG,
-                if draft.priority == 4 {
-                    "Приоритет"
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let priority = if draft.priority == 4 {
+                    tool(ui, icon::DOTS_THREE, "Приоритет", c.muted)
                 } else {
-                    menus::priority_name(draft.priority)
-                },
-                priority_color(draft.priority, &c),
-                ink,
-            );
-            changed |= popup(ui, &flag, |ui| {
-                if let Some(next) = menus::priority(ui, draft.priority) {
-                    self.priority = Some(next);
-                    return true;
-                }
-                false
+                    let color = priority_color(draft.priority, &c);
+                    property(ui, icon::FLAG, &format!("P{}", draft.priority), color)
+                        .on_hover_text(menus::priority_name(draft.priority))
+                };
+                changed |= popup(ui, &priority, |ui| {
+                    if let Some(next) = menus::priority(ui, draft.priority) {
+                        self.priority = Some(next);
+                        return true;
+                    }
+                    false
+                });
+                let rule = tool(
+                    ui,
+                    icon::REPEAT,
+                    &draft.repeat.map_or_else(|| "Повтор".into(), Repeat::label),
+                    if draft.repeat.is_some() {
+                        c.accent
+                    } else {
+                        c.muted
+                    },
+                );
+                changed |= popup(ui, &rule, |ui| {
+                    if let Some(next) = menus::repetition(ui, draft.repeat, day) {
+                        if next.is_none() {
+                            self.day = Some(draft.due);
+                        }
+                        self.repeat = Some(next);
+                        return true;
+                    }
+                    false
+                });
             });
         });
         changed
     }
 
     fn calendar(&mut self, ui: &mut Ui, draft: &tasks::TaskDraft, today: NaiveDate) -> bool {
+        use tasks::Slot;
         ui.set_width(454.);
-        let mut changed = false;
-        let mut due = draft.due;
-        let height = ui.ctx().screen_rect().height() - 30.;
-        ScrollArea::vertical().max_height(height).show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(290.);
-                    let month = self.month.get_or_insert(today);
-                    if task_date::picker(ui, &mut due, month, today) {
-                        self.day = Some(due);
-                        match (due, draft.repeat) {
-                            (None, _) => {
-                                self.repeat = Some(None);
-                                self.clock = Some(None);
-                                ui.memory_mut(|m| m.close_popup());
-                            }
-                            (Some(day), Some(Repeat::Monthly(_))) => {
-                                self.repeat = Some(Some(Repeat::Monthly(day.day())))
-                            }
-                            (Some(day), Some(Repeat::Yearly(..))) => {
-                                self.repeat = Some(Some(Repeat::Yearly(day.month(), day.day())))
-                            }
-                            _ => {}
-                        }
-                        changed = true;
+        let mut chosen = None;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(290.);
+                let mut due = draft.due;
+                let month = self.month.get_or_insert(today);
+                if task_date::picker(ui, &mut due, month, today) {
+                    chosen = Some((due, Slot::Inbox));
+                }
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.;
+                for (label, slot) in [
+                    ("Входящие", Slot::Inbox),
+                    ("Этим вечером", Slot::Evening),
+                    ("В любое время", Slot::Anytime),
+                    ("Когда-нибудь", Slot::Someday),
+                ] {
+                    if self.location.is_some() && slot == Slot::Inbox {
+                        continue;
                     }
-                });
-                ui.separator();
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 8.;
-                    let mut timed = draft.time.is_some();
-                    let mut set = ui.checkbox(&mut timed, "Время").changed();
-                    let (mut hour, mut minute) = draft
-                        .time
-                        .map_or((9, 0), |time| (time.hour(), time.minute()));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().interact_size.x = 40.;
-                        for (number, max) in [(&mut hour, 23), (&mut minute, 59)] {
-                            if max == 59 {
-                                ui.label(":");
-                            }
-                            let edit = ui.add(
-                                DragValue::new(number)
-                                    .range(0..=max)
-                                    .custom_formatter(|n, _| format!("{:02}", n as u32)),
-                            );
-                            if edit.changed() || edit.clicked() {
-                                timed = true;
-                                set = true;
-                            }
-                        }
-                    });
-                    if set {
-                        self.clock =
-                            Some(timed.then(|| NaiveTime::from_hms_opt(hour, minute, 0).unwrap()));
-                        changed = true;
+                    if compact_button(ui, label).clicked() {
+                        chosen = Some(((slot == Slot::Evening).then_some(today), slot));
                     }
-                    for h in [9, 12, 15, 18] {
-                        if compact_button(ui, format!("{h:02}:00")).clicked() {
-                            self.clock = Some(NaiveTime::from_hms_opt(h, 0, 0));
-                            changed = true;
-                        }
-                    }
-                    if primary(ui, "Готово").clicked() {
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                });
+                }
             });
         });
-        changed
+        let Some((due, slot)) = chosen else {
+            return false;
+        };
+        self.day = Some(due);
+        self.slot = Some(slot);
+        match (due, draft.repeat) {
+            (None, _) => {
+                self.repeat = Some(None);
+                self.clock = Some(None);
+            }
+            (Some(day), Some(Repeat::Monthly(_))) => {
+                self.repeat = Some(Some(Repeat::Monthly(day.day())))
+            }
+            (Some(day), Some(Repeat::Yearly(..))) => {
+                self.repeat = Some(Some(Repeat::Yearly(day.month(), day.day())))
+            }
+            _ => {}
+        }
+        ui.memory_mut(|m| m.close_popup());
+        true
+    }
+
+    fn clock_menu(&mut self, ui: &mut Ui, draft: &tasks::TaskDraft) -> bool {
+        ui.set_width(182.);
+        ui.spacing_mut().item_spacing.y = 6.;
+        let (mut hour, mut minute) = draft.time.map_or((9, 0), |t| (t.hour(), t.minute()));
+        let mut set = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.x = 40.;
+            for (number, max) in [(&mut hour, 23), (&mut minute, 59)] {
+                if max == 59 {
+                    ui.label(":");
+                }
+                let edit = ui.add(
+                    DragValue::new(number)
+                        .range(0..=max)
+                        .custom_formatter(|n, _| format!("{:02}", n as u32)),
+                );
+                set |= edit.changed() || edit.clicked();
+            }
+            if compact_button(ui, "Готово").clicked() {
+                set = true;
+                ui.memory_mut(|m| m.close_popup());
+            }
+        });
+        if set {
+            self.clock = Some(NaiveTime::from_hms_opt(hour, minute, 0));
+        }
+        for h in [9, 12, 15, 18] {
+            if compact_button(ui, format!("{h:02}:00")).clicked() {
+                self.clock = Some(NaiveTime::from_hms_opt(h, 0, 0));
+                ui.memory_mut(|m| m.close_popup());
+                return true;
+            }
+        }
+        if compact_button(ui, "Без напоминания").clicked() {
+            self.clock = Some(None);
+            self.day = Some(draft.due);
+            ui.memory_mut(|m| m.close_popup());
+            return true;
+        }
+        set
     }
 }
 
-fn property(ui: &mut Ui, glyph: &str, name: &str, color: Color32, ink: Color32) -> Response {
-    let mut label = text::LayoutJob::default();
-    for (text, size, color, indent) in [(glyph, 17., color, 0.), (name, 14., ink, 6.)] {
-        label.append(
-            text,
-            indent,
-            TextFormat {
-                font_id: FontId::proportional(size),
-                color,
-                valign: Align::Center,
-                ..Default::default()
-            },
-        );
+fn date_name(day: NaiveDate, today: NaiveDate) -> String {
+    let date = task_date::label(Some(day), today);
+    if date.chars().count() > 11 {
+        day.format("%d.%m.%Y").to_string()
+    } else {
+        date
     }
-    ui.add(Button::new(label).frame(false))
-        .on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn property(ui: &mut Ui, glyph: &str, name: &str, ink: Color32) -> Response {
+    let font = FontId::proportional(13.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(name.to_owned(), font.clone(), ink);
+    let (rect, r) = ui.allocate_exact_size(vec2(galley.size().x + 32., 30.), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
+    let p = ui.painter();
+    if r.hovered() || r.has_focus() {
+        p.rect_filled(rect, 6, palette(ui.ctx()).hover);
+    }
+    controls::glyph(p, rect.left_center() + vec2(13., 0.), glyph, 16., ink);
+    p.galley(
+        pos2(
+            rect.left() + 27.,
+            controls::label_top(p, rect.center().y, font),
+        ),
+        galley,
+        ink,
+    );
+    r.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn popup(ui: &mut Ui, button: &Response, content: impl FnOnce(&mut Ui) -> bool) -> bool {
@@ -341,7 +458,7 @@ mod tests {
         };
         let preview = controls.preview(body, now());
         let saved = controls.prepare(body, now()).unwrap();
-        assert_eq!(saved, "- [x] Проверить #логи @due(2026-08-24T10:30) @repeat(mo,tu,we,th,fr) @p2  \r\nОписание\r\n- [x] Отправить @p3\r\n");
+        assert_eq!(saved, "- [x] Проверить #логи @due(2026-08-24T10:30) @repeat(mo,tu,we,th,fr) @p2 @done(2026-08-21)  \r\nОписание\r\n- [x] Отправить @p3\r\n");
         let task = &tasks::parse(0, &saved, &[])[0];
         assert_eq!(preview, (task.into(), true));
     }
@@ -434,13 +551,15 @@ mod tests {
             }
         };
         for name in [
-            "Срок",
+            "Входящие",
             "Завтра",
+            "Напомнить",
             "12:00",
-            "Готово",
-            "Повтор",
+            "Крайний срок",
+            "Сегодня",
+            icon::REPEAT,
             "Каждый день",
-            "Приоритет",
+            icon::DOTS_THREE,
             "Высокий приоритет",
             "Выполнить",
         ] {
@@ -449,6 +568,7 @@ mod tests {
         // As in the library, completing a repeating task advances its date.
         let after_tomorrow = Local::now().date_naive().succ_opt().unwrap().succ_opt();
         assert_eq!(controls.day, Some(after_tomorrow));
+        assert_eq!(controls.deadline, Some(Some(Local::now().date_naive())));
         assert!(controls.done.is_none());
         assert_eq!(controls.clock, Some(NaiveTime::from_hms_opt(12, 0, 0)));
         assert_eq!(controls.repeat, Some(Some(Repeat::Weekly(127))));

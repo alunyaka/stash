@@ -17,17 +17,20 @@ const MONTHS: [(&str, &str); 12] = [
     ("Декабрь", "декабря"),
 ];
 
+pub(super) fn calendar_day(date: NaiveDate) -> String {
+    format!("{} {}", date.day(), MONTHS[date.month0() as usize].1)
+}
+
 pub(super) fn label(due: Option<NaiveDate>, today: NaiveDate) -> String {
     let Some(date) = due else {
         return "Без срока".into();
     };
-    let month = MONTHS[date.month0() as usize].1;
     match (date - today).num_days() {
         -1 => "Вчера".into(),
         0 => "Сегодня".into(),
         1 => "Завтра".into(),
-        _ if date.year() == today.year() => format!("{} {month}", date.day()),
-        _ => format!("{} {month} {}", date.day(), date.year()),
+        _ if date.year() == today.year() => calendar_day(date),
+        _ => format!("{} {}", calendar_day(date), date.year()),
     }
 }
 

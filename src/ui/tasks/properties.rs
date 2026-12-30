@@ -7,6 +7,8 @@ use stash::recurrence::DAY_NAMES;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::ui) enum Field {
     Date,
+    Clock,
+    Deadline,
     Repeat,
     Priority,
 }
@@ -83,24 +85,32 @@ pub(in crate::ui) fn button(
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-pub(in crate::ui) fn show(
+pub(in crate::ui) fn show<const N: usize>(
     ui: &Ui,
     task: &Task,
-    buttons: [(Field, Response); 3],
+    buttons: [(Field, Response); N],
 ) -> Option<TaskDraft> {
     let ctx = ui.ctx();
     let id = id();
     let now = Local::now().naive_local();
     let today = now.date();
     let due = visible_due(task, today);
-    if let Some((_, button)) = buttons.iter().find(|(_, button)| button.clicked()) {
+    if let Some((field, button)) = buttons.iter().find(|(_, button)| button.clicked()) {
         let active = TaskView::properties_open(ctx)
             && ctx.data(|d| d.get_temp::<Menu>(id).is_some_and(|m| m.owner == button.id));
         if active {
             ctx.memory_mut(|m| m.close_popup());
             return None;
         }
+        let due = if *field == Field::Deadline {
+            task.deadline
+        } else {
+            due
+        };
         text_edit::TextEditState::default().store(ctx, id.with("clock"));
+        if *field == Field::Clock {
+            ctx.memory_mut(|m| m.request_focus(id.with("clock")));
+        }
         ctx.data_mut(|d| {
             d.insert_temp(
                 id,
@@ -125,7 +135,20 @@ pub(in crate::ui) fn show(
         return None;
     }
     let change = attached(ui, id, button, |ui| match field {
-        Field::Date => state.date(ui, task, today),
+        Field::Date | Field::Clock => state.date(ui, task, today),
+        Field::Deadline => {
+            ui.set_width(290.);
+            if task_date::picker(ui, &mut state.selected, &mut state.month, today) {
+                ui.memory_mut(|m| m.close_popup());
+                if state.selected != task.deadline {
+                    return Some(TaskDraft {
+                        deadline: state.selected,
+                        ..task.into()
+                    });
+                }
+            }
+            None
+        }
         Field::Repeat => {
             let rule = repetition(ui, task.repeat, due.unwrap_or(today))?;
             let mut draft = TaskDraft::from(task);
@@ -210,6 +233,38 @@ impl Menu {
                     || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
             });
         });
+        let mut slot = None;
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            for (value, label) in [
+                (Slot::Evening, "Этим вечером"),
+                (Slot::Inbox, "Входящие"),
+                (Slot::Anytime, "В любое время"),
+                (Slot::Someday, "Когда-нибудь"),
+            ] {
+                if ui
+                    .selectable_label(
+                        task.slot == value && (value == Slot::Evening || task.due.is_none()),
+                        label,
+                    )
+                    .clicked()
+                {
+                    slot = Some(value);
+                }
+            }
+        });
+        if let Some(value) = slot {
+            let mut draft = TaskDraft::from(task);
+            if value == Slot::Evening {
+                set_day(&mut draft, Some(today));
+            } else {
+                set_day(&mut draft, None);
+            }
+            draft.slot = value;
+            ui.memory_mut(|m| m.close_popup());
+            return (draft != task.into()).then_some(draft);
+        }
         if apply {
             let mut draft = TaskDraft::from(task);
             if self.selected != visible_due(task, today) || day_picked && self.selected.is_none() {
@@ -221,7 +276,9 @@ impl Menu {
             draft.time = if self.time.trim().is_empty() {
                 None
             } else if let Ok(time) = NaiveTime::parse_from_str(self.time.trim(), "%H:%M") {
-                draft.due.get_or_insert(today);
+                if draft.due.is_none() {
+                    set_day(&mut draft, Some(today));
+                }
                 Some(time)
             } else {
                 self.invalid_time = true;
@@ -239,6 +296,9 @@ impl Menu {
 }
 
 pub(super) fn set_day(draft: &mut TaskDraft, due: Option<NaiveDate>) {
+    if due.is_none() || draft.slot != Slot::Evening {
+        draft.slot = Slot::Inbox;
+    }
     draft.due = due;
     match (due, draft.repeat) {
         (None, _) => {
@@ -262,6 +322,9 @@ pub(super) fn set_repeat(
     now: NaiveDateTime,
 ) {
     draft.repeat = repeat;
+    if repeat.is_some() && draft.slot != Slot::Evening {
+        draft.slot = Slot::Inbox;
+    }
     draft.due = match repeat {
         Some(rule) => match start.filter(|day| *day > now.date()) {
             Some(start) => rule.on_or_after(start),

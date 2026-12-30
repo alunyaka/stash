@@ -239,7 +239,7 @@ fn capture_sources_are_explicit_filters_combined_with_words_types_tags_and_dates
     };
     let id = db.insert_captured(
         &Draft {
-            body: "Первая запись\n- [ ] Купить чай".into(),
+            body: "Первая запись\n- [ ] Купить чай @p2".into(),
             tags: vec!["работа/отчёт".into()],
             ..Default::default()
         },
@@ -382,7 +382,7 @@ fn paths_match_one_file_and_its_parent_without_scanning_siblings() -> Result<()>
 }
 
 #[test]
-fn task_filter_sees_embedded_tasks_and_the_parent_description_once() -> Result<()> {
+fn task_filter_finds_parent_description_without_duplicating_local_checklist() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut db = Store::open(dir.path())?;
     let id = db.insert(&Draft {
@@ -392,7 +392,11 @@ fn task_filter_sees_embedded_tasks_and_the_parent_description_once() -> Result<(
     })?;
     db.set_note_pin(id, None, true)?;
     assert_eq!(search(&db, "is:pinned")?.len(), 1);
-    assert_eq!(search(&db, "#tasks no:tags")?.len(), 2);
+    assert_eq!(search(&db, "#tasks no:tags")?.len(), 1);
+    assert_eq!(
+        search(&db, "#tasks Подзадача")?[0].target,
+        Target::Task(id, 2)
+    );
     assert_eq!(
         search(&db, "#tasks уведомление")?[0].target,
         Target::Task(id, 2)

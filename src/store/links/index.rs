@@ -24,6 +24,7 @@ struct Parsed {
     images: usize,
     mentions: Vec<Mention>,
     tasks: Vec<tasks::Task>,
+    embedded: Vec<i64>,
 }
 
 struct Node {
@@ -95,6 +96,10 @@ impl Parsed {
             let main = tasks::primary_marker(body, item.tags.lines().any(tasks::builtin));
             let note = (main.is_none() && !body.trim().is_empty()).then_some(Target::Note(id));
             if let Some(t) = note {
+                item.embedded = crate::store::embedded::blocks(body)
+                    .into_iter()
+                    .map(|(_, id)| id)
+                    .collect();
                 item.add(t, heading(body), context, preview(body.trim_start()));
                 if body.contains(['#', '-', '=']) {
                     let titles = crate::markup::outline(body)
@@ -319,7 +324,91 @@ impl LibraryIndex {
         // Re-evaluate name collisions, newly resolvable references, moved
         // slots, tombstones and manual edges against the entire active graph.
         links.connect(tx, entries.flat_map(|e| &e.mentions))?;
+        for (&id, entry) in &self.entries {
+            if let Some(Target::Task(_, marker)) = entry.nodes.first().map(|n| n.target) {
+                if let Some(t) = entry.tasks.first() {
+                    links.blocks.insert(
+                        id,
+                        TaskBlock {
+                            marker,
+                            done: t.done,
+                            date: t.due.or(t.deadline),
+                            time: t.time,
+                        },
+                    );
+                }
+            }
+            for &task in &entry.embedded {
+                let Some(Target::Task(_, marker)) = self
+                    .entries
+                    .get(&task)
+                    .and_then(|e| e.nodes.first())
+                    .map(|n| n.target)
+                else {
+                    continue;
+                };
+                let parents = links.task_parents.entry(task).or_default();
+                if parents.contains(&id) {
+                    continue;
+                }
+                parents.push(id);
+                let labels = links.inherited.entry(task).or_default();
+                for label in entry.tags.lines().filter(|s| !crate::tags::builtin(s)) {
+                    if !labels
+                        .iter()
+                        .any(|old| old.to_lowercase() == label.to_lowercase())
+                    {
+                        labels.push(label.to_owned());
+                    }
+                }
+                let source = Target::Note(id);
+                let dest = Target::Task(task, marker);
+                if !links
+                    .from
+                    .get(&source)
+                    .is_some_and(|targets| targets.contains(&dest))
+                {
+                    links.connect_pair(source, dest);
+                }
+            }
+        }
         Ok(links)
+    }
+
+    /// Select the agenda without removing checkboxes from the Markdown
+    /// parser. Raw checkboxes are still addressable by old wiki links.
+    pub fn checkboxes(&self, id: i64) -> &[tasks::Task] {
+        self.entries.get(&id).map_or(&[], |entry| &entry.tasks)
+    }
+
+    pub fn agenda(&self, links: &Links, tasks: &mut Vec<tasks::Task>, catalog: &mut Catalog) {
+        tasks.retain_mut(|task| {
+            let Some(entry) = self.entries.get(&task.entry_id) else {
+                return false;
+            };
+            let primary = entry
+                .nodes
+                .first()
+                .is_some_and(|n| n.target == Target::Task(task.entry_id, task.marker));
+            if primary {
+                catalog.count = catalog.count.saturating_sub(1);
+                catalog.starred = catalog.starred.saturating_sub(usize::from(entry.starred));
+                catalog.untagged = catalog
+                    .untagged
+                    .saturating_sub(usize::from(entry.tags.lines().all(crate::tags::builtin)));
+                for label in links.inherited_tags(task.entry_id) {
+                    if !task
+                        .inherited_tags
+                        .iter()
+                        .chain(&task.tags)
+                        .any(|old| old.to_lowercase() == label.to_lowercase())
+                    {
+                        task.inherited_tags.push(label.to_owned());
+                    }
+                }
+            }
+            crate::store::embedded::scheduled(task, primary)
+        });
     }
 
     fn catalog(&self, db: &Connection) -> Result<Catalog> {

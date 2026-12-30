@@ -1,14 +1,22 @@
-//! Task view and editor. Each item refers to a checkbox in a saved note.
+//! Planner index and task editing helpers.
 use super::*;
 use crate::{
     app::parse_tags,
-    store::tasks::{Task, TaskDraft},
+    store::tasks::{Slot, Task, TaskDraft},
 };
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
-use stash::{recurrence::Repeat, store::links::Target};
+use stash::{
+    recurrence::Repeat,
+    store::{
+        links::Target,
+        planner::{Location, Planner},
+    },
+};
 use std::{cell::RefCell, cmp::Reverse};
 use theme::mix;
 
+mod board;
+pub(super) use board::board;
 pub(super) mod properties;
 
 pub(super) fn priority_color(priority: u8, c: &Palette) -> Color32 {
@@ -27,24 +35,43 @@ pub(super) fn priority_color(priority: u8, c: &Palette) -> Color32 {
 pub(super) enum Scope {
     #[default]
     Active,
+    Inbox,
     Today,
-    Backlog,
     Upcoming,
+    Backlog,
+    Someday,
     Done,
+    Place(i64),
 }
 
 impl Scope {
+    fn index(self) -> usize {
+        match self {
+            Self::Active | Self::Place(_) => 0,
+            Self::Inbox => 1,
+            Self::Today => 2,
+            Self::Upcoming => 3,
+            Self::Backlog => 4,
+            Self::Someday => 5,
+            Self::Done => 6,
+        }
+    }
+
     fn bucket(task: &Task, today: NaiveDate) -> Self {
-        match task.due {
+        match plan_date(task, today) {
             _ if task.done => Self::Done,
-            None => Self::Backlog,
             Some(due) if due <= today => Self::Today,
             Some(_) => Self::Upcoming,
+            None => match task.slot {
+                Slot::Anytime => Self::Backlog,
+                Slot::Someday => Self::Someday,
+                _ => Self::Inbox,
+            },
         }
     }
 
     fn includes(self, task: &Task, today: NaiveDate) -> bool {
-        if self == Self::Active {
+        if matches!(self, Self::Active | Self::Place(_)) {
             !task.done
         } else {
             self == Self::bucket(task, today)
@@ -52,7 +79,7 @@ impl Scope {
     }
 }
 
-fn matches_tag(task: &Task, key: &str, exact: bool) -> bool {
+pub(super) fn matches_tag(task: &Task, key: &str, exact: bool) -> bool {
     task.tags.iter().chain(&task.inherited_tags).any(|name| {
         let name = name.to_lowercase();
         name == key || !exact && name.strip_prefix(key).is_some_and(|r| r.starts_with('/'))
@@ -64,7 +91,7 @@ struct SidebarCounts {
     date: Option<NaiveDate>,
     tag: String,
     exact: bool,
-    by_scope: [usize; 5],
+    by_scope: [usize; SCOPES.len()],
 }
 
 // Rebuild at most once per local date and task snapshot. Only today's
@@ -84,12 +111,12 @@ impl Deadlines {
             self.earlier = 0;
             self.times.clear();
             for task in items.iter().filter(|task| !task.done) {
-                let Some(due) = visible_due(task, today) else {
+                let Some(due) = task.deadline.or_else(|| visible_due(task, today)) else {
                     continue;
                 };
                 if due < today {
                     self.earlier += 1;
-                } else if due == today {
+                } else if due == today && task.deadline.is_none() {
                     self.times.extend(task.time);
                 }
             }
@@ -107,40 +134,59 @@ impl Deadlines {
     }
 }
 
-const ROW_HEIGHT: f32 = 81.;
-
 // Only the master task snapshot, a filter change, or midnight invalidates
 // the order. Hover and scrolling should do no parsing or sorting.
 struct Results {
     date: NaiveDate,
     scope: Scope,
+    show_completed: bool,
     priority: u8,
     tag: String,
     exact_tag: bool,
     query: String,
     indices: Vec<usize>,
-    groups: Vec<(&'static str, std::ops::Range<usize>)>,
+    groups: Vec<(Section, std::ops::Range<usize>)>,
 }
 
 #[derive(Default)]
 pub struct TaskView {
-    results: Option<Results>,
+    results: Option<std::sync::Arc<Results>>,
+    expanded_index: Option<usize>,
     items: Vec<Task>,
     open: usize,
     sidebar: RefCell<SidebarCounts>,
     deadlines: Deadlines,
     scope: Scope,
+    show_completed: bool,
     query: String,
     pub(crate) tag: String,
     pub(crate) exact_tag: bool,
     priority: u8,
     form: Option<Form>,
+    detail: Option<board::Detail>,
+    input: Option<board::Inline>,
+    composer: Option<board::Composer>,
+    heading: Option<board::Heading>,
     reset_scroll: bool,
     reveal: Option<i64>,
     target: Option<(i64, usize)>,
 }
 
 impl TaskView {
+    pub(crate) fn replace_in(&mut self, mut items: Vec<Task>, planner: &Planner) {
+        // Filing an undated inbox item in a project takes it out of the
+        // Inbox. Removing the placement restores the original slot.
+        for item in &mut items {
+            if item.slot == Slot::Inbox
+                && item.due.is_none()
+                && planner.location(item.entry_id).is_some()
+            {
+                item.slot = Slot::Anytime;
+            }
+        }
+        self.replace(items);
+    }
+
     pub(crate) fn replace(&mut self, mut items: Vec<Task>) {
         // The store already supplies this order. Keep it even for a merged
         // snapshot so entry lookups and Markdown marker searches can bisect.
@@ -149,6 +195,7 @@ impl TaskView {
         *self.sidebar.get_mut() = SidebarCounts::default();
         self.deadlines.date = None;
         self.items = items;
+        self.detail = None;
         self.results = None;
     }
 
@@ -184,17 +231,16 @@ impl TaskView {
         &rest[..rest.partition_point(|t| t.entry_id == id)]
     }
 
+    pub(super) fn items(&self) -> &[Task] {
+        &self.items
+    }
+
     pub(crate) fn first_for_entry(&self, id: i64) -> Option<&Task> {
         self.entry_tasks(id).first()
     }
 
     pub(crate) fn current_target(&self) -> Option<Target> {
         self.target.map(|(id, marker)| Target::Task(id, marker))
-    }
-
-    fn selected(&self) -> Option<&Task> {
-        let (id, marker) = self.target?;
-        self.entry_tasks(id).iter().find(|t| t.marker == marker)
     }
 
     pub(crate) fn for_entry(&self, id: i64) -> Vec<&Task> {
@@ -224,12 +270,48 @@ impl TaskView {
 
     // Sidebar navigation resets local filters while keeping the shared tag.
     // Tabs inside the task list refine the existing search.
+    pub(crate) fn today(&mut self) {
+        self.tag.clear();
+        self.set_scope(Scope::Today);
+    }
+
+    pub(crate) fn show_place(&mut self, id: i64) {
+        self.tag.clear();
+        self.set_scope(Scope::Place(id));
+    }
+
+    pub(crate) fn restore_place(&mut self, place: i64, id: i64, marker: usize) {
+        if let Some(done) = self
+            .entry_tasks(id)
+            .iter()
+            .find(|task| task.marker == marker)
+            .map(|t| t.done)
+        {
+            self.show_place(place);
+            self.show_completed = done;
+            self.reveal = Some(id);
+            self.target = Some((id, marker));
+        }
+    }
+
+    pub(crate) fn place(&self) -> Option<i64> {
+        if let Scope::Place(id) = self.scope {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn set_scope(&mut self, scope: Scope) {
+        self.detail = None;
+        self.composer = None;
+        self.heading = None;
         self.target = None;
         self.results = None;
         self.reveal = None;
         self.exact_tag = false;
         self.scope = scope;
+        self.show_completed = false;
         self.priority = 0;
         self.query.clear();
         self.reset_scroll = true;
@@ -254,21 +336,17 @@ impl TaskView {
                     continue;
                 }
                 let bucket = Scope::bucket(task, today);
-                counts.by_scope[bucket as usize] += 1;
-                counts.by_scope[Scope::Active as usize] += usize::from(!task.done);
+                counts.by_scope[bucket.index()] += 1;
+                counts.by_scope[Scope::Active.index()] += usize::from(!task.done);
             }
         }
-        counts.by_scope[scope as usize]
+        counts.by_scope[scope.index()]
     }
 
     pub(crate) fn show_target(&mut self, id: i64, marker: usize) {
         self.reset_filters();
-        if self
-            .entry_tasks(id)
-            .iter()
-            .any(|t| t.marker == marker && t.done)
-        {
-            self.scope = Scope::Done;
+        if let Some(task) = self.entry_tasks(id).iter().find(|t| t.marker == marker) {
+            self.scope = Scope::bucket(task, Local::now().date_naive());
         }
         self.reveal = Some(id);
         self.target = Some((id, marker));
@@ -293,7 +371,7 @@ impl TaskView {
         self.form.is_some()
     }
 
-    pub(crate) fn new_task(&mut self, ctx: &Context) {
+    pub(crate) fn new_draft(&self) -> TaskDraft {
         let mut draft = TaskDraft::default();
         let today = Local::now().date_naive();
         if self.scope == Scope::Today {
@@ -307,13 +385,24 @@ impl TaskView {
         if !self.tag.is_empty() {
             draft.tags.push(self.tag.clone());
         }
-        self.form = Some(Form::new(ctx, None, draft));
+        draft.slot = match self.scope {
+            Scope::Backlog | Scope::Place(_) => Slot::Anytime,
+            Scope::Someday => Slot::Someday,
+            _ => Slot::Inbox,
+        };
+        draft
     }
 
-    fn prepare_results(&mut self, today: NaiveDate) -> bool {
+    #[cfg(test)]
+    pub(crate) fn new_task(&mut self, ctx: &Context) {
+        self.form = Some(Form::new(ctx, None, self.new_draft()));
+    }
+
+    fn prepare_results(&mut self, today: NaiveDate, planner: &Planner) -> bool {
         if self.results.as_ref().is_some_and(|r| {
             r.date == today
                 && r.scope == self.scope
+                && r.show_completed == self.show_completed
                 && r.tag == self.tag
                 && r.priority == self.priority
                 && r.exact_tag == self.exact_tag
@@ -321,51 +410,83 @@ impl TaskView {
         }) {
             return false;
         }
-        let indices = self.filtered(today);
+        let mut indices = self.filtered(today);
         let mut groups = Vec::new();
-        let mut start = 0;
-        for items in indices
-            .chunk_by(|a, b| section(&self.items[*a], today) == section(&self.items[*b], today))
-        {
-            let end = start + items.len();
-            groups.push((section(&self.items[items[0]], today), start..end));
-            start = end;
+        if let Some(place) = self.place() {
+            // Empty headings remain visible. Preserve the user-defined order.
+            let mut by_section = std::collections::HashMap::<_, Vec<_>>::new();
+            for index in indices.drain(..) {
+                if let Some(loc) = planner
+                    .location(self.items[index].entry_id)
+                    .filter(|p| p.place == place)
+                {
+                    by_section.entry(loc.section).or_default().push(index);
+                }
+            }
+            for id in std::iter::once(None).chain(
+                planner
+                    .sections
+                    .iter()
+                    .filter(|s| s.project == place)
+                    .map(|s| Some(s.id)),
+            ) {
+                let start = indices.len();
+                if let Some(members) = by_section.remove(&id) {
+                    indices.extend(members);
+                }
+                groups.push((Section::Heading(id), start..indices.len()));
+            }
+        } else {
+            let mut start = 0;
+            for items in indices
+                .chunk_by(|a, b| section(&self.items[*a], today) == section(&self.items[*b], today))
+            {
+                let end = start + items.len();
+                groups.push((section(&self.items[items[0]], today), start..end));
+                start = end;
+            }
         }
-        self.results = Some(Results {
+        self.results = Some(std::sync::Arc::new(Results {
             date: today,
             scope: self.scope,
+            show_completed: self.show_completed,
             priority: self.priority,
             tag: self.tag.clone(),
             exact_tag: self.exact_tag,
             query: self.query.clone(),
             indices,
             groups,
-        });
+        }));
         true
     }
 
-    fn select_result(&mut self, today: NaiveDate) -> Option<usize> {
-        let refresh = self.prepare_results(today);
+    fn select_result(&mut self, today: NaiveDate, planner: &Planner) -> Option<usize> {
+        let refresh = self.prepare_results(today, planner);
         let results = self.results.as_ref().unwrap();
         let reveal = self.reveal.take();
         let key = |i: &usize| (self.items[*i].entry_id, self.items[*i].marker);
-        if !refresh && reveal.is_none() && self.target.is_some() && !self.reset_scroll {
+        if self.reset_scroll
+            && !self.query.is_empty()
+            && reveal.is_none()
+            && results.indices.len() == 1
+        {
+            self.target = Some(key(&results.indices[0]));
+            self.expanded_index = Some(0);
             return None;
         }
-        let index = results
-            .indices
-            .iter()
-            .map(key)
-            .position(|pair| {
-                if let Some(id) = reveal {
-                    pair.0 == id && self.target.is_none_or(|v| v.0 != id || v == pair)
-                } else {
-                    Some(pair) == self.target
-                }
-            })
-            .unwrap_or(0);
-        self.target = results.indices.get(index).map(key);
-        reveal.map(|_| index)
+        if reveal.is_none() && (self.target.is_none() || !refresh && !self.reset_scroll) {
+            return None;
+        }
+        let index = results.indices.iter().map(key).position(|pair| {
+            if let Some(id) = reveal {
+                pair.0 == id && self.target.is_none_or(|v| v.0 != id || v == pair)
+            } else {
+                Some(pair) == self.target
+            }
+        });
+        self.expanded_index = index;
+        self.target = index.map(|i| key(&results.indices[i]));
+        reveal.and(index)
     }
 
     fn filtered(&self, today: NaiveDate) -> Vec<usize> {
@@ -376,7 +497,8 @@ impl TaskView {
             .iter()
             .enumerate()
             .filter(|(_, t)| {
-                if !self.scope.includes(t, today)
+                let completed_here = self.place().is_some() && self.show_completed && t.done;
+                if (!completed_here && !self.scope.includes(t, today))
                     || (self.priority != 0 && t.priority != self.priority)
                     || (!tag.is_empty() && !matches_tag(t, &tag, self.exact_tag))
                 {
@@ -400,10 +522,11 @@ impl TaskView {
             })
             .map(|(i, _)| i)
             .collect();
-        indices.sort_by_key(|i| {
+        indices.sort_by_cached_key(|i| {
             let t = &self.items[*i];
             (
-                visible_due(t, today).unwrap_or(NaiveDate::MAX),
+                section(t, today),
+                plan_date(t, today),
                 t.priority,
                 t.time.is_none(),
                 t.time,
@@ -425,16 +548,43 @@ pub(super) fn visible_due(task: &Task, today: NaiveDate) -> Option<NaiveDate> {
     )
 }
 
-fn section(t: &Task, today: NaiveDate) -> &'static str {
-    if t.done {
-        return "Завершённые";
-    }
-    match visible_due(t, today).map(|d| (d - today).num_days()) {
-        Some(n) if n < 0 => "Просрочено",
-        Some(0) => "Сегодня",
-        Some(1) => "Завтра",
-        Some(_) => "Позже",
-        None => "Без срока",
+// A deadline can bring a task forward, but never pushes a planned day back.
+fn plan_date(task: &Task, today: NaiveDate) -> Option<NaiveDate> {
+    visible_due(task, today)
+        .into_iter()
+        .chain(task.deadline)
+        .min()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    Heading(Option<i64>),
+    Late,
+    Today,
+    Evening,
+    Future(NaiveDate),
+    Inbox,
+    Anytime,
+    Someday,
+    Journal(Reverse<Option<NaiveDate>>),
+}
+
+fn section(t: &Task, today: NaiveDate) -> Section {
+    match Scope::bucket(t, today) {
+        Scope::Done => Section::Journal(Reverse(t.completed)),
+        Scope::Today
+            if t.deadline
+                .or_else(|| visible_due(t, today))
+                .is_some_and(|d| d < today) =>
+        {
+            Section::Late
+        }
+        Scope::Today if t.slot == Slot::Evening => Section::Evening,
+        Scope::Today => Section::Today,
+        Scope::Upcoming => Section::Future(plan_date(t, today).unwrap()),
+        Scope::Backlog => Section::Anytime,
+        Scope::Someday => Section::Someday,
+        _ => Section::Inbox,
     }
 }
 
@@ -446,226 +596,15 @@ fn when(due: Option<NaiveDate>, time: Option<NaiveTime>, today: NaiveDate) -> St
     label
 }
 
-enum Action {
-    Select(usize),
-    Toggle(usize),
-    Edit(usize),
-    Open(i64),
-}
-
-fn row(
-    ui: &mut Ui,
-    index: usize,
-    t: &Task,
-    today: NaiveDate,
-    c: Palette,
-    selected: bool,
-) -> Option<Action> {
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
-    if !ui.is_rect_visible(area) {
-        return None;
-    }
-    let area = area.shrink2(vec2(10., 0.));
-    let id = Id::new(("task", t.entry_id, t.marker));
-    let body = ui
-        .interact(area, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    let center = area.left_top() + vec2(20., 24.);
-    let circle = ui
-        .interact(
-            Rect::from_center_size(center, Vec2::splat(33.)),
-            id.with("done"),
-            Sense::click(),
-        )
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if t.done {
-            "Вернуть в работу"
-        } else if t.repeat.is_some() {
-            "Выполнить и перенести на следующую дату"
-        } else {
-            "Выполнить"
-        });
-    circle.widget_info(|| {
-        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), t.done, &t.title)
-    });
-    let p = ui.painter();
-    let hot = ui.rect_contains_pointer(area);
-    if hot || body.has_focus() || selected {
-        p.rect_filled(
-            area.shrink2(vec2(0., 2.)),
-            9,
-            if selected { c.selected } else { c.hover },
-        );
-    }
-    let ink = if t.done {
-        c.muted
-    } else {
-        priority_color(t.priority, &c)
-    };
-    let fill = if t.done {
-        c.muted
-    } else {
-        mix(
-            c.panel,
-            ink,
-            if circle.hovered() {
-                20
-            } else if t.priority < 4 {
-                7
-            } else {
-                0
-            },
-        )
-    };
-    p.circle(center, 9.5, fill, Stroke::new(1.6_f32, ink));
-    if t.done || circle.hovered() {
-        p.text(
-            center,
-            Align2::CENTER_CENTER,
-            icon::CHECK,
-            FontId::proportional(14.),
-            if t.done { c.panel } else { ink },
-        );
-    }
-    let left = area.left() + 41.;
-    let right = area.right() - 10.;
-    if selected {
-        p.rect_filled(
-            Rect::from_min_size(
-                area.left_top() + vec2(0., 10.),
-                vec2(3., area.height() - 20.),
-            ),
-            2,
-            c.accent,
-        );
-    }
-    let heading = Rect::from_min_max(pos2(left, center.y - 11.), pos2(right, center.y + 11.));
-    let title = if t.title.is_empty() {
-        "Без названия"
-    } else {
-        &t.title
-    };
-    links::task_title(
-        ui,
-        heading,
-        title,
-        Target::Task(t.entry_id, t.marker),
-        t.done,
-        c,
-    );
-    let y = area.top() + 53.;
-    let day = visible_due(t, today);
-    let mut x = left;
-    if day.is_some() {
-        let color = if !t.done && day < Some(today) {
-            c.red
-        } else if !t.done && day == Some(today) {
-            c.accent
-        } else {
-            c.muted
-        };
-        let repeat = if t.repeat.is_some() { icon::REPEAT } else { "" };
-        let label = format!(
-            "{} {} {repeat}",
-            icon::CALENDAR_BLANK,
-            when(day, t.time, today)
-        );
-        let date = Rect::from_min_max(pos2(left, y - 11.), pos2(right, y + 11.));
-        let font = FontId::proportional(13.);
-        x += p
-            .layout_no_wrap(label.clone(), font.clone(), color)
-            .size()
-            .x
-            + 8.;
-        list::line(p, date, &label, font, color);
-    }
-    let source_area = Rect::from_min_max(pos2(x.min(right), y - 12.), pos2(right, y + 12.));
-    let source = ui
-        .interact(source_area, id.with("note"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!("Показать в общей ленте · {}", t.note));
-    if source_area.width() > 20. {
-        list::line(
-            p,
-            source_area,
-            &format!("{}  {}", icon::NOTE, t.note),
-            FontId::proportional(12.5),
-            if source.hovered() { c.accent } else { c.muted },
-        );
-    }
-    if !selected {
-        p.hline(left..=right, area.bottom(), Stroke::new(1_f32, c.line));
-    }
-    if circle.clicked() {
-        Some(Action::Toggle(index))
-    } else if source.clicked() {
-        Some(Action::Open(t.entry_id))
-    } else if body.double_clicked() {
-        Some(Action::Edit(index))
-    } else if body.clicked() {
-        Some(Action::Select(index))
-    } else {
-        None
-    }
-}
-
-pub(super) const SCOPES: [(Scope, &str); 5] = [
+pub(super) const SCOPES: [(Scope, &str); 7] = [
     (Scope::Active, "Задачи"),
+    (Scope::Inbox, "Входящие"),
     (Scope::Today, "Сегодня"),
     (Scope::Upcoming, "Предстоящие"),
-    (Scope::Backlog, "Без срока"),
-    (Scope::Done, "Выполненные"),
+    (Scope::Backlog, "В любое время"),
+    (Scope::Someday, "Когда-нибудь"),
+    (Scope::Done, "Журнал"),
 ];
-
-fn filters(view: &mut TaskView, ui: &mut Ui, c: Palette) {
-    let title = SCOPES.iter().find(|(s, _)| *s == view.scope).unwrap().1;
-    if list::results_header(ui, title, "Новая задача · Ctrl+N", |ui| {
-        for (scope, title) in SCOPES {
-            if ui.selectable_label(scope == view.scope, title).clicked() {
-                view.scope = scope;
-                view.reset_scroll = true;
-            }
-        }
-        ui.separator();
-        for (n, title) in [
-            "Все приоритеты",
-            "P1 · Срочный",
-            "P2 · Высокий",
-            "P3 · Средний",
-            "P4 · Обычный",
-        ]
-        .iter()
-        .enumerate()
-        {
-            if ui
-                .selectable_value(&mut view.priority, n as u8, *title)
-                .changed()
-            {
-                view.reset_scroll = true;
-            }
-        }
-    }) {
-        view.new_task(ui.ctx());
-    }
-    ui.add_space(7.);
-    search(view, ui, ui.available_width(), c);
-    if !view.tag.is_empty() || view.priority != 0 {
-        ui.horizontal_wrapped(|ui| {
-            if view.priority != 0
-                && compact_button(ui, format!("P{}  {}", view.priority, icon::X)).clicked()
-            {
-                view.priority = 0;
-                view.reset_scroll = true;
-            }
-            if !view.tag.is_empty()
-                && compact_button(ui, format!("#{}  {}", view.tag, icon::X)).clicked()
-            {
-                view.tag.clear();
-                view.reset_scroll = true;
-            }
-        });
-    }
-}
 
 fn search(view: &mut TaskView, ui: &mut Ui, width: f32, c: Palette) {
     Frame::new()
@@ -713,236 +652,6 @@ pub(super) fn edit_task(app: &mut App, ctx: &Context, task: Task) {
     let draft = TaskDraft::from(&task);
     app.tasks.form = Some(Form::new(ctx, Some(task), draft));
     app.visit(target);
-}
-
-// The task index addresses individual checkboxes. Only the selected source
-// needs a full entry body, even for a project with thousands of tasks.
-pub(super) fn results(app: &mut App, ctx: &Context) {
-    let c = palette(ctx);
-    let today = Local::now().date_naive();
-    let width = list::results_width(app, ctx);
-    let mut action = None;
-    let editing = app.editing();
-    let locked = app.lock_editor_navigation() || app.edit_tags;
-    let view = &mut app.tasks;
-    SidePanel::left("results")
-        .exact_width(width)
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(Frame::new().fill(c.list))
-        .show(ctx, |ui| {
-            if locked {
-                ui.disable();
-            }
-            Frame::new()
-                .inner_margin(Margin {
-                    left: 20,
-                    right: 20,
-                    top: 15,
-                    bottom: 6,
-                })
-                .show(ui, |ui| filters(view, ui, c));
-            let reveal = if editing {
-                view.prepare_results(today);
-                None
-            } else {
-                view.select_result(today)
-            };
-            if view.results.as_ref().unwrap().indices.is_empty() {
-                ui.add_space(20.);
-                ui.vertical_centered(|ui| {
-                    ui.label(small(if view.items.is_empty() {
-                        "Пока нет задач"
-                    } else if view.scope == Scope::Active && view.open_count() == 0 {
-                        "Все задачи выполнены"
-                    } else {
-                        "Нет подходящих задач"
-                    }));
-                    if view.open_count() > 0 && compact_button(ui, "Показать активные").clicked()
-                    {
-                        view.reset_filters();
-                    }
-                });
-            }
-            let mut list = ScrollArea::vertical()
-                .id_salt("task-list")
-                .auto_shrink([false, false]);
-            if std::mem::take(&mut view.reset_scroll) {
-                list = list.vertical_scroll_offset(0.);
-            }
-            list.show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.;
-                let results = view.results.as_ref().unwrap();
-                for (label, range) in &results.groups {
-                    let label = *label;
-                    let group = &results.indices[range.clone()];
-                    if view.scope == Scope::Active
-                        || view.scope == Scope::Today
-                        || view.scope == Scope::Upcoming
-                    {
-                        ui.add_space(13.);
-                        ui.horizontal(|ui| {
-                            ui.add_space(18.);
-                            ui.label(bold(label, 14.).color(if label == "Просрочено" {
-                                c.red
-                            } else {
-                                c.muted
-                            }));
-                            ui.label(small(group.len().to_string()).color(c.muted));
-                        });
-                        ui.add_space(4.);
-                    }
-                    let start = ui.cursor().min;
-                    if let Some(index) = reveal.filter(|n| range.contains(n)) {
-                        let at = start + vec2(0., (index - range.start) as f32 * ROW_HEIGHT);
-                        ui.scroll_to_rect_animation(
-                            Rect::from_min_size(at, vec2(1., ROW_HEIGHT)),
-                            Some(Align::Center),
-                            style::ScrollAnimation::none(),
-                        );
-                    }
-                    let top = ui.clip_rect().top() - start.y;
-                    let bottom = ui.clip_rect().bottom() - start.y;
-                    let first = ((top / ROW_HEIGHT).floor() as usize).min(group.len());
-                    let last = ((bottom / ROW_HEIGHT).ceil() as usize)
-                        .min(group.len())
-                        .max(first);
-                    ui.add_space(first as f32 * ROW_HEIGHT);
-                    for &i in &group[first..last] {
-                        let t = &view.items[i];
-                        let selected = view.target == Some((t.entry_id, t.marker));
-                        if let Some(a) = row(ui, i, t, today, c, selected) {
-                            action = Some(a);
-                        }
-                    }
-                    ui.add_space((group.len() - last) as f32 * ROW_HEIGHT);
-                }
-            });
-            list::divider(ui, 1, c);
-        });
-    if editing {
-        return;
-    }
-    match action {
-        Some(Action::Toggle(i)) => {
-            let task = view.items[i].clone();
-            app.toggle_task(&task);
-            ctx.request_repaint();
-        }
-        Some(Action::Select(i)) => {
-            let task = &view.items[i];
-            view.target = Some((task.entry_id, task.marker));
-            let target = Target::Task(task.entry_id, task.marker);
-            app.visit(target);
-        }
-        Some(Action::Edit(i)) => {
-            let task = view.items[i].clone();
-            edit_task(app, ctx, task);
-        }
-        Some(Action::Open(id)) => app.open_task_note(id),
-        None => {}
-    }
-    if app.page == Page::Tasks {
-        if let Some((id, _)) = app.tasks.target {
-            if app.rows.get(app.selected).is_none_or(|row| row.id != id)
-                && !app.select_feed_entry(id)
-            {
-                app.tasks.target = None;
-            }
-        }
-    }
-}
-
-pub(super) fn board(app: &mut App, ctx: &Context) {
-    let c = palette(ctx);
-    let Some(task) = app.tasks.selected().cloned() else {
-        CentralPanel::default()
-            .frame(Frame::new().fill(c.panel))
-            .show(ctx, |ui| {
-                ui.add_space(ui.available_height() * 0.34);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(icon::LIST_CHECKS).size(42.).color(c.muted));
-                    ui.label(bold("Задачи", 21.));
-                    ui.label(small("Начните строку с «- [ ] » или добавьте задачу."));
-                    if compact_button(ui, "Добавить задачу").clicked() {
-                        app.tasks.new_task(ctx);
-                    }
-                });
-            });
-        return;
-    };
-    if app
-        .rows
-        .get(app.selected)
-        .and_then(|e| app.primary_task(e))
-        .is_some_and(|t| (t.entry_id, t.marker) == (task.entry_id, task.marker))
-    {
-        editor::detail(app, ctx);
-        return;
-    }
-    // Inline tasks retain the identity of their source note. They can be
-    // completed and scheduled here without creating a second library entry.
-    let target = Target::Task(task.entry_id, task.marker);
-    let margin = (ctx.available_rect().width() * 0.085).clamp(22., 76.) as i8;
-    CentralPanel::default()
-        .frame(
-            Frame::new()
-                .fill(c.panel)
-                .inner_margin(Margin::symmetric(margin, 20)),
-        )
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(small("Пункт списка").color(c.muted));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if tool(ui, icon::LINK, "Связать", c.muted).clicked() {
-                        links::show(ctx, target);
-                    }
-                    if tool(ui, icon::PENCIL_SIMPLE, "Изменить задачу", c.muted).clicked()
-                    {
-                        edit_task(app, ctx, task.clone());
-                    }
-                });
-            });
-            ScrollArea::vertical().id_salt(target).show(ui, |ui| {
-                ui.add_space(36.);
-                use editor::task_view::{heading, Action};
-                match heading(ui, &task, true) {
-                    Some(Action::Toggle) => app.toggle_task(&task),
-                    Some(Action::Edit) => edit_task(app, ctx, task.clone()),
-                    Some(Action::Update(draft)) => properties::save(app, ctx, &task, &draft),
-                    None => {}
-                }
-                if ui
-                    .add(
-                        Label::new(
-                            RichText::new(format!(
-                                "{}   {}   {}",
-                                icon::NOTE,
-                                task.note,
-                                icon::ARROW_UP_RIGHT
-                            ))
-                            .color(c.accent),
-                        )
-                        .wrap()
-                        .sense(Sense::click()),
-                    )
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Открыть исходную запись")
-                    .clicked()
-                {
-                    app.open_task_note(task.entry_id);
-                }
-                ui.add_space(14.);
-                ui.horizontal_wrapped(|ui| {
-                    for tag in task.tags.iter().chain(&task.inherited_tags) {
-                        if tag_chip(ui, &format!("#{tag}")).clicked() {
-                            app.tag_clicked(ctx, format!("#{tag}"));
-                        }
-                    }
-                });
-                links::related(ui, &app.links, target, 8);
-            });
-        });
 }
 
 struct Form {
@@ -1353,6 +1062,34 @@ mod tests {
     }
 
     #[test]
+    fn deadlines_do_not_replace_reminders_or_cause_early_overdue_counts() {
+        let today = NaiveDate::from_ymd_opt(2026, 1, 14).unwrap();
+        let mut view = TaskView::default();
+        view.replace(parse(
+            2,
+            concat!(
+                "- [ ] Запланировано @due(2026-01-14T10:00) @deadline(2026-01-16)\n",
+                "- [ ] Крайний срок @deadline(2026-01-13)\n",
+                "- [ ] Вечер @due(2026-01-14T19:00) @slot(evening)\n",
+                "- [ ] Разобрать\n",
+                "- [ ] Почитать @slot(someday)\n",
+                "- [ ] Согласовать @slot(anytime)\n"
+            ),
+            &[],
+        ));
+        assert_eq!(view.scope_count_on(Scope::Today, "", today), 3);
+        for scope in [Scope::Inbox, Scope::Backlog, Scope::Someday] {
+            assert_eq!(view.scope_count_on(scope, "", today), 1);
+        }
+        let noon = today.and_hms_opt(12, 0, 0).unwrap();
+        assert_eq!(view.deadlines.overdue(&view.items, noon).0, 1);
+        assert_eq!(view.next_time(None), today.and_hms_opt(10, 0, 0));
+        assert_eq!(view.next_time(Some(noon)), today.and_hms_opt(19, 0, 0));
+        view.set_scope(Scope::Today);
+        assert_eq!(view.filtered(today), [1, 0, 2]);
+    }
+
+    #[test]
     fn sidebar_cache_tracks_date_tag_exact_mode_and_replacement() {
         let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
         let tomorrow = today.succ_opt().unwrap();
@@ -1376,9 +1113,9 @@ mod tests {
         assert_eq!(view.scope_count_on(Scope::Active, "проект", tomorrow), 2);
         view.exact_tag = true;
         assert_eq!(view.scope_count_on(Scope::Active, "проект", tomorrow), 1);
-        assert_eq!(view.scope_count_on(Scope::Backlog, "проект", tomorrow), 1);
+        assert_eq!(view.scope_count_on(Scope::Inbox, "проект", tomorrow), 1);
         view.replace(parse(7, "- [x] План #Проект", &[]));
-        assert_eq!(view.scope_count_on(Scope::Backlog, "проект", tomorrow), 0);
+        assert_eq!(view.scope_count_on(Scope::Inbox, "проект", tomorrow), 0);
         assert_eq!(view.open_count(), 0);
     }
 
@@ -1411,8 +1148,8 @@ mod tests {
                  - [ ] Вчера #Работа @due({})\n\
                  - [ ] Позже #Работа @due({})\n\
                  - [x] Готово #Работа\n\
-                 - [ ] Разобрать #Работа/Планы\n\
-                 - [ ] Покупки #Дом\n",
+                 - [ ] Разобрать #Работа/Планы @slot(anytime)\n\
+                 - [ ] Покупки #Дом @slot(anytime)\n",
                 today.pred_opt().unwrap(),
                 today.succ_opt().unwrap(),
             ),
@@ -1452,6 +1189,7 @@ mod tests {
         let mut view = TaskView::default();
         let width = 222.;
         view.priority = 2;
+        view.query = "Утренняя".into();
         let out = ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 180.))),
@@ -1459,7 +1197,14 @@ mod tests {
             },
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    filters(&mut view, ui, palette(ctx));
+                    board::header(
+                        &mut view,
+                        ui,
+                        Local::now().date_naive(),
+                        palette(ctx),
+                        &Planner::default(),
+                        false,
+                    );
                 });
             },
         );

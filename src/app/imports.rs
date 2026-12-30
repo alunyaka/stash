@@ -119,6 +119,7 @@ impl ImportJob {
 }
 
 pub(super) enum Source {
+    TaskFiles,
     Article,
     Compose,
     Edit,
@@ -194,6 +195,33 @@ impl App {
         }
     }
 
+    pub(crate) fn import_task_files(&mut self, ctx: &Context, id: i64, files: Vec<Incoming>) {
+        if files.is_empty() || self.importing() || self.moving() {
+            return;
+        }
+        self.start_import(
+            ctx,
+            SaveTo::Append(id),
+            Source::TaskFiles,
+            Draft {
+                files,
+                ..Default::default()
+            },
+            self.source_prefs.files,
+        );
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn attach_task_files(&mut self, ctx: &Context, task_id: i64) {
+        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+            self.import_task_files(
+                ctx,
+                task_id,
+                paths.into_iter().map(Incoming::File).collect(),
+            );
+        }
+    }
+
     pub(super) fn import_draft(&mut self, ctx: &Context, body: String, destination: SaveTo) {
         let (source, draft) = match &mut self.edit {
             Some(edit) => (Source::Edit, &mut edit.draft),
@@ -231,6 +259,7 @@ impl App {
             Err((_, err)) if matches!(source, Source::Capture) => {
                 self.capture_result(Err(format!("Запись не сохранена. {err:#}")));
             }
+            Err((_, err)) if matches!(source, Source::TaskFiles) => self.error(err),
             Err((files, err)) => {
                 self.active_draft().files = files;
                 let label = if self.editing() {
@@ -264,6 +293,13 @@ impl App {
                 self.active_draft().files = job.files();
             }
             match source {
+                Source::TaskFiles => match result {
+                    Ok(_) => {
+                        self.changed();
+                        self.say("Вложения добавлены к задаче");
+                    }
+                    Err(err) => self.error(format!("Не удалось добавить вложения. {err:#}")),
+                },
                 Source::Article => match result {
                     Ok(id) => {
                         self.select_filter(Filter::All);

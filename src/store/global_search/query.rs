@@ -192,10 +192,16 @@ impl Query {
             && (!self.backlog || task.due.is_none())
             && (!self.overdue
                 || !task.done
-                    && current.is_some_and(|date| {
-                        date < now.date()
-                            || date == now.date() && task.time.is_some_and(|t| t < now.time())
-                    }))
+                    && task.deadline.map_or_else(
+                        || {
+                            current.is_some_and(|date| {
+                                date < now.date()
+                                    || date == now.date()
+                                        && task.time.is_some_and(|t| t < now.time())
+                            })
+                        },
+                        |deadline| deadline < now.date(),
+                    ))
     }
 
     pub fn matches_tags(&self, tags: &[String], task: bool) -> bool {

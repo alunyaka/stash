@@ -76,9 +76,11 @@ fn task_and_snippet_preserve_text_and_file() {
     s.key(Modifiers::NONE, Key::S);
     s.app.review.dialog.as_mut().unwrap().syntax = "rust";
     s.key(Modifiers::NONE, Key::Enter);
-    // Both items still need a user tag, their type alone does not count.
-    assert_eq!(s.app.rows.len(), 2);
-    assert_eq!(s.app.rows[s.app.selected].id, id);
+    // The standalone task moved out of the notebook. The snippet still
+    // needs a user tag because its type alone does not count.
+    assert_eq!(s.app.rows.len(), 1);
+    assert_ne!(s.app.rows[s.app.selected].id, id);
+    assert!(s.app.tasks.first_for_entry(id).is_some());
     let code = s
         .app
         .db
@@ -90,7 +92,7 @@ fn task_and_snippet_preserve_text_and_file() {
     assert_eq!(code.syntax.as_deref(), Some("rust"));
     assert_eq!(code.body, "fn main() {}");
     s.key(CTRL, Key::Z);
-    assert_eq!(s.app.rows.len(), 2);
+    assert_eq!(s.app.rows.len(), 1);
     assert!(s.app.rows.iter().all(|row| row.syntax.is_none()));
 }
 

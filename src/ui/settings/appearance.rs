@@ -177,17 +177,17 @@ fn counters(ui: &mut Ui, prefs: &mut SidebarCounters, c: Palette) {
             let hint = match prefs.tasks {
                 TaskCounter::Hidden => "Числа рядом с задачами и их разделами скрыты.",
                 TaskCounter::Overdue => {
-                    "Число просроченных задач у #tasks. Срок без времени истекает в конце дня."
+                    "Число просроченных задач в планировщике. Срок без времени истекает в конце дня."
                 }
                 TaskCounter::BySection => {
-                    "У #tasks видно число активных задач, у каждого раздела — число задач в нём."
+                    "У каждого раздела видно число задач в нём."
                 }
             };
             ui.label(small(hint).color(c.muted));
         });
     ui.add_space(8.);
     ui.columns(2, |columns| {
-        columns[0].checkbox(&mut prefs.entries, "Все записи и фильтры");
+        columns[0].checkbox(&mut prefs.entries, "Заметки и фильтры");
         columns[0].checkbox(&mut prefs.tags, "Теги");
         columns[0].checkbox(&mut prefs.snippets, "Сниппеты и языки");
         columns[1].checkbox(&mut prefs.files, "Файлы");

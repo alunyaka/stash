@@ -8,6 +8,7 @@ pub(super) const PREVIEW_BYTES: usize = 1024;
 pub(super) enum Projection {
     Full,
     Preview { first: Option<i64> },
+    Notebook { first: Option<i64> },
 }
 
 /// Keep quoted source values intact when detecting, completing or moving
@@ -75,6 +76,14 @@ pub(super) fn source(
     )
 }
 
+/// Filter before sorting and LIMIT. Keep standalone attachments accessible
+/// from their parent command even if the body is empty.
+pub(super) fn notebook_filter(sql: &mut String, filter: Filter) {
+    if !filter.hidden() {
+        sql.push_str(" AND (e.syntax IS NOT NULL OR c.body='' OR stash_note(c.body,c.tags))");
+    }
+}
+
 impl Entry {
     pub fn preview_body(&self) -> &str {
         &self.body[..self.body.floor_char_boundary(PREVIEW_BYTES)]
@@ -136,6 +145,26 @@ impl Store {
         Ok(tags)
     }
 
+    pub fn notebook_page(
+        &self,
+        query: &str,
+        filter: Filter,
+        limit: usize,
+        nested: bool,
+        first: Option<i64>,
+    ) -> Result<Vec<Entry>> {
+        let mut rows = Vec::new();
+        self.visit_page(
+            query,
+            filter,
+            limit,
+            nested,
+            Projection::Notebook { first },
+            |entry| rows.push(entry),
+        )?;
+        Ok(rows)
+    }
+
     pub fn list_page(
         &self,
         query: &str,
@@ -180,6 +209,29 @@ impl Store {
         id: i64,
         limit: usize,
     ) -> Result<Vec<i64>> {
+        self.previous_ids(query, filter, nested, id, limit, false)
+    }
+
+    pub fn previous_notes(
+        &self,
+        query: &str,
+        filter: Filter,
+        nested: bool,
+        id: i64,
+        limit: usize,
+    ) -> Result<Vec<i64>> {
+        self.previous_ids(query, filter, nested, id, limit, true)
+    }
+
+    fn previous_ids(
+        &self,
+        query: &str,
+        filter: Filter,
+        nested: bool,
+        id: i64,
+        limit: usize,
+        notes_only: bool,
+    ) -> Result<Vec<i64>> {
         let Ok((plain, sources)) = global_search::split_sources(query) else {
             return Ok(Vec::new());
         };
@@ -189,6 +241,9 @@ impl Store {
         let mut args = Vec::new();
         sources.append_sql(&mut sql, &mut args);
         append_search(&mut sql, &mut args, query, filter, nested);
+        if notes_only {
+            notebook_filter(&mut sql, filter);
+        }
         let scope = pin_scope(query).unwrap_or_default().to_lowercase();
         let rank = self.page_rank(query, filter, id)?;
         let mut result = Vec::new();

@@ -15,6 +15,8 @@ pub enum SaveTo {
     New,
     Edit(i64),
     Append(i64),
+    LinkedTask(i64),
+    PlacedTask(Option<i64>, planner::Location),
 }
 
 const CONFLICT: &str =
@@ -29,6 +31,7 @@ struct Plan {
     sources: Vec<merge::Source>,
     snippet_source: Option<(links::Target, Option<usize>)>,
     capture: Option<CaptureSource>,
+    article: bool,
     images: Vec<(usize, String)>,
     record_paths: bool,
     // Retaining the entire prefix avoids disturbing existing OCR, image widths,
@@ -109,6 +112,7 @@ impl Store {
             "Неверные или повторяющиеся идентификаторы иллюстраций"
         );
         let mut import = self.plan_import(SaveTo::New, draft)?;
+        import.plan.article = true;
         import.plan.capture = Some(source);
         import.plan.images = tokens.into_iter().enumerate().collect();
         Ok(import)
@@ -162,13 +166,14 @@ impl Store {
             sources: Vec::new(),
             snippet_source: None,
             capture: None,
+            article: false,
             images: draft.inline.clone(),
             record_paths: false,
             retain: false,
             budget: ENTRY_INDEX_LIMIT,
         };
         let id = match destination {
-            SaveTo::New => return Ok(plan),
+            SaveTo::New | SaveTo::LinkedTask(_) | SaveTo::PlacedTask(..) => return Ok(plan),
             SaveTo::Append(_) if draft.files.is_empty() => return Ok(plan),
             SaveTo::Edit(id) | SaveTo::Append(id) => id,
         };
@@ -453,7 +458,7 @@ impl Plan {
                 }
                 id
             }
-            SaveTo::New | SaveTo::Edit(_) => {
+            SaveTo::New | SaveTo::Edit(_) | SaveTo::LinkedTask(_) | SaveTo::PlacedTask(..) => {
                 let (tags, title) = prepared.context("Не удалось подготовить запись")?;
                 if let SaveTo::Edit(id) = self.destination {
                     self.validate(store, id, original)?;
@@ -534,6 +539,15 @@ impl Plan {
                 }
             }
         };
+        if self.article {
+            tx.execute("INSERT INTO saved_articles(entry_id) VALUES(?)", [id])?;
+        }
+        if let SaveTo::PlacedTask(_, loc) = self.destination {
+            planner::assign(&tx, id, loc)?;
+        }
+        if let SaveTo::LinkedTask(parent) | SaveTo::PlacedTask(Some(parent), _) = self.destination {
+            embedded::append(&tx, parent, id)?;
+        }
         if let Some((source, line)) = self.snippet_source {
             links::connect_snippet(&tx, id, source, line)?;
         }
@@ -558,7 +572,9 @@ impl Plan {
             let slot = match self.destination {
                 SaveTo::New => 0,
                 SaveTo::Edit(id) => id,
-                SaveTo::Append(_) => anyhow::bail!("Нельзя применить автосохранение к дополнению"),
+                SaveTo::Append(_) | SaveTo::LinkedTask(_) | SaveTo::PlacedTask(..) => {
+                    anyhow::bail!("Нельзя применить автосохранение к дополнению")
+                }
             };
             tx.execute("DELETE FROM editor_drafts WHERE slot=?", [slot])?;
         }
