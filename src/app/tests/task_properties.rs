@@ -19,6 +19,8 @@ fn open_first(s: &mut Session) {
     s.frame(Default::default());
     let pos = widget_pos(s, ("planner-row", task.entry_id, task.marker));
     click(s, pos, Primary);
+    s.key(Modifiers::NONE, Key::Enter);
+    s.frame(Default::default());
     assert_eq!(
         s.app.tasks.current_target(),
         Some(stash::store::links::Target::Task(
@@ -90,7 +92,7 @@ fn task_properties_update_in_place_preserving_siblings_tags_and_reminders() {
     assert_eq!(task.time, NaiveTime::from_hms_opt(17, 15, 0));
     assert!(s.app.page == Page::Tasks);
     choose(&mut s, "17:15");
-    choose(&mut s, "Без срока");
+    choose(&mut s, "Очистить");
     assert_eq!(body(&s), format!("{title} @p2{suffix}"));
     assert!(s.app.next_reminder.is_none());
     assert!(s.app.errors.is_empty());
@@ -202,7 +204,7 @@ fn independent_deadline_and_evening_do_not_promote_local_checklists() {
     assert_eq!(task.due, Some(today));
     assert_eq!(task.deadline, today.succ_opt());
     let local = s.app.db.lock().unwrap().tasks().unwrap().remove(1);
-    let pt = widget_pos(&s, ("planner-check", local.entry_id, local.marker));
+    let pt = widget_pos(&s, ("planner-local-check", local.entry_id, local.marker));
     click(&mut s, pt, Primary);
     assert!(body(&s).ends_with("- [x] Проверить лог"));
     assert_eq!(s.app.tasks.open_count(), 1);
@@ -277,9 +279,17 @@ fn projects_receive_inline_tasks_and_keep_their_own_section_and_progress() {
     let card = frame
         .shapes
         .iter()
-        .find_map(|item| match &item.shape {
+        .flat_map(|item| match &item.shape {
+            // Frames with a drop shadow paint the shadow and the face together.
+            egui::Shape::Vec(parts) => parts.as_slice(),
+            shape => std::slice::from_ref(shape),
+        })
+        .find_map(|shape| match shape {
             egui::Shape::Rect(r)
-                if r.rect.width() > 700. && r.rect.height() > 100. && r.corner_radius.nw == 13 =>
+                if r.rect.width() > 700.
+                    && r.rect.height() > 100.
+                    && r.rect.contains(label("Исправить отступы").center())
+                    && r.rect.width() < 800. =>
             {
                 Some(r.rect)
             }
@@ -287,7 +297,7 @@ fn projects_receive_inline_tasks_and_keep_their_own_section_and_progress() {
         })
         .expect("expanded task");
     assert!(
-        card.width() < 775. && card.right() < add.left(),
+        card.width() < 775. && card.bottom() < add.top(),
         "card {card:?}, button {add:?}"
     );
     assert!((card.left() - label("Интерфейс").left()).abs() < 10.);
@@ -303,7 +313,7 @@ fn projects_receive_inline_tasks_and_keep_their_own_section_and_progress() {
         s.app.errors
     );
     assert_eq!(s.app.planner.progress(id), (1, 1));
-    assert!(painted_text(&mut s, "1 из 1 · 100 %").is_some());
+    // The exact percentage is now shown when hovering over the progress ring.
     assert!(painted_text(&mut s, "Исправить отступы").is_none());
     choose(&mut s, "Показать выполненные");
     assert!(painted_text(&mut s, "Исправить отступы").is_some());
@@ -347,6 +357,7 @@ fn following_a_wiki_link_back_and_forward_restores_the_project_and_card() {
     );
     let row = widget_pos(&s, ("planner-row", task.entry_id, task.marker));
     click(&mut s, row, Primary);
+    click(&mut s, row, Primary);
     assert_eq!(s.app.current_target(), Some(target));
     choose(&mut s, "План работ");
     assert_eq!(s.app.current_target(), Some(Target::Note(note)));
@@ -385,5 +396,84 @@ fn editing_a_title_inline_preserves_tags_and_saves_only_on_confirmation() {
     s.event(Event::Text("Встреча отдела".into()));
     s.key(Modifiers::NONE, Key::Enter);
     assert_eq!(body(&s), "- [ ] Встреча отдела #проект @p2\nОбсудить план");
+    assert!(s.app.errors.is_empty());
+}
+
+#[test]
+fn when_popover_on_the_bottom_toolbar_schedules_without_expanding_the_row() {
+    use stash::store::tasks::Slot;
+
+    let mut s = Session::new();
+    insert_note(&mut s, "- [ ] Прочитать статью", vec!["tasks".into()]);
+    s.app.open_tasks();
+    s.app.tasks.reset_filters();
+    resize_main_window(&mut s, 920., 560.);
+    let task = first(&s);
+    let row = widget_pos(&s, ("planner-row", task.entry_id, task.marker));
+    let title = egui::Id::new(("planner-title", task.entry_id, task.marker));
+    click(&mut s, row, Primary);
+    let today = Some(Local::now().date_naive());
+    for (label, slot, day) in [
+        ("Этим вечером", Slot::Evening, today),
+        ("Сегодня", Slot::Inbox, today),
+        ("Когда-нибудь", Slot::Someday, None),
+        ("В любое время", Slot::Anytime, None),
+        ("Входящие", Slot::Inbox, None),
+    ] {
+        let button = widget_pos(&s, "planner-when");
+        click(&mut s, button, Primary);
+        assert!(s.ctx.memory(|m| m.any_popup_open()));
+        assert!(!s.app.modal_open() && s.ctx.read_response(title).is_none());
+        let clear = label_pos(&mut s, "Очистить", 0.);
+        assert!(clear.y < button.y && s.ctx.screen_rect().contains(clear));
+        if day.is_none() && slot != Slot::Someday {
+            choose(&mut s, egui_phosphor::regular::CARET_UP);
+        }
+        choose(&mut s, label);
+        assert!(!s.ctx.memory(|m| m.any_popup_open()));
+        let updated = first(&s);
+        assert_eq!((updated.slot, updated.due), (slot, day));
+    }
+    assert!(s.ctx.read_response(title).is_none());
+    assert!(s.app.errors.is_empty());
+}
+
+#[test]
+fn keyboard_selection_moves_then_opens_in_place_and_the_toolbar_can_file_the_task() {
+    let mut s = Session::new();
+    insert_note(&mut s, "- [ ] Второй", vec!["tasks".into()]);
+    let task = first(&s);
+    insert_note(&mut s, "- [ ] Первый", vec!["tasks".into()]);
+    let place = s
+        .app
+        .db
+        .lock()
+        .unwrap()
+        .add_place("Документация", true, None)
+        .unwrap();
+    s.app.changed();
+    s.app.open_tasks();
+    s.app.tasks.reset_filters();
+    resize_main_window(&mut s, 900., 610.);
+    let title = egui::Id::new(("planner-title", task.entry_id, task.marker));
+    let target = Some(stash::store::links::Target::Task(
+        task.entry_id,
+        task.marker,
+    ));
+    s.key(Modifiers::NONE, Key::ArrowDown);
+    s.key(Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(s.app.tasks.current_target(), target);
+    assert!(s.ctx.read_response(title).is_none());
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.ctx.read_response(title).is_some());
+    s.key(Modifiers::NONE, Key::Escape);
+    s.frame(Default::default());
+    assert!(s.ctx.read_response(title).is_none());
+    assert_eq!(s.app.tasks.current_target(), target);
+    let button = widget_pos(&s, "planner-move");
+    click(&mut s, button, Primary);
+    choose(&mut s, "Документация");
+    assert_eq!(s.app.planner.location(task.entry_id).unwrap().place, place);
+    assert!(s.ctx.read_response(title).is_none());
     assert!(s.app.errors.is_empty());
 }

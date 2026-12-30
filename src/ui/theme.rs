@@ -248,6 +248,30 @@ pub fn palette(ctx: &Context) -> Palette {
     preset.unwrap_or(&STASH).colors(ctx.system_theme())
 }
 
+// Keep the original Stash palette in the library. Explicit custom
+// themes still apply to both workspaces.
+pub(super) fn planner(ctx: &Context) -> Palette {
+    let c = palette(ctx);
+    if c != CLASSIC && c != LIGHT {
+        return c;
+    }
+    Palette {
+        rail: rgb(0xf1f6fb),
+        rail_text: rgb(0x191c20),
+        rail_muted: rgb(0x777e85),
+        rail_title: rgb(0x17191a),
+        rail_active: rgb(0xdfe2e7),
+        rail_hover: rgb(0xe7edf3),
+        rail_accent: rgb(0x1165bc),
+        selected: rgb(0xc9e4ff),
+        hover: rgb(0xf4f7fa),
+        line: rgb(0xe8ebee),
+        pale: rgb(0xf5f6f8),
+        red: rgb(0xd63757),
+        ..colors(false, 0xffffff, 0x151619, 0x73767b, 0x0862ba)
+    }
+}
+
 impl Palette {
     fn visuals(self) -> Visuals {
         let mut v = if self.dark {

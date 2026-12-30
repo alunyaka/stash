@@ -34,85 +34,135 @@ pub(super) fn label(due: Option<NaiveDate>, today: NaiveDate) -> String {
     }
 }
 
-fn day_button(
-    ui: &Ui,
-    rect: Rect,
-    date: NaiveDate,
-    selected: bool,
-    today: bool,
-    outside: bool,
-) -> bool {
-    let c = palette(ui.ctx());
-    let response = ui
-        .interact(rect, ui.id().with(("due-date", date)), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| {
-        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, date)
-    });
-    let hot = response.hovered() || response.has_focus();
-    let p = ui.painter();
-    let center = rect.center();
-    let ink = if selected {
-        let fill = if hot {
-            theme::mix(c.fill, c.ink, 15)
-        } else {
-            c.fill
-        };
-        p.circle_filled(center, 14., fill);
-        c.on_fill
-    } else {
-        if hot {
-            let weight = if response.is_pointer_button_down_on() {
-                26
-            } else {
-                14
-            };
-            p.circle_filled(center, 14., theme::mix(c.panel, c.accent, weight));
-        }
-        if today {
-            p.circle_stroke(center, 13.5, Stroke::new(1.2_f32, c.accent));
-        }
-        if today || hot {
-            c.accent
-        } else if outside {
-            theme::mix(c.muted, c.panel, 25)
-        } else {
-            c.ink
-        }
-    };
-    let font = if selected || today {
-        bold_font(14.)
-    } else {
-        FontId::proportional(14.)
-    };
-    p.text(center, Align2::CENTER_CENTER, date.day(), font, ink);
-    response.clicked()
+struct Calendar {
+    first: NaiveDate,
+    due: Option<NaiveDate>,
+    today: NaiveDate,
+    compact: bool,
+    colors: Palette,
 }
 
-/// Returns true only for an explicit day or shortcut, including clearing a date.
-pub(super) fn picker(
+impl Calendar {
+    fn day_button(&self, ui: &Ui, rect: Rect, date: NaiveDate) -> bool {
+        let c = self.colors;
+        let selected = self.due == Some(date);
+        let today = date == self.today;
+        let outside = date.month() != self.first.month();
+        let compact = self.compact;
+        let response = ui
+            .interact(rect, ui.id().with(("due-date", date)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| {
+            WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, date)
+        });
+        let hot = response.hovered() || response.has_focus();
+        let p = ui.painter();
+        let center = rect.center();
+        let radius = (rect.height() - 3.) / 2.;
+        let ink = if selected {
+            let fill = if hot {
+                theme::mix(c.fill, c.ink, 15)
+            } else {
+                c.fill
+            };
+            p.circle_filled(center, radius, fill);
+            c.on_fill
+        } else {
+            if hot {
+                let weight = if response.is_pointer_button_down_on() {
+                    26
+                } else {
+                    14
+                };
+                p.circle_filled(center, radius, theme::mix(c.panel, c.accent, weight));
+            }
+            if today && !compact {
+                p.circle_stroke(center, radius - 0.5, Stroke::new(1.2_f32, c.accent));
+            }
+            if today || hot {
+                c.accent
+            } else if outside {
+                theme::mix(c.muted, c.panel, 25)
+            } else {
+                c.ink
+            }
+        };
+        let size = if compact { 12.5 } else { 14. };
+        let font = if selected || today {
+            bold_font(size)
+        } else {
+            FontId::proportional(size)
+        };
+        if compact && today {
+            controls::glyph(p, center, "★", 13., ink);
+        } else {
+            p.text(center, Align2::CENTER_CENTER, date.day(), font, ink);
+        }
+        response.clicked()
+    }
+}
+
+/// The planner supplies its own shortcuts around the calendar.
+pub(super) fn mini(
     ui: &mut Ui,
-    due: &mut Option<NaiveDate>,
+    due: Option<NaiveDate>,
     month: &mut NaiveDate,
     today: NaiveDate,
-) -> bool {
-    let c = palette(ui.ctx());
-    let width = ui.available_width().min(290.);
-    let (area, _) = ui.allocate_exact_size(vec2(width, 288.), Sense::hover());
+) -> Option<NaiveDate> {
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 176.), Sense::hover());
+    calendar(ui, area, due, month, today, true)
+}
+
+fn calendar(
+    ui: &mut Ui,
+    area: Rect,
+    due: Option<NaiveDate>,
+    month: &mut NaiveDate,
+    today: NaiveDate,
+    compact: bool,
+) -> Option<NaiveDate> {
+    let c = if compact {
+        theme::planner(ui.ctx())
+    } else {
+        palette(ui.ctx())
+    };
     let first = month.with_day(1).unwrap();
+    let grid = Calendar {
+        first,
+        due,
+        today,
+        compact,
+        colors: c,
+    };
     let title = format!("{} {}", MONTHS[first.month0() as usize].0, first.year());
+    let (header, grid_top) = if compact { (24., 44.) } else { (30., 57.) };
     ui.painter().text(
-        area.min + vec2(6., 15.),
+        area.min + vec2(6., header / 2.),
         Align2::LEFT_CENTER,
         title,
-        bold_font(16.),
+        bold_font(if compact { 13. } else { 16. }),
         c.ink,
     );
+    let mut choice = None;
+    if compact {
+        let rect = Rect::from_min_size(area.right_top() - vec2(118., 0.), vec2(60., header));
+        let mut link = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(Layout::centered_and_justified(Direction::LeftToRight)),
+        );
+        if link
+            .add(Button::new(small("Завтра").color(c.accent)).frame(false))
+            .clicked()
+        {
+            choice = today.succ_opt();
+        }
+    }
     let mut arrows = ui.new_child(
         UiBuilder::new()
             .max_rect(Rect::from_min_size(
                 area.right_top() - vec2(58., 0.),
-                vec2(58., 30.),
+                vec2(58., header),
             ))
             .layout(Layout::left_to_right(Align::Center)),
     );
@@ -138,17 +188,16 @@ pub(super) fn picker(
     }
 
     // Six fixed rows keep the shortcuts still when switching months.
-    let cell = vec2(width / 7., 31.);
+    let cell = vec2(area.width() / 7., (area.height() - grid_top) / 6.);
     for (col, name) in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
         .iter()
         .enumerate()
     {
-        let center = area.min + vec2((col as f32 + 0.5) * cell.x, 44.);
+        let center = area.min + vec2((col as f32 + 0.5) * cell.x, (grid_top + header) / 2.);
         ui.painter()
             .text(center, Align2::CENTER_CENTER, name, bold_font(12.), c.muted);
     }
     let offset = i64::from(first.weekday().num_days_from_monday());
-    let mut choice = None;
     for index in 0..42 {
         let Some(date) = first.checked_add_signed(TimeDelta::days(index - offset)) else {
             continue;
@@ -156,20 +205,28 @@ pub(super) fn picker(
         let origin = area.min
             + vec2(
                 (index % 7) as f32 * cell.x,
-                57. + (index / 7) as f32 * cell.y,
+                grid_top + (index / 7) as f32 * cell.y,
             );
         let rect = Rect::from_min_size(origin, cell);
-        if day_button(
-            ui,
-            rect,
-            date,
-            *due == Some(date),
-            date == today,
-            date.month() != first.month(),
-        ) {
-            choice = Some(Some(date));
+        if grid.day_button(ui, rect, date) {
+            choice = Some(date);
         }
     }
+    choice
+}
+
+/// Returns true only for an explicit day or shortcut, including clearing a date.
+pub(super) fn picker(
+    ui: &mut Ui,
+    due: &mut Option<NaiveDate>,
+    month: &mut NaiveDate,
+    today: NaiveDate,
+) -> bool {
+    let c = palette(ui.ctx());
+    let width = ui.available_width().min(290.);
+    let (area, _) = ui.allocate_exact_size(vec2(width, 288.), Sense::hover());
+    let grid = Rect::from_min_size(area.min, vec2(width, 243.));
+    let mut choice = calendar(ui, grid, *due, month, today, false).map(Some);
     ui.painter().hline(
         area.x_range(),
         area.bottom() - 39.,

@@ -93,9 +93,10 @@ fn rich(ui: &mut Ui, text: &str, font: FontId, ink: Color32, accent: Color32) ->
     edit
 }
 
-pub(super) fn show(app: &mut App, ui: &mut Ui, task: &Task, entry: &Entry, primary: bool) {
+pub(super) fn show(app: &mut App, ui: &mut Ui, task: &Task, entry: &Entry, primary: bool) -> bool {
     let source = Target::Task(task.entry_id, task.marker);
-    let c = palette(ui.ctx());
+    let c = tasks::palette(ui.ctx());
+    let mut edit_tags = false;
     let mut go = None;
     let mut parent = None;
     let parents = app.task_sources(task.entry_id);
@@ -129,7 +130,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, task: &Task, entry: &Entry, prima
                 }
             }
         }
-        if tool(
+        if small_tool(
             ui,
             icon::LINK,
             "Связать с заметкой, файлом или задачей",
@@ -140,10 +141,11 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, task: &Task, entry: &Entry, prima
             links::show(ui.ctx(), source);
         }
         #[cfg(windows)]
-        if primary && tool(ui, icon::PAPERCLIP, "Прикрепить файлы", c.muted).clicked()
+        if primary && small_tool(ui, icon::PAPERCLIP, "Прикрепить файлы", c.muted).clicked()
         {
             app.attach_task_files(ui.ctx(), task.entry_id);
         }
+        edit_tags = small_tool(ui, icon::TAG, "Изменить теги задачи", c.muted).clicked();
     });
     links::related(ui, &app.links, source, 5);
     if let Some(target) = go {
@@ -151,4 +153,5 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, task: &Task, entry: &Entry, prima
     } else if let Some(id) = parent {
         app.open_task_source(task.entry_id, id);
     }
+    edit_tags
 }

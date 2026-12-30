@@ -1027,7 +1027,7 @@ fn sidebar_and_results_drag_independently_persist_and_reset_on_double_click() {
 }
 
 #[test]
-fn notes_and_tasks_expand_independently() {
+fn notes_and_tasks_have_separate_navigation() {
     let mut s = tag_session();
     click_label(&mut s, "Без тегов");
     assert_eq!(s.app.filter, Filter::Untagged);
@@ -1038,39 +1038,31 @@ fn notes_and_tasks_expand_independently() {
         })
     };
     let output = s.frame(RawInput::default());
-    for label in [
-        "Избранное",
-        "Без тегов",
-        "Задачи",
-        "Сниппеты",
-        "Статьи",
-        "Входящие",
-        "Сегодня",
-        "В любое время",
-        "Предстоящие",
-        "Когда-нибудь",
-        "Журнал",
-    ] {
+    for label in ["Избранное", "Без тегов", "Задачи", "Сниппеты", "Статьи"]
+    {
         assert!(in_sidebar(&output, label), "{label}");
     }
-    let tasks = widget_pos(&s, ("expand-tag", "tasks"));
-    click(&mut s, tasks, egui::PointerButton::Primary);
-    let output = s.frame(RawInput::default());
-    for label in ["Сегодня", "Входящие"] {
-        assert!(!in_sidebar(&output, label));
-    }
-    assert!(in_sidebar(&output, "Задачи"));
-    assert!(in_sidebar(&output, "Избранное"));
-    assert!(in_sidebar(&output, "Без тегов"));
-    click_label(&mut s, "Задачи");
-    assert!(s.app.page == Page::Tasks);
-    let output = s.frame(RawInput::default());
-    assert!(in_sidebar(&output, "Сегодня"));
+    assert!(!in_sidebar(&output, "Сегодня"));
     let arrow = widget_pos(&s, ("fold-section", "notes"));
     click(&mut s, arrow, egui::PointerButton::Primary);
     let output = s.frame(RawInput::default());
-    assert!(in_sidebar(&output, "Сегодня"));
     assert!(!in_sidebar(&output, "Без тегов"));
+    click_label(&mut s, "Задачи");
+    assert!(s.app.page == Page::Tasks);
+    let output = s.frame(RawInput::default());
+    for label in [
+        "Сегодня",
+        "Входящие",
+        "Предстоящие",
+        "В любое время",
+        "Когда-нибудь",
+        "Журнал",
+        "Файлы",
+        "Заметки",
+    ] {
+        assert!(in_sidebar(&output, label), "{label}");
+    }
+    assert!(!in_sidebar(&output, "Избранное"));
     click_label(&mut s, "Файлы");
     click_label(&mut s, "Изображения");
     assert!(s.app.page == Page::Gallery);

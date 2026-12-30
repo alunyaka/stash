@@ -375,7 +375,7 @@ impl App {
             Action::Section(filter) => self.select_filter(filter),
             Action::Files => self.open_files(),
             Action::Gallery => self.open_gallery(),
-            Action::Tasks => self.open_tasks(),
+            Action::Tasks => self.return_to_planner(),
             Action::Tag(tag) => self.tag_clicked(ctx, format!("#{tag}")),
             Action::Assign(tag) => {
                 let ids = self

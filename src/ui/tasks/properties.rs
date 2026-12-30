@@ -18,6 +18,8 @@ struct Menu {
     owner: Id,
     month: NaiveDate,
     selected: Option<NaiveDate>,
+    slot: Slot,
+    destinations: bool,
     start: Option<NaiveDate>,
     time: String,
     invalid_time: bool,
@@ -47,6 +49,12 @@ pub(in crate::ui) fn save(app: &mut App, ctx: &Context, task: &Task, draft: &Tas
         ctx.memory_mut(|m| m.close_popup());
     }
     ctx.request_repaint();
+}
+
+pub(in crate::ui) fn toolbar(app: &mut App, ui: &mut Ui, task: &Task, button: &Response) {
+    if let Some(draft) = show(ui, task, [(Field::Date, button.clone())]) {
+        save(app, ui.ctx(), task, &draft);
+    }
 }
 
 pub(in crate::ui) fn button(
@@ -95,9 +103,15 @@ pub(in crate::ui) fn show<const N: usize>(
     let now = Local::now().naive_local();
     let today = now.date();
     let due = visible_due(task, today);
+    // The toolbar reuses its button for every selection. Never transfer an
+    // unconfirmed reminder or a browsed month to another task.
+    let owner = |button: &Response| button.id.with((task.entry_id, task.marker));
     if let Some((field, button)) = buttons.iter().find(|(_, button)| button.clicked()) {
         let active = TaskView::properties_open(ctx)
-            && ctx.data(|d| d.get_temp::<Menu>(id).is_some_and(|m| m.owner == button.id));
+            && ctx.data(|d| {
+                d.get_temp::<Menu>(id)
+                    .is_some_and(|m| m.owner == owner(button))
+            });
         if active {
             ctx.memory_mut(|m| m.close_popup());
             return None;
@@ -115,9 +129,11 @@ pub(in crate::ui) fn show<const N: usize>(
             d.insert_temp(
                 id,
                 Menu {
-                    owner: button.id,
+                    owner: owner(button),
                     month: due.unwrap_or(today),
                     selected: due,
+                    slot: task.slot,
+                    destinations: false,
                     start: task.due,
                     time: clock(task.time),
                     invalid_time: false,
@@ -130,12 +146,28 @@ pub(in crate::ui) fn show<const N: usize>(
         return None;
     }
     let mut state = ctx.data(|d| d.get_temp::<Menu>(id))?;
-    let (field, button) = buttons.iter().find(|(_, b)| b.id == state.owner)?;
+    let (field, button) = buttons.iter().find(|(_, b)| owner(b) == state.owner)?;
     if !ui.is_rect_visible(button.rect) {
         return None;
     }
     let change = attached(ui, id, button, |ui| match field {
-        Field::Date | Field::Clock => state.date(ui, task, today),
+        Field::Date | Field::Clock => {
+            ui.set_width(238.);
+            let screen = ui.ctx().screen_rect();
+            let room =
+                (screen.bottom() - button.rect.bottom()).max(button.rect.top() - screen.top());
+            let margin = Frame::popup(ui.style()).total_margin().sum().y;
+            // egui remembers the size of the previous popup under this id.
+            // A priority menu must not leave a 4-row viewport for the calendar.
+            ui.set_max_height((room - margin).max(100.));
+            let mut scroll = ScrollArea::vertical()
+                .id_salt("when")
+                .stick_to_bottom(state.destinations);
+            if button.clicked() {
+                scroll = scroll.vertical_scroll_offset(0.);
+            }
+            scroll.show(ui, |ui| state.date(ui, task, today)).inner
+        }
         Field::Deadline => {
             ui.set_width(290.);
             if task_date::picker(ui, &mut state.selected, &mut state.month, today) {
@@ -198,81 +230,92 @@ pub(super) fn attached<R>(
     )
 }
 
+/// The same compact menu is anchored to the selected row's toolbar, the
+/// expanded task, or a checkbox in a note. Only an explicit choice commits.
 impl Menu {
     fn date(&mut self, ui: &mut Ui, task: &Task, today: NaiveDate) -> Option<TaskDraft> {
-        ui.set_width(290.);
-        let day_picked = task_date::picker(ui, &mut self.selected, &mut self.month, today);
-        ui.separator();
-        let mut apply = day_picked;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(icon::BELL)
-                    .size(18.)
-                    .color(palette(ui.ctx()).muted),
-            )
-            .on_hover_text("Время напоминания");
-            let edit = ui.add(
-                TextEdit::singleline(&mut self.time)
-                    .id(id().with("clock"))
-                    .desired_width(62.)
-                    .hint_text("ЧЧ:ММ")
-                    .char_limit(5)
-                    .margin(Margin::symmetric(8, 6)),
-            );
-            if edit.changed() {
-                self.invalid_time = false;
-            }
-            if !self.time.is_empty()
-                && small_tool(ui, icon::X, "Убрать напоминание", palette(ui.ctx()).muted).clicked()
-            {
-                self.time.clear();
+        let c = palette(ui.ctx());
+        ui.spacing_mut().item_spacing = vec2(3., 1.);
+        ui.spacing_mut().interact_size.y = 24.;
+        let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
+        ui.painter().text(
+            header.center(),
+            Align2::CENTER_CENTER,
+            "Когда",
+            bold_font(13.),
+            c.muted,
+        );
+        ui.painter().hline(
+            header.x_range(),
+            header.bottom(),
+            Stroke::new(1_f32, c.line),
+        );
+        ui.add_space(3.);
+        let mut apply = false;
+        let evening = self.slot == Slot::Evening;
+        for (scope, slot) in [(Some(Scope::Today), Slot::Inbox), (None, Slot::Evening)] {
+            let active = self.selected == Some(today) && evening == (slot == Slot::Evening);
+            if shortcut(ui, scope, active) {
+                self.selected = Some(today);
+                self.slot = slot;
                 apply = true;
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                apply |= primary(ui, "Готово").clicked()
-                    || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-            });
-        });
-        let mut slot = None;
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.;
-            for (value, label) in [
-                (Slot::Evening, "Этим вечером"),
-                (Slot::Inbox, "Входящие"),
-                (Slot::Anytime, "В любое время"),
-                (Slot::Someday, "Когда-нибудь"),
-            ] {
-                if ui
-                    .selectable_label(
-                        task.slot == value && (value == Slot::Evening || task.due.is_none()),
-                        label,
-                    )
-                    .clicked()
-                {
-                    slot = Some(value);
-                }
-            }
-        });
-        if let Some(value) = slot {
-            let mut draft = TaskDraft::from(task);
-            if value == Slot::Evening {
-                set_day(&mut draft, Some(today));
-            } else {
-                set_day(&mut draft, None);
-            }
-            draft.slot = value;
-            ui.memory_mut(|m| m.close_popup());
-            return (draft != task.into()).then_some(draft);
         }
-        if apply {
-            let mut draft = TaskDraft::from(task);
-            if self.selected != visible_due(task, today) || day_picked && self.selected.is_none() {
-                set_day(&mut draft, self.selected);
-                if self.selected.is_none() {
-                    self.time.clear();
+        if let Some(day) = task_date::mini(ui, self.selected, &mut self.month, today) {
+            self.selected = Some(day);
+            self.slot = Slot::Inbox;
+            apply = true;
+        }
+        ui.separator();
+        let mut destination = None;
+        if shortcut(ui, Some(Scope::Someday), self.slot == Slot::Someday) {
+            destination = Some(Slot::Someday);
+        }
+        apply |= self.reminder(ui, task, c);
+
+        if self.destinations {
+            for (scope, slot) in [(Scope::Inbox, Slot::Inbox), (Scope::Backlog, Slot::Anytime)] {
+                let active = self.selected.is_none() && self.slot == slot;
+                if shortcut(ui, Some(scope), active) {
+                    destination = Some(slot);
                 }
             }
+        }
+        ui.add_space(2.);
+        ui.horizontal(|ui| {
+            let clear = Button::new(RichText::new("Очистить").size(13.))
+                .corner_radius(10)
+                .stroke(Stroke::NONE);
+            if ui
+                .add_sized([ui.available_width() - 26., 26.], clear)
+                .on_hover_text("Убрать дату, повтор и напоминание")
+                .clicked()
+            {
+                destination = Some(Slot::Inbox);
+            }
+            let arrow = if self.destinations {
+                icon::CARET_DOWN
+            } else {
+                icon::CARET_UP
+            };
+            if small_tool(ui, arrow, "Без даты · Входящие или В любое время", c.muted).clicked()
+            {
+                self.destinations = !self.destinations;
+            }
+        });
+
+        if destination.is_none() && !apply {
+            return None;
+        }
+        let mut draft = TaskDraft::from(task);
+        if let Some(slot) = destination {
+            set_day(&mut draft, None);
+            draft.slot = slot;
+        } else {
+            if self.selected != visible_due(task, today) {
+                set_day(&mut draft, self.selected);
+            }
+            draft.slot = self.slot;
             draft.time = if self.time.trim().is_empty() {
                 None
             } else if let Ok(time) = NaiveTime::parse_from_str(self.time.trim(), "%H:%M") {
@@ -285,14 +328,127 @@ impl Menu {
                 ui.memory_mut(|m| m.request_focus(id().with("clock")));
                 return None;
             };
-            ui.memory_mut(|m| m.close_popup());
-            return (draft != task.into()).then_some(draft);
         }
-        if self.invalid_time {
-            ui.colored_label(palette(ui.ctx()).red, "Укажите время в формате ЧЧ:ММ");
-        }
-        None
+        ui.memory_mut(|m| m.close_popup());
+        (draft != task.into()).then_some(draft)
     }
+
+    fn reminder(&mut self, ui: &mut Ui, task: &Task, c: Palette) -> bool {
+        let clock = id().with("clock");
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            let editing =
+                !self.time.is_empty() || task.time.is_some() || ui.memory(|m| m.has_focus(clock));
+            let (mark, hint, width) = if editing {
+                (icon::BELL, "ЧЧ:ММ", ui.available_width() - 82.)
+            } else {
+                (
+                    icon::PLUS,
+                    "Добавить напоминание",
+                    ui.available_width() - 32.,
+                )
+            };
+            let edit = ui.add(
+                TextEdit::singleline(&mut self.time)
+                    .id(clock)
+                    .desired_width(width)
+                    .font(FontId::proportional(14.))
+                    .hint_text(RichText::new(hint).color(c.muted))
+                    .char_limit(5)
+                    .frame(false)
+                    .margin(Margin {
+                        left: 30,
+                        right: 2,
+                        top: 4,
+                        bottom: 4,
+                    }),
+            );
+            let ink = if edit.hovered() || edit.has_focus() {
+                c.accent
+            } else {
+                c.muted
+            };
+            controls::glyph(
+                ui.painter(),
+                edit.rect.left_center() - vec2(15., 0.),
+                mark,
+                16.,
+                ink,
+            );
+            if edit.gained_focus() {
+                edit.scroll_to_me(None);
+            }
+            if edit.changed() {
+                self.invalid_time = false;
+            }
+            if editing {
+                if small_tool(ui, icon::X, "Убрать напоминание", c.muted).clicked()
+                {
+                    self.time.clear();
+                    apply = true;
+                }
+                apply |= small_tool(ui, icon::CHECK, "Сохранить напоминание", c.accent).clicked()
+                    || edit.lost_focus()
+                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            }
+        });
+        if self.invalid_time {
+            ui.label(
+                RichText::new("Укажите время в формате ЧЧ:ММ")
+                    .size(13.)
+                    .color(c.red),
+            );
+        }
+        apply
+    }
+}
+
+// Evening is the only shortcut without a matching sidebar list.
+fn shortcut(ui: &mut Ui, scope: Option<Scope>, active: bool) -> bool {
+    let c = palette(ui.ctx());
+    let label = scope.map_or("Этим вечером", |scope| SCOPES[scope.index()].1);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, label)
+    });
+    let hot = response.hovered() || response.has_focus();
+    let p = ui.painter();
+    let ink = if active {
+        let fill = if hot { mix(c.fill, c.ink, 12) } else { c.fill };
+        p.rect_filled(rect, 6, fill);
+        c.on_fill
+    } else {
+        if hot {
+            p.rect_filled(rect, 6, c.hover);
+        }
+        c.ink
+    };
+    let center = rect.left_center() + vec2(15., 0.);
+    if let Some(scope) = scope {
+        planner::scope_icon(p, center, 14., scope, c);
+    } else {
+        let moon = if active { ink } else { priority_color(3, &c) };
+        controls::glyph(p, center, icon::MOON, 16., moon);
+    }
+    let font = FontId::proportional(14.);
+    let top = controls::label_top(p, center.y, font.clone());
+    p.text(
+        pos2(rect.left() + 30., top),
+        Align2::LEFT_TOP,
+        label,
+        font,
+        ink,
+    );
+    if active {
+        controls::glyph(
+            p,
+            rect.right_center() - vec2(15., 0.),
+            icon::CHECK,
+            16.,
+            ink,
+        );
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 pub(super) fn set_day(draft: &mut TaskDraft, due: Option<NaiveDate>) {

@@ -176,14 +176,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
                 }
                 tag =
                     rows(app, ui, colors, &mut target, Part::Tasks, &mut menu_shown).or(tag.take());
-                if tasks_expanded(ui) {
-                    list::task_scopes(app, ui);
-                }
                 list::separator(ui, colors, gap);
-                planner::sidebar(app, ui, colors);
-                if !app.planner.places.is_empty() {
-                    list::separator(ui, colors, gap);
-                }
                 if list::notes_start(app, ui, false, height >= 320.) {
                     tag = rows(
                         app,
@@ -258,8 +251,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
     }
     if let Some(query) = tag {
         if query == "#tasks" && !app.edit_tags {
-            app.open_tasks();
-            app.tasks.set_scope(tasks::Scope::Active);
+            app.return_to_planner();
         } else {
             app.tag_clicked(ui.ctx(), query);
         }
@@ -277,11 +269,6 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
             _ => {}
         }
     }
-}
-
-fn tasks_expanded(ui: &Ui) -> bool {
-    ui.data(|data| data.get_temp(Id::new("tasks-open")))
-        .unwrap_or_else(|| ui.clip_rect().height() >= 400.)
 }
 
 pub(crate) struct TagRow {
@@ -451,22 +438,14 @@ fn rows(
             continue;
         }
         let path = name.to_lowercase();
-        let parent = matches!(group, Part::Tasks | Part::Snippets)
+        let parent = group == Part::Snippets
             || rows
                 .get(position + 1)
                 .is_some_and(|next| next.depth > depth);
-        let expanded = if group == Part::Tasks {
-            tasks_expanded(ui)
-        } else {
-            app.expanded_tags.contains(&path)
-        };
+        let expanded = app.expanded_tags.contains(&path);
         hidden_under = (parent && !expanded).then_some(depth);
         let selected = match group {
-            Part::Tasks => {
-                app.task_filter()
-                    && app.tasks.place().is_none()
-                    && (!expanded || app.tasks.scope() == tasks::Scope::Active)
-            }
+            Part::Tasks => false,
             Part::Shared => shared.as_ref() == Some(&path),
             Part::Snippets | Part::Languages => {
                 language.as_ref() == Some(&path)
@@ -527,12 +506,8 @@ fn rows(
             } else {
                 icon::FOLDER_SIMPLE
             };
-            if arrow.clicked() {
-                if group == Part::Tasks {
-                    ui.data_mut(|d| d.insert_temp(Id::new("tasks-open"), !expanded));
-                } else if !app.expanded_tags.remove(&path) {
-                    app.expanded_tags.insert(path.clone());
-                }
+            if arrow.clicked() && !app.expanded_tags.remove(&path) {
+                app.expanded_tags.insert(path.clone());
             }
             arrow_response = Some(arrow);
         }
@@ -592,9 +567,7 @@ fn rows(
             );
         }
         if row.clicked() {
-            if group == Part::Tasks {
-                ui.data_mut(|d| d.insert_temp(Id::new("tasks-open"), true));
-            } else if root && !selected {
+            if group == Part::Snippets && !selected {
                 app.expanded_tags.insert(path);
             }
             tag = Some(format!("#{name}"));

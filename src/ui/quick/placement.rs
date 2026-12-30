@@ -78,7 +78,7 @@ pub(super) fn show(
         &button,
         AboveOrBelow::Above,
         PopupCloseBehavior::CloseOnClickOutside,
-        |ui| placement_menu(ui, planner, location),
+        |ui| placement_menu(ui, planner, location, c),
     )
     .unwrap_or(false)
 }
@@ -87,6 +87,7 @@ pub(in crate::ui) fn placement_menu(
     ui: &mut Ui,
     planner: &Planner,
     location: &mut Option<Location>,
+    c: Palette,
 ) -> bool {
     let mut projects: HashMap<i64, Vec<&Place>> = HashMap::new();
     let mut sections: HashMap<i64, Vec<&Section>> = HashMap::new();
@@ -98,7 +99,6 @@ pub(in crate::ui) fn placement_menu(
     for section in &planner.sections {
         sections.entry(section.project).or_default().push(section);
     }
-    let c = palette(ui.ctx());
     let mut changed = false;
     ui.set_width(270.);
     ui.spacing_mut().item_spacing.y = 2.;

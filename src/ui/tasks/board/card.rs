@@ -104,6 +104,9 @@ impl TaskView {
         }
         let Some(input) = &app.tasks.input else {
             if app.page == Page::Tasks && !ctx.wants_keyboard_input() {
+                if app.tasks.navigate_rows(ctx) {
+                    return;
+                }
                 if let Some((id, marker)) = app.tasks.target {
                     if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::E)) {
                         if let Some(task) = app
@@ -113,6 +116,8 @@ impl TaskView {
                             .find(|t| t.marker == marker)
                             .cloned()
                         {
+                            app.tasks.collapsed = false;
+                            app.tasks.reveal = Some(id);
                             Inline::start(app, &task, Edit::Title, task.title.clone(), false);
                         }
                         return;
@@ -131,7 +136,11 @@ impl TaskView {
                     return;
                 }
                 if app.tasks.heading.take().is_none() && app.tasks.composer.take().is_none() {
-                    app.tasks.target = None;
+                    if app.tasks.collapsed {
+                        app.tasks.target = None;
+                    } else {
+                        app.tasks.collapsed = true;
+                    }
                     app.tasks.detail = None;
                 }
             }
@@ -219,25 +228,33 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, task: &Task, today: NaiveDate, c:
     };
     ui.add_space(7.);
     let card = Frame::new()
-        .fill(mix(c.panel, c.ink, 5))
+        .fill(c.panel)
         .stroke(Stroke::new(1_f32, c.line))
-        .corner_radius(13)
-        .inner_margin(Margin::symmetric(16, 12));
+        .corner_radius(10)
+        .shadow(epaint::Shadow {
+            offset: [0, 3],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(if c.dark { 55 } else { 23 }),
+        })
+        .inner_margin(Margin::symmetric(12, 10));
     let changed = card
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = vec2(6., 5.);
+            ui.spacing_mut().item_spacing = vec2(6., 4.);
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            ui.spacing_mut().button_padding = vec2(5., 3.);
             let top = ui.next_widget_position();
             let width = ui.available_width();
-            if check(ui, top + vec2(9., 14.), task, false, c) {
+            if check(ui, top + vec2(8., 11.), task, false, c) {
                 app.toggle_task(task);
                 return true;
             }
             let mut collapse = false;
             ui.horizontal_top(|ui| {
-                ui.add_space(29.);
-                let w = (width - 67.).max(35.);
-                ui.allocate_ui_with_layout(vec2(w, 28.), Layout::top_down(Align::Min), |ui| {
+                ui.add_space(23.);
+                let w = (width - 56.).max(35.);
+                ui.allocate_ui_with_layout(vec2(w, 22.), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(w);
                     if !editing(app, ui, task, Edit::Title) {
                         let title = if task.title.is_empty() {
@@ -248,7 +265,7 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, task: &Task, today: NaiveDate, c:
                         let edit = if title.contains("[[") {
                             task_links::title(ui, title, c)
                         } else {
-                            let label = ui.add(Label::new(bold(title, 17.)).wrap());
+                            let label = ui.add(Label::new(bold(title, 16.).color(c.ink)).wrap());
                             let edit = ui
                                 .interact(
                                     label.rect,
@@ -266,12 +283,13 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, task: &Task, today: NaiveDate, c:
                 collapse = small_tool(ui, icon::CARET_UP, "Свернуть задачу", c.muted).clicked();
             });
             if collapse {
-                app.tasks.target = None;
+                app.tasks.collapsed = true;
+                ui.ctx().request_repaint();
                 return true;
             }
             let mut changed = false;
             ui.horizontal_top(|ui| {
-                ui.add_space(29.);
+                ui.add_space(23.);
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
                     if detail.primary {
@@ -290,12 +308,16 @@ pub(super) fn draw(app: &mut App, ui: &mut Ui, task: &Task, today: NaiveDate, c:
                         changed = true;
                         return;
                     }
-                    task_links::show(app, ui, task, &detail.entry, detail.primary);
+                    if task_links::show(app, ui, task, &detail.entry, detail.primary) {
+                        edit_tags(app, task);
+                    }
                     if app.page != Page::Tasks {
                         changed = true;
                         return;
                     }
-                    if !editing(app, ui, task, Edit::Tags) {
+                    if !editing(app, ui, task, Edit::Tags)
+                        && (!task.tags.is_empty() || !task.inherited_tags.is_empty())
+                    {
                         tags(app, ui, task, c);
                     }
                 });
@@ -370,6 +392,18 @@ fn description(ui: &mut Ui, detail: &Detail, c: Palette, app: &mut App, task: &T
     false
 }
 
+pub(super) fn edit_tags(app: &mut App, task: &Task) {
+    let labels = task
+        .tags
+        .iter()
+        .map(|s| format!("#{s}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    app.tasks.collapsed = false;
+    app.tasks.reveal = Some(task.entry_id);
+    Inline::start(app, task, Edit::Tags, labels, false);
+}
+
 fn tags(app: &mut App, ui: &mut Ui, task: &Task, c: Palette) {
     ui.horizontal_wrapped(|ui| {
         for name in &task.tags {
@@ -398,15 +432,6 @@ fn tags(app: &mut App, ui: &mut Ui, task: &Task, c: Palette) {
                 app.tag_clicked(ui.ctx(), format!("#{name}"));
             }
         }
-        if small_tool(ui, icon::TAG, "Изменить теги задачи", c.muted).clicked() {
-            let labels = task
-                .tags
-                .iter()
-                .map(|s| format!("#{s}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            Inline::start(app, task, Edit::Tags, labels, false);
-        }
     });
 }
 
@@ -420,7 +445,8 @@ fn actions(
 ) -> bool {
     let mut result = false;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8., 5.);
+        let narrow = ui.available_width() < 460.;
+        ui.spacing_mut().item_spacing = vec2(if narrow { 2. } else { 7. }, 4.);
         let due = visible_due(task, today);
         let label = match (due, task.slot) {
             (_, Slot::Evening) if due == Some(today) => "Этим вечером".into(),
@@ -458,7 +484,7 @@ fn actions(
             .on_hover_text("Крайний срок");
         // In a wrapped layout available_width() is the entire row, even
         // after the calendar and clock have consumed their space.
-        let gap = ui.available_size_before_wrap().x - 154.;
+        let gap = ui.available_size_before_wrap().x - if narrow { 120. } else { 145. };
         if gap > 0. {
             ui.add_space(gap);
         }

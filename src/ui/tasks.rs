@@ -1,4 +1,5 @@
 //! Planner index and task editing helpers.
+pub(super) use super::theme::planner as palette;
 use super::*;
 use crate::{
     app::parse_tags,
@@ -146,12 +147,15 @@ struct Results {
     query: String,
     indices: Vec<usize>,
     groups: Vec<(Section, std::ops::Range<usize>)>,
+    // Positions in the filtered list, ordered by reminder time.
+    schedule: Vec<usize>,
 }
 
 #[derive(Default)]
 pub struct TaskView {
     results: Option<std::sync::Arc<Results>>,
-    expanded_index: Option<usize>,
+    selected_index: Option<usize>,
+    collapsed: bool,
     items: Vec<Task>,
     open: usize,
     sidebar: RefCell<SidebarCounts>,
@@ -307,6 +311,8 @@ impl TaskView {
         self.composer = None;
         self.heading = None;
         self.target = None;
+        self.selected_index = None;
+        self.collapsed = false;
         self.results = None;
         self.reveal = None;
         self.exact_tag = false;
@@ -446,7 +452,18 @@ impl TaskView {
                 start = end;
             }
         }
+        let mut schedule = Vec::new();
+        if self.scope == Scope::Today {
+            for (position, &index) in indices.iter().enumerate() {
+                let task = &self.items[index];
+                if task.time.is_some() && visible_due(task, today) == Some(today) {
+                    schedule.push(position);
+                }
+            }
+            schedule.sort_by_key(|&position| self.items[indices[position]].time);
+        }
         self.results = Some(std::sync::Arc::new(Results {
+            schedule,
             date: today,
             scope: self.scope,
             show_completed: self.show_completed,
@@ -457,6 +474,44 @@ impl TaskView {
             indices,
             groups,
         }));
+        true
+    }
+
+    pub(crate) fn focus_search(&mut self, ctx: &Context) {
+        self.reset_scroll = true;
+        ctx.memory_mut(|m| m.request_focus(Id::new("task-search")));
+    }
+
+    fn navigate_rows(&mut self, ctx: &Context) -> bool {
+        let Some(results) = &self.results else {
+            return false;
+        };
+        if results.indices.is_empty() || self.heading.is_some() || self.composer.is_some() {
+            return false;
+        }
+        let key = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        if let Some((id, _)) = self.target.filter(|_| self.collapsed) {
+            if key(Key::Enter) {
+                self.collapsed = false;
+                self.reveal = Some(id);
+                return true;
+            }
+        }
+        let current = self.target.and(self.selected_index);
+        let last = results.indices.len() - 1;
+        let index = if key(Key::ArrowDown) {
+            current.map_or(0, |i| i.saturating_add(1).min(last))
+        } else if key(Key::ArrowUp) {
+            current.map_or(last, |i| i.saturating_sub(1).min(last))
+        } else {
+            return false;
+        };
+        let task = &self.items[results.indices[index]];
+        self.collapsed = true;
+        self.target = Some((task.entry_id, task.marker));
+        self.selected_index = Some(index);
+        self.detail = None;
+        self.reveal = Some(task.entry_id);
         true
     }
 
@@ -471,11 +526,22 @@ impl TaskView {
             && results.indices.len() == 1
         {
             self.target = Some(key(&results.indices[0]));
-            self.expanded_index = Some(0);
+            self.selected_index = Some(0);
+            self.collapsed = false;
             return None;
         }
         if reveal.is_none() && (self.target.is_none() || !refresh && !self.reset_scroll) {
             return None;
+        }
+        // Keyboard navigation already knows the row. Avoid rescanning a
+        // long list when only the selection and scroll position changed.
+        if !refresh && reveal.is_some() {
+            if let Some(index) = self.selected_index {
+                let current = results.indices.get(index).map(key);
+                if current == self.target && current.map(|pair| pair.0) == reveal {
+                    return Some(index);
+                }
+            }
         }
         let index = results.indices.iter().map(key).position(|pair| {
             if let Some(id) = reveal {
@@ -484,7 +550,7 @@ impl TaskView {
                 Some(pair) == self.target
             }
         });
-        self.expanded_index = index;
+        self.selected_index = index;
         self.target = index.map(|i| key(&results.indices[i]));
         reveal.and(index)
     }
@@ -1033,6 +1099,41 @@ mod tests {
     use stash::store::tasks::parse;
 
     #[test]
+    fn reminder_schedule_uses_today_and_the_filtered_tasks_in_clock_order() {
+        let mut view = TaskView::default();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        view.replace(parse(
+            1,
+            concat!(
+                "- [ ] Вечер #дом @due(2026-12-30T20:00) @p1\n",
+                "- [ ] Сдано @due(2026-12-30)\n",
+                "- [x] Готово @due(2026-12-30T07:00)\n",
+                "- [ ] Вчера @due(2026-12-29T07:00)\n",
+                "- [ ] Завтра @due(2026-12-31T07:00)\n",
+                "- [ ] Утро #офис @due(2026-12-30T08:00)\n"
+            ),
+            &[],
+        ));
+        let planner = Planner::default();
+        let schedule = |view: &TaskView| {
+            let results = view.results.as_ref().unwrap();
+            results
+                .schedule
+                .iter()
+                .map(|i| view.items[results.indices[*i]].title.clone())
+                .collect::<Vec<_>>()
+        };
+        view.today();
+        view.prepare_results(day, &planner);
+        assert_eq!(schedule(&view), ["Утро", "Вечер"]);
+        view.toggle_tag("дом");
+        view.prepare_results(day, &planner);
+        assert_eq!(schedule(&view), ["Вечер"]);
+        view.prepare_results(day.succ_opt().unwrap(), &planner);
+        assert!(schedule(&view).is_empty());
+    }
+
+    #[test]
     fn sidebar_overdue_follows_visible_occurrences_clock_and_midnight() {
         let mut view = TaskView::default();
         view.replace(parse(
@@ -1197,14 +1298,7 @@ mod tests {
             },
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    board::header(
-                        &mut view,
-                        ui,
-                        Local::now().date_naive(),
-                        palette(ctx),
-                        &Planner::default(),
-                        false,
-                    );
+                    board::header(&mut view, ui, palette(ctx), &Planner::default(), &[]);
                 });
             },
         );

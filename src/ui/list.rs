@@ -42,8 +42,7 @@ use rows::{row, RowState};
 mod sidebar;
 use sidebar::sidebar;
 pub(super) use sidebar::{
-    files_link, note_filters, notes_start, rail_highlight, separator, tags_header, task_scopes,
-    SECTION_HEIGHT,
+    files_link, note_filters, notes_start, rail_highlight, separator, tags_header, SECTION_HEIGHT,
 };
 
 /// The heading and menu are shared by the entry list and the task filter.
@@ -452,12 +451,16 @@ pub(super) fn results_width(app: &mut App, ctx: &Context) -> f32 {
 }
 
 pub fn show(app: &mut App, ctx: &Context) {
-    let colors = palette(ctx);
+    let planner = app.task_filter();
+    let colors = if planner {
+        tasks::palette(ctx)
+    } else {
+        palette(ctx)
+    };
     let bounds = ctx.available_rect();
     let width = bounds.width();
     // The planner is a single column, so its project and scheduling lists
     // still fit beside it at widths where the notebook needs its icon rail.
-    let planner = app.task_filter();
     let can_expand = width >= if planner { 620. } else { 910. };
     let narrow = !can_expand || app.collapsed;
     let full_rail = panel_width(
@@ -478,9 +481,14 @@ pub fn show(app: &mut App, ctx: &Context) {
             if app.lock_editor_navigation() {
                 ui.disable();
             }
+            let margin = if planner {
+                Margin::symmetric(10, 5)
+            } else {
+                Margin::same(10)
+            };
             Frame::new()
-                .inner_margin(10)
-                .show(ui, |ui| sidebar(app, ui, narrow, can_expand));
+                .inner_margin(margin)
+                .show(ui, |ui| sidebar(app, ui, narrow, can_expand, colors));
             if !narrow {
                 divider(ui, 0, colors);
             }
@@ -508,7 +516,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                     .show(ui, |ui| {
                         ui.set_width(full_rail - 20.);
                         ui.set_height(bounds.height() - 20.);
-                        sidebar(app, ui, false, false);
+                        sidebar(app, ui, false, false, colors);
                     });
             });
     }

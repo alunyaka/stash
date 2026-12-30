@@ -1,35 +1,40 @@
 use super::*;
 
-fn sidebar_header(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
-    let c = palette(ui.ctx());
+fn rail_button(ui: &Ui, center: Pos2, icon: &str, hint: &str, c: Palette) -> bool {
     let size = Vec2::splat(28.);
-    let button = |ui: &Ui, center: Pos2, icon: &str, hint: &str| {
-        let rect = Rect::from_center_size(center, size);
-        let id = ui.make_persistent_id(("sidebar-tool", icon));
-        let response = ui.interact(rect, id, Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
-        let hot = response.hovered() || response.has_focus();
-        rail_highlight(ui, id, rect, false, hot, c);
-        controls::glyph(
-            ui.painter(),
-            center,
-            icon,
-            19.,
-            if hot { c.rail_title } else { c.rail_muted },
-        );
-        response
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(hint)
-            .clicked()
-    };
+    let rect = Rect::from_center_size(center, size);
+    let id = ui.make_persistent_id(("sidebar-tool", icon));
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
+    let hot = response.hovered() || response.has_focus();
+    rail_highlight(ui, id, rect, false, hot, c);
+    controls::glyph(
+        ui.painter(),
+        center,
+        icon,
+        19.,
+        if hot { c.rail_title } else { c.rail_muted },
+    );
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint)
+        .clicked()
+}
+
+fn sidebar_header(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool, c: Palette) {
+    let planner = app.task_filter();
+    if planner && !can_expand {
+        return;
+    }
+    let size = Vec2::splat(28.);
     let (_, mut row) = ui.allocate_space(vec2(ui.available_width(), size.y));
     if can_expand {
         let center = if narrow {
             row.center()
         } else {
-            row.left_center() + vec2(19., 0.)
+            row.left_center() + vec2(if planner { 14. } else { 19. }, 0.)
         };
-        if button(
+        if rail_button(
             ui,
             center,
             icon::SIDEBAR,
@@ -38,8 +43,12 @@ fn sidebar_header(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
             } else {
                 "Свернуть панель"
             },
+            c,
         ) {
             app.collapsed = !app.collapsed;
+        }
+        if planner {
+            return;
         }
         if narrow {
             row = ui.allocate_space(vec2(ui.available_width(), size.y)).1;
@@ -50,7 +59,7 @@ fn sidebar_header(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     } else {
         row.right_center() - vec2(19., 0.)
     };
-    if button(ui, settings, icon::SLIDERS_HORIZONTAL, "Настройки") {
+    if rail_button(ui, settings, icon::SLIDERS_HORIZONTAL, "Настройки", c) {
         app.open_settings();
     }
 }
@@ -74,7 +83,8 @@ pub(in crate::ui) fn rail_highlight(
         } else {
             colors.rail_hover.gamma_multiply(t)
         };
-        ui.painter().rect_filled(rect, 8, fill);
+        ui.painter()
+            .rect_filled(rect, if rect.height() <= 26. { 6 } else { 8 }, fill);
     }
 }
 
@@ -180,17 +190,52 @@ enum Level {
     Main,
     Child,
     Section,
+    Planner { narrow: bool },
 }
 
-fn nav(
+enum NavIcon<'a> {
+    Glyph(&'a str),
+    Scope(tasks::Scope, usize),
+}
+
+impl<'a> From<&'a str> for NavIcon<'a> {
+    fn from(glyph: &'a str) -> Self {
+        Self::Glyph(glyph)
+    }
+}
+
+const OVERDUE: Color32 = Color32::from_rgb(235, 65, 104);
+
+fn overdue_badge(p: &Painter, label: &mut Rect, count: usize) {
+    let font = bold_font(11.);
+    let text = p.layout_no_wrap(count.to_string(), font.clone(), Color32::WHITE);
+    let width = (text.size().x + 9.).max(19.);
+    let center = label.right_center() - vec2(width / 2., 0.);
+    let badge = Rect::from_center_size(center, vec2(width, 15.));
+    p.rect_filled(badge, 8, OVERDUE);
+    p.galley(
+        pos2(center.x - text.size().x / 2., label_top(p, center.y, font)),
+        text,
+        Color32::WHITE,
+    );
+    label.max.x = badge.left() - 5.;
+}
+
+fn nav<'a>(
     ui: &mut Ui,
-    glyph: &str,
+    icon: impl Into<NavIcon<'a>>,
     title: &str,
     count: Option<usize>,
     active: bool,
     level: Level,
 ) -> Response {
-    let colors = palette(ui.ctx());
+    let planner = matches!(level, Level::Planner { .. });
+    let narrow = matches!(level, Level::Rail | Level::Planner { narrow: true });
+    let colors = if planner {
+        tasks::palette(ui.ctx())
+    } else {
+        palette(ui.ctx())
+    };
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ui.spacing().interact_size.y));
     let id = ui.make_persistent_id(("navigation", title));
     let mut hit = rect;
@@ -207,22 +252,46 @@ fn nav(
     let hovered = response.hovered() || response.has_focus();
     rail_highlight(ui, id, rect, active, hovered, colors);
     let center = match level {
-        Level::Rail => rect.center(),
+        _ if narrow => rect.center(),
+        Level::Planner { .. } => rect.left_center() + vec2(14., 0.),
         Level::Child => rect.left_center() + vec2(40., 0.),
         _ => rect.left_center() + vec2(26., 0.),
     };
-    controls::glyph(
-        p,
-        center,
-        glyph,
-        if level == Level::Child { 15.5 } else { 17. },
-        rail_ink(colors, glyph, active || hovered),
-    );
-    if level == Level::Rail {
+    let overdue = match icon.into() {
+        NavIcon::Glyph(glyph) => {
+            let ink = if planner && !hovered {
+                colors.rail_muted
+            } else {
+                rail_ink(colors, glyph, active || hovered)
+            };
+            controls::glyph(
+                p,
+                center,
+                glyph,
+                if level == Level::Child { 15.5 } else { 17. },
+                ink,
+            );
+            0
+        }
+        NavIcon::Scope(scope, overdue) => {
+            planner::scope_icon(p, center, 14., scope, colors);
+            overdue
+        }
+    };
+    let response = if overdue > 0 {
+        response.on_hover_text(format!("{title} · Просрочено: {overdue}"))
+    } else {
+        response
+    };
+    if narrow {
+        if overdue > 0 {
+            p.circle_filled(center + vec2(9., -6.), 3., OVERDUE);
+            return response;
+        }
         return response.on_hover_text(title);
     }
     let mut label = rect;
-    label.min.x = center.x + 16.;
+    label.min.x = center.x + if planner { 14. } else { 16. };
     label.max.x -= 8.;
     if let Some(count) = count {
         let font = FontId::proportional(12.);
@@ -232,7 +301,7 @@ fn nav(
             Align2::RIGHT_TOP,
             count,
             font,
-            if active {
+            if active && !planner {
                 colors.rail_text
             } else {
                 colors.rail_muted
@@ -240,12 +309,15 @@ fn nav(
         );
         label.max.x = badge.left() - 5.;
     }
+    if overdue > 0 {
+        overdue_badge(p, &mut label, overdue);
+    }
     let size = if level == Level::Child || rect.width() < 169. {
         13.
     } else {
         14.
     };
-    let font = if active || level == Level::Section {
+    let font = if !planner && (active || level == Level::Section) {
         bold_font(size)
     } else {
         FontId::proportional(size)
@@ -255,12 +327,8 @@ fn nav(
     } else {
         colors.rail_text
     };
-    line(p, label, title, font, text);
-    if p.layout_no_wrap(title.to_owned(), FontId::proportional(size), text)
-        .size()
-        .x
-        > label.width()
-    {
+    line(p, label, title, font.clone(), text);
+    if overdue == 0 && p.layout_no_wrap(title.to_owned(), font, text).size().x > label.width() {
         response.on_hover_text(title)
     } else {
         response
@@ -273,17 +341,11 @@ fn rail_ink(c: Palette, glyph: &str, hot: bool) -> Color32 {
     let tint = |bright, dim| if dark { bright } else { dim };
     match glyph {
         icon::NOTE => c.rail_accent,
-        icon::TRAY | icon::CHECK_CIRCLE => tint(
+        icon::CHECK_CIRCLE => tint(
             Color32::from_rgb(149, 188, 250),
             Color32::from_rgb(53, 101, 175),
         ),
-        icon::SUN => tint(Color32::from_rgb(248, 202, 121), c.gold),
-        icon::MOON => tint(
-            Color32::from_rgb(199, 176, 252),
-            Color32::from_rgb(123, 87, 185),
-        ),
-        icon::CALENDAR => tint(Color32::from_rgb(243, 160, 176), c.red),
-        icon::PAPERCLIP | icon::BOOK_OPEN => tint(
+        icon::PAPERCLIP => tint(
             Color32::from_rgb(148, 212, 201),
             Color32::from_rgb(28, 128, 119),
         ),
@@ -394,34 +456,118 @@ pub(in crate::ui) fn note_filters(app: &mut App, ui: &mut Ui, rail: bool) {
     }
 }
 
-pub(in crate::ui) fn task_scopes(app: &mut App, ui: &mut Ui) {
-    for (scope, title) in tasks::SCOPES {
-        let glyph = match scope {
-            tasks::Scope::Active | tasks::Scope::Place(_) => continue,
-            tasks::Scope::Inbox => icon::TRAY,
-            tasks::Scope::Today => icon::SUN,
-            tasks::Scope::Upcoming => icon::CALENDAR,
-            tasks::Scope::Backlog => icon::STACK,
-            tasks::Scope::Someday => icon::MOON,
-            tasks::Scope::Done => icon::BOOK_OPEN,
-        };
-        let active = app.task_filter() && app.tasks.scope() == scope;
-        let count = (app.counters.tasks == stash::location::TaskCounter::BySection)
-            .then(|| {
-                app.tasks.scope_count(
-                    scope,
-                    if app.task_filter() {
-                        &app.tasks.tag
+/// Planner links are peers. The two library links stay visible even when
+/// projects fill the scroll area.
+fn planner_sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool, c: Palette) {
+    use stash::location::TaskCounter;
+    let level = Level::Planner { narrow };
+    app.tag_menu.take();
+    ui.spacing_mut().item_spacing.y = 1.;
+    ui.spacing_mut().interact_size.y = 24.;
+    sidebar_header(app, ui, narrow, can_expand, c);
+    ui.add_space(9.);
+    // The divider and buttons line up with the 42-point planner toolbar.
+    let controls = if narrow { 58. } else { 29. };
+    let links = 2. * (ui.spacing().interact_size.y + ui.spacing().item_spacing.y);
+    let height = (ui.available_height() - links - 18. - controls).max(0.);
+    ScrollArea::vertical()
+        .id_salt("planner-lists")
+        .min_scrolled_height(0.)
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // A project pill filters that project only. An explicit tag
+            // from the shared overview still applies across schedule lists.
+            let in_project = app.tasks.place().is_some();
+            for (scope, title) in tasks::SCOPES {
+                if matches!(scope, tasks::Scope::Active | tasks::Scope::Place(_)) {
+                    continue;
+                }
+                if scope == tasks::Scope::Done {
+                    ui.add_space(12.);
+                }
+                let count = (app.counters.tasks == TaskCounter::BySection)
+                    .then(|| {
+                        app.tasks
+                            .scope_count(scope, if in_project { "" } else { &app.tasks.tag })
+                    })
+                    .filter(|n| *n > 0);
+                let overdue =
+                    if scope == tasks::Scope::Today && app.counters.tasks != TaskCounter::Hidden {
+                        app.tasks.overdue_count(ui.ctx())
                     } else {
-                        ""
-                    },
+                        0
+                    };
+                if nav(
+                    ui,
+                    NavIcon::Scope(scope, overdue),
+                    title,
+                    count,
+                    app.tasks.scope() == scope,
+                    level,
                 )
-            })
-            .filter(|n| *n > 0);
-        if nav(ui, glyph, title, count, active, Level::Child).clicked() {
-            app.open_tasks();
-            app.tasks.set_scope(scope);
-        }
+                .clicked()
+                {
+                    app.open_tasks();
+                    if in_project {
+                        app.tasks.tag.clear();
+                    }
+                    app.tasks.set_scope(scope);
+                }
+            }
+            if !narrow && !app.planner.places.is_empty() {
+                ui.add_space(13.);
+                planner::sidebar(app, ui, c);
+            }
+        });
+    ui.add_space(3.);
+    if nav(
+        ui,
+        icon::NOTE,
+        "Заметки",
+        app.counters.entries.then_some(app.catalog.count),
+        false,
+        level,
+    )
+    .clicked()
+    {
+        app.open_notes();
+        ui.data_mut(|d| d.insert_temp(Id::new(("fold-section", "notes")), true));
+    }
+    if nav(
+        ui,
+        icon::PAPERCLIP,
+        "Файлы",
+        app.counters.files.then_some(app.catalog.files),
+        false,
+        level,
+    )
+    .clicked()
+    {
+        app.open_files();
+        ui.data_mut(|d| d.insert_temp(Id::new(("fold-section", "files")), true));
+    }
+    let (_, divider) = ui.allocate_space(vec2(ui.available_width(), 12.));
+    ui.painter().hline(
+        divider.left() - 10. ..=divider.right() + 10.,
+        divider.center().y,
+        Stroke::new(1_f32, mix(c.rail, c.rail_text, 11)),
+    );
+    let (_, mut row) = ui.allocate_space(vec2(ui.available_width(), 28.));
+    let mut menu = row;
+    if narrow {
+        row = ui.allocate_space(vec2(ui.available_width(), 28.)).1;
+    } else {
+        menu.max.x -= 32.;
+    }
+    planner::add_menu(ui, menu, narrow, c);
+    let settings = if narrow {
+        row.center()
+    } else {
+        row.right_center() - vec2(14., 0.)
+    };
+    if rail_button(ui, settings, icon::SLIDERS_HORIZONTAL, "Настройки", c) {
+        app.open_settings();
     }
 }
 
@@ -446,7 +592,13 @@ pub(in crate::ui) fn files_link(app: &mut App, ui: &mut Ui, rail: bool) {
     if files.clicked() {
         app.open_files();
     }
-    if (rail || section_arrow(ui, &files, "files", false))
+    if (rail
+        || section_arrow(
+            ui,
+            &files,
+            "files",
+            matches!(app.page, Page::Files | Page::Gallery),
+        ))
         && nav(
             ui,
             icon::IMAGES,
@@ -461,9 +613,12 @@ pub(in crate::ui) fn files_link(app: &mut App, ui: &mut Ui, rail: bool) {
     }
 }
 
-pub(super) fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
-    let colors = palette(ui.ctx());
+pub(super) fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool, colors: Palette) {
     let h = ui.available_height();
+    if app.task_filter() {
+        planner_sidebar(app, ui, narrow, can_expand, colors);
+        return;
+    }
     let row = if narrow {
         (h / 13.).clamp(21., 35.)
     } else {
@@ -471,7 +626,7 @@ pub(super) fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool
     };
     ui.spacing_mut().item_spacing.y = 1.;
     ui.spacing_mut().interact_size.y = row;
-    sidebar_header(app, ui, narrow, can_expand);
+    sidebar_header(app, ui, narrow, can_expand, colors);
     ui.add_space(if h > 580. { 10. } else { 4. });
     // Main navigation scrolls with the tree. Archive and Trash stay anchored
     // even with all six lists and a long branch of languages expanded.
@@ -489,8 +644,7 @@ pub(super) fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool
         )
         .clicked()
         {
-            app.open_tasks();
-            app.tasks.set_scope(tasks::Scope::Active);
+            app.return_to_planner();
         }
         notes_start(app, ui, true, true);
         note_filter(app, ui, Level::Rail, Filter::Snippets);

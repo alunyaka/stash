@@ -703,6 +703,21 @@ impl App {
         self.tasks.show_place(id);
     }
 
+    pub(crate) fn return_to_planner(&mut self) {
+        if self.editing() || self.edit_tags || self.tasks.editing() || self.moving() {
+            return;
+        }
+        self.end_selection();
+        if self
+            .tasks
+            .place()
+            .is_some_and(|id| self.planner.place(id).is_none())
+        {
+            self.tasks.today();
+        }
+        self.navigate(Page::Tasks);
+    }
+
     pub(crate) fn open_tasks(&mut self) {
         if self.editing() || self.edit_tags || self.tasks.editing() || self.moving() {
             return;
@@ -2526,7 +2541,7 @@ impl App {
             } else if ctrl(Key::N) {
                 self.new_planner_task();
             } else if ctrl(Key::F) {
-                ctx.memory_mut(|m| m.request_focus(egui::Id::new("task-search")));
+                self.tasks.focus_search(ctx);
             }
         } else if self.page == Page::Tag {
             if ctrl(Key::N) {

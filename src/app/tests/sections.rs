@@ -88,16 +88,20 @@ fn opening_sections_resets_implicit_filters_but_keeps_explicit_ctrl_clicks() {
     assert_eq!(s.app.tasks.open_count(), 3);
     click_label(&mut s, "проект");
     assert!(s.app.page == Page::Tag);
+    click_label(&mut s, "Задачи");
     click_label(&mut s, "Входящие");
     assert!(s.app.tasks.tag.is_empty());
     assert!(s.app.page == Page::Tasks);
     assert!(painted_text(&mut s, "Посторонняя").is_some());
-    let project = tag_pos(&s, "проект");
-    click_with(&mut s, project, egui::PointerButton::Primary, CTRL);
+    click_label(&mut s, "Заметки");
+    click_label(&mut s, "проект");
+    let section = widget_pos(&s, ("tag-section", 1_usize));
+    click(&mut s, section, egui::PointerButton::Primary);
     assert_eq!(s.app.tasks.tag, "проект");
     assert!(painted_text(&mut s, "Без срока").is_some());
     assert!(painted_text(&mut s, "Вложенная задача").is_some());
     assert!(painted_text(&mut s, "Посторонняя").is_none());
+    click_label(&mut s, "Заметки");
     click_label(&mut s, "Сниппеты");
     assert_eq!(s.app.filter, Filter::Snippets);
     assert_eq!(s.app.query, "#snippets");
@@ -513,7 +517,11 @@ fn sidebar_counters_show_only_requested_totals_and_apply_on_confirmation() {
     click_label(&mut s, "Применить");
     assert_eq!(s.app.counters.tasks, TaskCounter::BySection);
     assert_eq!(s.app.location.sidebar_counters(), s.app.counters);
-    assert_eq!(badges(&mut s), [1, 1, 0, 1]);
+    assert_eq!(badges(&mut s), [1, 0, 1]);
+    click_label(&mut s, "Задачи");
+    // Today has both a total and a separate overdue badge. No tags or
+    // snippet-language totals belong to the planner.
+    assert_eq!(badges(&mut s), [1, 1]);
 
     open(&mut s);
     click_label(&mut s, "По умолчанию");
@@ -524,6 +532,8 @@ fn sidebar_counters_show_only_requested_totals_and_apply_on_confirmation() {
         SidebarCounters::default()
     );
     s.app.counters.tasks = TaskCounter::Hidden;
+    assert!(badges(&mut s).is_empty());
+    click_label(&mut s, "Заметки");
     s.app.counters.files = true;
     s.app.counters.trash = true;
     assert_eq!(badges(&mut s), [0, 0]);
@@ -568,6 +578,7 @@ fn files_with_exclusive_tags_also_open_in_the_shared_overview() {
 fn planner_area_project_creation_collapse_rename_and_delete_preserve_the_task() {
     let mut s = Session::new();
     resize_main_window(&mut s, 1210., 855.);
+    click_label(&mut s, "Задачи");
     let pos = widget_pos(&s, "add-place");
     click(&mut s, pos, egui::PointerButton::Primary);
     click_label(&mut s, "Новая область");
@@ -593,6 +604,18 @@ fn planner_area_project_creation_collapse_rename_and_delete_preserve_the_task() 
     let project = s.app.tasks.place().unwrap();
     assert_ne!(area, project);
     assert_eq!(s.app.planner.place(project).unwrap().area, Some(area));
+    for library in ["Заметки", "Файлы"] {
+        click_label(&mut s, library);
+        assert!(if library == "Файлы" {
+            s.app.page == Page::Files
+        } else {
+            s.app.page == Page::List
+        });
+        assert!(painted_text(&mut s, "Обновление").is_none());
+        click_label(&mut s, "Задачи");
+        assert!(s.app.page == Page::Tasks);
+        assert_eq!(s.app.tasks.place(), Some(project));
+    }
     let fold = widget_pos(&s, ("area-closed", area));
     for visible in [false, true] {
         click(&mut s, fold, egui::PointerButton::Primary);
@@ -614,7 +637,7 @@ fn planner_area_project_creation_collapse_rename_and_delete_preserve_the_task() 
         .insert_at(
             &Draft {
                 body: "Выставить счёт".into(),
-                tags: vec!["tasks".into()],
+                tags: vec!["tasks".into(), "согласование".into()],
                 ..Default::default()
             },
             Some(stash::store::planner::Location {
@@ -626,6 +649,12 @@ fn planner_area_project_creation_collapse_rename_and_delete_preserve_the_task() 
     s.app.changed();
     s.frame(RawInput::default());
     assert_eq!(s.app.planner.progress(project), (0, 1));
+    click_label(&mut s, "согласование");
+    assert_eq!(s.app.tasks.tag, "согласование");
+    click_label(&mut s, "Сегодня");
+    assert!(s.app.tasks.tag.is_empty());
+    click_label(&mut s, "Поставка");
+    assert_eq!(s.app.tasks.place(), Some(project));
     menu(&mut s, project, "Удалить");
     click_label(&mut s, "Удалить");
     assert!(s.app.planner.place(project).is_none());
@@ -652,4 +681,40 @@ fn planner_keeps_navigation_on_a_compact_window_and_ctrl_n_starts_quick_entry() 
     s.key(CTRL, Key::N);
     assert!(s.app.quick.visible());
     assert!(!s.app.tasks.editing());
+}
+
+#[test]
+fn planner_keeps_the_library_and_list_creation_reachable_below_long_project_lists() {
+    let mut s = Session::new();
+    resize_main_window(&mut s, 680., 420.);
+    s.app.return_to_planner();
+    let footer = |s: &mut Session| {
+        [
+            label_pos(s, "Заметки", 0.),
+            label_pos(s, "Файлы", 0.),
+            label_pos(s, "Новый список", 0.),
+        ]
+    };
+    let initial = footer(&mut s);
+    assert_eq!(
+        widget_pos(&s, "add-place").y,
+        widget_pos(&s, "planner-add").y
+    );
+    assert!(initial[0].y < initial[1].y && initial[1].y < initial[2].y && initial[2].y < 420.);
+    {
+        let mut db = s.app.db.lock().unwrap();
+        let area = db.add_place("Работа", false, None).unwrap();
+        for i in 0..25 {
+            db.add_place(&format!("Проект {i}"), true, Some(area))
+                .unwrap();
+        }
+    }
+    s.app.changed();
+    assert_eq!(footer(&mut s), initial);
+    click(&mut s, initial[1], egui::PointerButton::Primary);
+    assert!(s.app.page == Page::Files);
+    click_label(&mut s, egui_phosphor::regular::CHECK_CIRCLE);
+    assert!(s.app.page == Page::Tasks);
+    click(&mut s, initial[0], egui::PointerButton::Primary);
+    assert!(s.app.page == Page::List);
 }

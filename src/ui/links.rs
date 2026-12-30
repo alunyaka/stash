@@ -618,13 +618,22 @@ pub(super) fn task_heading(ui: &mut Ui, task: &crate::store::tasks::Task, c: Pal
         .clicked()
 }
 
-pub(super) fn task_title(ui: &Ui, area: Rect, title: &str, source: Target, done: bool, c: Palette) {
-    let (mut job, names) = task_text(title, FontId::proportional(16.), done, c);
+pub(super) fn task_title(
+    ui: &Ui,
+    area: Rect,
+    title: &str,
+    source: Target,
+    done: bool,
+    c: Palette,
+) -> f32 {
+    let (mut job, names) = task_text(title, FontId::proportional(14.5), done, c);
     job.wrap.max_width = area.width().max(1.);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(job);
+    let width = galley.size().x;
     paint_task(ui, area, galley, &names, source, c);
+    width
 }
 
 fn paint_task(

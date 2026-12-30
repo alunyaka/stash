@@ -12,6 +12,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             area INTEGER REFERENCES places(id) ON DELETE SET NULL,
             CHECK(project OR area IS NULL)
         );
+        CREATE TABLE IF NOT EXISTS place_descriptions (
+            place INTEGER PRIMARY KEY REFERENCES places(id) ON DELETE CASCADE,
+            description TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS sections (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
@@ -53,6 +57,10 @@ pub struct Planner {
     pub sections: Vec<Section>,
     pub locations: HashMap<i64, Location>,
     counts: HashMap<i64, (usize, usize)>,
+    descriptions: HashMap<i64, String>,
+    // Labels on tasks filed directly here. The flag excludes journal-only
+    // labels while completed tasks are hidden.
+    tags: HashMap<i64, Vec<(String, bool)>>,
 }
 
 impl Planner {
@@ -67,6 +75,53 @@ impl Planner {
     }
     pub fn progress(&self, id: i64) -> (usize, usize) {
         self.counts.get(&id).copied().unwrap_or_default()
+    }
+
+    pub fn tags(&self, id: i64, show_completed: bool) -> impl Iterator<Item = &str> {
+        self.tags
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter(move |(_, active)| show_completed || *active)
+            .map(|(tag, _)| tag.as_str())
+    }
+
+    pub fn description(&self, id: i64) -> &str {
+        self.descriptions.get(&id).map_or("", String::as_str)
+    }
+
+    /// Commit an inline edit without rebuilding the agenda. Compare against
+    /// the displayed version so a stale editor cannot overwrite a newer edit.
+    pub fn save_description(&mut self, db: &mut Store, id: i64, text: &str) -> Result<()> {
+        let previous = self.description(id);
+        if text == previous {
+            return Ok(());
+        }
+        let changed = if previous.is_empty() {
+            db.db
+                .prepare_cached(
+                    "INSERT INTO place_descriptions(place,description) VALUES(?,?)
+                 ON CONFLICT(place) DO NOTHING",
+                )?
+                .execute(params![id, text])?
+        } else if text.is_empty() {
+            db.db
+                .prepare_cached("DELETE FROM place_descriptions WHERE place=? AND description=?")?
+                .execute(params![id, previous])?
+        } else {
+            db.db
+                .prepare_cached(
+                    "UPDATE place_descriptions SET description=? WHERE place=? AND description=?",
+                )?
+                .execute(params![text, id, previous])?
+        };
+        ensure!(changed == 1, "Описание уже изменено или список удалён");
+        if text.is_empty() {
+            self.descriptions.remove(&id);
+        } else {
+            self.descriptions.insert(id, text.to_owned());
+        }
+        Ok(())
     }
 }
 
@@ -149,6 +204,13 @@ impl Store {
 
     pub fn planner(&self, tasks: &[tasks::Task]) -> Result<Planner> {
         let mut view = self.places()?;
+        let mut descriptions = self
+            .db
+            .prepare_cached("SELECT place,description FROM place_descriptions")?;
+        for row in descriptions.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (id, text) = row?;
+            view.descriptions.insert(id, text);
+        }
         let mut locations = self
             .db
             .prepare_cached("SELECT entry_id,place,section FROM task_locations")?;
@@ -167,10 +229,19 @@ impl Store {
         // The agenda contains active entries, including the journal. Archived
         // and trashed entries keep their location for restoration.
         let mut seen = HashSet::new();
+        let mut tags = std::collections::BTreeMap::new();
         for task in tasks {
             let Some(loc) = view.location(task.entry_id) else {
                 continue;
             };
+            for tag in task.tags.iter().chain(&task.inherited_tags) {
+                if !crate::tags::builtin(tag) {
+                    let (_, active) = tags
+                        .entry((loc.place, tag.to_lowercase()))
+                        .or_insert((tag, false));
+                    *active |= !task.done;
+                }
+            }
             if !seen.insert(task.entry_id) {
                 continue;
             }
@@ -180,6 +251,12 @@ impl Store {
                 *done += usize::from(task.done);
                 *total += 1;
             }
+        }
+        for ((place, _), (tag, active)) in tags {
+            view.tags
+                .entry(place)
+                .or_default()
+                .push((tag.clone(), active));
         }
         Ok(view)
     }
@@ -281,6 +358,86 @@ mod tests {
         let (links, mut tasks, mut catalog) = db.refresh_index(&mut index)?;
         index.agenda(&links, &mut tasks, &mut catalog);
         db.planner(&tasks)
+    }
+
+    #[test]
+    fn descriptions_upgrade_reopen_and_reject_stale_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let area = db.add_place("Дом", false, None)?;
+        let project = db.add_place("Поездка", true, Some(area))?;
+        // A library from 0.5.0 has the places but no description table.
+        db.db.execute("DROP TABLE place_descriptions", [])?;
+        drop(db);
+        let mut db = Store::open(dir.path())?;
+        let mut current = snapshot(&db)?;
+        let mut stale = snapshot(&db)?;
+        assert_eq!(current.description(project), "");
+        current.save_description(&mut db, project, "Июнь")?;
+        assert!(stale.save_description(&mut db, project, "Июль").is_err());
+        let mut stale = snapshot(&db)?;
+        let plan = "Июнь, 14–22\nПосмотреть [[Билеты]]";
+        current.save_description(&mut db, project, plan)?;
+        assert!(stale.save_description(&mut db, project, "").is_err());
+        assert!(stale.save_description(&mut db, project, "Август").is_err());
+        assert_eq!(stale.description(project), "Июнь");
+        current.save_description(&mut db, area, "Личное")?;
+        db.rename_place(project, "Рим", Some(area))?;
+        drop(db);
+        let mut db = Store::open(dir.path())?;
+        let mut view = snapshot(&db)?;
+        assert_eq!(view.description(project), plan);
+        assert_eq!(view.description(area), "Личное");
+        view.save_description(&mut db, area, "")?;
+        db.delete_place(project)?;
+        assert!(snapshot(&db)?.descriptions.is_empty());
+        assert!(view.save_description(&mut db, project, "Старое").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn filters_use_local_task_and_inherited_tags_and_follow_completion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let area = db.add_place("Дом", false, None)?;
+        let place = db.add_place("Рим", true, Some(area))?;
+        let loc = Location {
+            place,
+            section: None,
+        };
+        let note = db.insert(&Draft {
+            body: "Подготовка #семья".into(),
+            ..Default::default()
+        })?;
+        let first = db.insert_placed_task(&task("Купить билеты #важно"), Some(note), loc)?;
+        db.insert_at(&task("Заказ #ВАЖНО"), Some(loc))?;
+        db.insert_at(
+            &task("Уборка #потом"),
+            Some(Location {
+                place: area,
+                section: None,
+            }),
+        )?;
+        let tags = |v: &Planner, place, show_done| {
+            v.tags(place, show_done)
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>()
+        };
+        let view = snapshot(&db)?;
+        assert_eq!(tags(&view, place, false), ["важно", "семья"]);
+        assert_eq!(tags(&view, area, false), ["потом"]);
+        let task = db
+            .tasks()?
+            .into_iter()
+            .find(|t| t.entry_id == first)
+            .unwrap();
+        db.set_task_done(&task, true)?;
+        let view = snapshot(&db)?;
+        assert_eq!(tags(&view, place, false), ["важно"]);
+        assert_eq!(tags(&view, place, true), ["важно", "семья"]);
+        db.change_shelf(&[first], ShelfAction::Trash, 4)?;
+        assert_eq!(tags(&snapshot(&db)?, place, true), ["важно"]);
+        Ok(())
     }
 
     #[test]

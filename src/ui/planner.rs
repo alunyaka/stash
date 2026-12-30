@@ -2,6 +2,89 @@
 use super::*;
 use stash::store::planner::Place;
 
+/// Draw at the same optical size in the sidebar and the larger list heading.
+/// Coordinates use a 16-point square so the shapes stay crisp on HiDPI screens.
+pub(super) fn scope_icon(p: &Painter, center: Pos2, size: f32, scope: tasks::Scope, c: Palette) {
+    use tasks::Scope;
+    let scale = size / 16.;
+    let at = |x: f32, y: f32| center + vec2(x - 8., y - 8.) * scale;
+    let fill = |l, t, r, b, radius: f32, color| {
+        p.rect_filled(
+            Rect::from_min_max(at(l, t), at(r, b)),
+            radius * scale,
+            color,
+        );
+    };
+    let white = Color32::WHITE;
+    match scope {
+        Scope::Inbox => {
+            let blue = Color32::from_rgb(0, 175, 234);
+            fill(0.5, 0.5, 15.5, 15.5, 2., blue);
+            fill(2.8, 3.1, 13.2, 9.5, 0.7, white);
+            fill(5., 8., 11., 12.3, 1., white);
+        }
+        Scope::Today => {
+            let gold = Color32::from_rgb(251, 208, 2);
+            // One fill for all five points. Antialias only the outer edge,
+            // otherwise the larger heading icon shows seams between rays.
+            let mut mesh = Mesh::default();
+            mesh.colored_vertex(center, gold);
+            let mut outline = Vec::with_capacity(10);
+            for i in 0..10 {
+                let angle = std::f32::consts::PI * (i as f32 / 5. - 0.5);
+                let radius = if i % 2 == 0 { 8.1 } else { 4.25 };
+                let point = at(8., 8.6) + Vec2::angled(angle) * radius * scale;
+                outline.push(point);
+                mesh.colored_vertex(point, gold);
+                mesh.add_triangle(0, i + 1, (i + 1) % 10 + 1);
+            }
+            p.add(mesh);
+            p.add(Shape::closed_line(outline, Stroke::new(scale, gold)));
+        }
+        Scope::Upcoming => {
+            let red = Color32::from_rgb(232, 56, 86);
+            fill(0., 1., 16., 15., 2.5, red);
+            fill(1.6, 5.4, 14.4, 13.5, 1., white);
+            for x in [5., 11.] {
+                fill(x - 0.8, 0., x + 0.8, 3., 1., red);
+            }
+            for x in [5., 8., 11.] {
+                for y in [8., 11.] {
+                    p.circle_filled(at(x, y), 0.84 * scale, Color32::from_gray(133));
+                }
+            }
+        }
+        Scope::Backlog => {
+            let teal = Color32::from_rgb(40, 157, 150);
+            for y in [8., 4., 0.] {
+                p.add(Shape::convex_polygon(
+                    vec![at(0., y + 4.), at(8., y), at(16., y + 4.), at(8., y + 8.)],
+                    teal,
+                    Stroke::new(0.95 * scale, white),
+                ));
+            }
+        }
+        Scope::Someday => {
+            fill(1.5, 4., 14.5, 14.5, 1.2, Color32::from_rgb(201, 176, 101));
+            fill(0., 1., 16., 4., 0.8, Color32::from_rgb(178, 149, 77));
+            fill(1.5, 4., 14.5, 4.7, 0., white);
+            fill(5., 7., 11., 8.6, 0.8, white);
+        }
+        Scope::Done => {
+            let green = Color32::from_rgb(65, 177, 81);
+            fill(1.5, 0., 14.5, 16., 2., green);
+            fill(3.3, 1.4, 12.9, 2.5, 0.5, white);
+            p.add(Shape::line(
+                vec![at(4.6, 9.), at(7., 11.3), at(11.5, 6.2)],
+                Stroke::new(1.4 * scale, white),
+            ));
+        }
+        Scope::Active | Scope::Place(_) => {
+            controls::glyph(p, center, icon::CHECK_CIRCLE, size, c.accent)
+        }
+    }
+}
+
 pub(super) fn ring(
     painter: &Painter,
     center: Pos2,
@@ -66,8 +149,7 @@ fn open(ui: &Ui, form: Dialog) {
     });
 }
 
-fn add_menu(ui: &mut Ui, c: Palette) {
-    let (_, head) = ui.allocate_space(vec2(ui.available_width(), list::SECTION_HEIGHT));
+pub(super) fn add_menu(ui: &mut Ui, head: Rect, narrow: bool, c: Palette) {
     let add = ui
         .interact(head, Id::new("add-place"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -80,42 +162,60 @@ fn add_menu(ui: &mut Ui, c: Palette) {
     });
     let hot = add.hovered() || add.has_focus();
     list::rail_highlight(ui, add.id, head, false, hot, c);
-    let ink = if hot { c.rail_title } else { c.rail_muted };
-    list::line(
-        ui.painter(),
-        Rect::from_min_max(head.min + vec2(16., 0.), head.max - vec2(32., 0.)),
-        "ПРОЕКТЫ",
-        bold_font(12.5),
-        ink,
-    );
+    let ink = if hot { c.rail_title } else { c.rail_text };
+    if !narrow {
+        list::line(
+            ui.painter(),
+            Rect::from_min_max(head.min + vec2(28., 0.), head.max),
+            "Новый список",
+            FontId::proportional(13.),
+            ink,
+        );
+    }
     controls::glyph(
         ui.painter(),
-        head.right_center() - vec2(20., 0.),
+        if narrow {
+            head.center()
+        } else {
+            head.left_center() + vec2(14., 0.)
+        },
         icon::PLUS,
-        18.,
+        15.,
         ink,
     );
+    let add = if narrow {
+        add.on_hover_text("Новый список")
+    } else {
+        add
+    };
     let popup = add.id.with("menu");
     if add.clicked() {
         ui.memory_mut(|m| m.toggle_popup(popup));
     }
-    popup_below_widget(ui, popup, &add, PopupCloseBehavior::CloseOnClick, |ui| {
-        ui.set_width(204.);
-        for (project, title, glyph) in [
-            (true, "Новый проект", icon::CIRCLE_HALF),
-            (false, "Новая область", icon::FOLDER_SIMPLE),
-        ] {
-            if list::menu_button(ui, glyph, title, c.ink) {
-                open(
-                    ui,
-                    Dialog {
-                        project,
-                        ..Default::default()
-                    },
-                );
+    popup_above_or_below_widget(
+        ui,
+        popup,
+        &add,
+        AboveOrBelow::Above,
+        PopupCloseBehavior::CloseOnClick,
+        |ui| {
+            ui.set_width(204.);
+            for (project, title, glyph) in [
+                (true, "Новый проект", icon::CIRCLE_HALF),
+                (false, "Новая область", icon::CUBE),
+            ] {
+                if list::menu_button(ui, glyph, title, c.ink) {
+                    open(
+                        ui,
+                        Dialog {
+                            project,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 fn fold_key(id: i64) -> Id {
@@ -129,13 +229,14 @@ fn item(app: &App, ui: &mut Ui, place: &Place, c: Palette, has_projects: bool) -
     }
     let selected = app.page == Page::Tasks && app.tasks.place() == Some(place.id);
     let mut hit = area;
+    let mut disclosure = None;
     if has_projects {
         let fold = fold_key(place.id);
         let mut closed = ui.data(|d| d.get_temp(fold)).unwrap_or(false);
-        hit.min.x += 19.;
+        hit.max.x -= 24.;
         let arrow = ui
             .interact(
-                Rect::from_min_max(area.min, hit.left_bottom()),
+                Rect::from_min_max(hit.right_top(), area.max),
                 fold,
                 Sense::click(),
             )
@@ -144,17 +245,13 @@ fn item(app: &App, ui: &mut Ui, place: &Place, c: Palette, has_projects: bool) -
             closed = !closed;
             ui.data_mut(|d| d.insert_temp(fold, closed));
         }
-        controls::glyph(
-            ui.painter(),
-            area.left_center() + vec2(9., 0.),
-            if closed {
-                icon::CARET_RIGHT
-            } else {
-                icon::CARET_DOWN
-            },
-            12.,
-            c.rail_muted,
-        );
+        let label = if closed {
+            "Развернуть область"
+        } else {
+            "Свернуть область"
+        };
+        arrow.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+        disclosure = Some((arrow.on_hover_text(label), closed));
     }
     let row = ui
         .interact(hit, Id::new(("place", place.id)), Sense::click())
@@ -167,10 +264,28 @@ fn item(app: &App, ui: &mut Ui, place: &Place, c: Palette, has_projects: bool) -
             &place.title,
         )
     });
-    let hot = row.hovered() || row.has_focus();
+    let hot = row.hovered()
+        || row.has_focus()
+        || disclosure
+            .as_ref()
+            .is_some_and(|(arrow, _)| arrow.hovered() || arrow.has_focus());
     list::rail_highlight(ui, row.id, area, selected, hot, c);
-    let x = if place.area.is_some() { 40. } else { 26. };
-    let center = area.left_center() + vec2(x, 0.);
+    if let Some((arrow, closed)) = disclosure {
+        if closed || hot {
+            controls::glyph(
+                ui.painter(),
+                arrow.rect.center(),
+                if closed {
+                    icon::CARET_RIGHT
+                } else {
+                    icon::CARET_DOWN
+                },
+                12.,
+                c.rail_muted,
+            );
+        }
+    }
+    let center = area.left_center() + vec2(14., 0.);
     let color = if selected || hot {
         c.rail_title
     } else {
@@ -178,23 +293,33 @@ fn item(app: &App, ui: &mut Ui, place: &Place, c: Palette, has_projects: bool) -
     };
     if place.project {
         let progress = app.planner.progress(place.id);
-        ring(ui.painter(), center, 6.8, progress, c.rail_accent);
+        ring(
+            ui.painter(),
+            center,
+            6.4,
+            progress,
+            if selected {
+                c.rail_accent
+            } else {
+                c.rail_muted
+            },
+        );
         row.clone().on_hover_text(format!(
             "{} · Выполнено {} из {}",
             place.title, progress.0, progress.1
         ));
     } else {
-        controls::glyph(ui.painter(), center, icon::FOLDER_SIMPLE, 17., color);
+        controls::glyph(ui.painter(), center, icon::CUBE, 17., c.rail_muted);
         row.clone().on_hover_text(&place.title);
     }
     list::line(
         ui.painter(),
-        Rect::from_min_max(area.min + vec2(x + 16., 0.), area.max - vec2(8., 0.)),
+        Rect::from_min_max(hit.min + vec2(28., 0.), hit.max - vec2(5., 0.)),
         &place.title,
-        if selected || !place.project {
-            bold_font(13.)
+        if place.project {
+            FontId::proportional(14.)
         } else {
-            FontId::proportional(13.)
+            bold_font(14.)
         },
         color,
     );
@@ -233,7 +358,6 @@ fn item(app: &App, ui: &mut Ui, place: &Place, c: Palette, has_projects: bool) -
 }
 
 pub(super) fn sidebar(app: &mut App, ui: &mut Ui, c: Palette) {
-    add_menu(ui, c);
     let mut clicked = None;
     let mut children = std::collections::HashMap::<i64, Vec<&Place>>::new();
     for place in &app.planner.places {
@@ -241,7 +365,16 @@ pub(super) fn sidebar(app: &mut App, ui: &mut Ui, c: Palette) {
             children.entry(area).or_default().push(place);
         }
     }
-    for place in app.planner.places.iter().filter(|p| p.area.is_none()) {
+    for (index, place) in app
+        .planner
+        .places
+        .iter()
+        .filter(|p| p.area.is_none())
+        .enumerate()
+    {
+        if index > 0 && !place.project {
+            ui.add_space(11.);
+        }
         let nested = children.get(&place.id);
         if item(app, ui, place, c, nested.is_some()) {
             clicked = Some(place.id);
@@ -266,7 +399,7 @@ pub(super) fn modal(app: &mut App, ctx: &Context) {
     let Some(mut form) = ctx.data_mut(|d| d.remove_temp::<Dialog>(dialog())) else {
         return;
     };
-    let c = palette(ctx);
+    let c = tasks::palette(ctx);
     let mut cancel = false;
     let mut apply = false;
     let title = match (form.project, form.delete, form.id.is_some()) {
@@ -374,7 +507,7 @@ pub(super) fn modal(app: &mut App, ctx: &Context) {
                     }
                 } else if removed {
                     app.open_tasks();
-                    app.tasks.set_scope(tasks::Scope::Active);
+                    app.tasks.today();
                 }
                 ctx.request_repaint();
                 return;
