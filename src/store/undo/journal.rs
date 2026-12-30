@@ -3,8 +3,17 @@
 //! the bindings before SQLite deletes the edges and tombstones the names.
 use super::*;
 
+struct FileTags {
+    entry_id: i64,
+    position: usize,
+    folder: String,
+    before: String,
+    after: String,
+}
+
 #[derive(Default)]
 pub(super) struct RemovedLinks {
+    file_tags: Vec<FileTags>,
     nodes: Vec<(i64, i64, String, i64)>,
     edges: Vec<(i64, i64)>,
     names: Vec<(i64, String, Option<i64>)>,
@@ -22,6 +31,14 @@ pub(super) fn begin(db: &Connection) -> Result<()> {
          CREATE TEMP TABLE IF NOT EXISTS undo_names(source, name, node, PRIMARY KEY(source,name));
          CREATE TEMP TABLE IF NOT EXISTS undo_first_tasks(node PRIMARY KEY, slot);
          CREATE TEMP TABLE IF NOT EXISTS undo_added_edges(source, destination);
+         CREATE TEMP TABLE IF NOT EXISTS undo_file_tags(entry_id,position,tags,PRIMARY KEY(entry_id,position));
+         DELETE FROM temp.undo_file_tags;
+         CREATE TEMP TRIGGER IF NOT EXISTS undo_tags_delete BEFORE DELETE ON main.file_tags BEGIN
+           INSERT INTO undo_file_tags VALUES(old.entry_id,old.position,old.tags) ON CONFLICT DO NOTHING;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS undo_tags_insert BEFORE INSERT ON main.file_tags BEGIN
+           INSERT INTO undo_file_tags VALUES(new.entry_id,new.position,'') ON CONFLICT DO NOTHING;
+         END;
          DELETE FROM temp.undo_first_tasks;
          DELETE FROM temp.undo_added_edges;
          DELETE FROM temp.undo_nodes;
@@ -53,12 +70,32 @@ pub(super) fn begin(db: &Connection) -> Result<()> {
 
 pub(super) fn finish(db: &Connection) -> Result<RemovedLinks> {
     db.execute_batch(
-        "DROP TRIGGER temp.undo_wiki_delete;
+        "DROP TRIGGER temp.undo_tags_delete;
+         DROP TRIGGER temp.undo_tags_insert;
+         DROP TRIGGER temp.undo_wiki_delete;
          DROP TRIGGER temp.undo_wiki_edge;
          DROP TRIGGER temp.undo_wiki_name;
          DROP TRIGGER temp.undo_wiki_source;",
     )?;
     let mut saved = RemovedLinks::default();
+    let mut stmt = db.prepare(
+        "SELECT u.entry_id,u.position,e.folder,u.tags,coalesce(t.tags,'')
+         FROM temp.undo_file_tags u JOIN entries e ON u.entry_id=e.id
+         LEFT JOIN file_tags t ON t.entry_id=u.entry_id AND t.position=u.position
+         WHERE u.tags<>coalesce(t.tags,'')",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        saved.file_tags.push(FileTags {
+            entry_id: row.get(0)?,
+            position: row.get(1)?,
+            folder: row.get(2)?,
+            before: row.get(3)?,
+            after: row.get(4)?,
+        });
+    }
+    drop(rows);
+    db.execute("DELETE FROM temp.undo_file_tags", [])?;
     let mut stmt = db.prepare(
         "SELECT node,slot FROM temp.undo_first_tasks
         WHERE node NOT IN (SELECT id FROM temp.undo_nodes)",
@@ -93,7 +130,25 @@ pub(super) fn finish(db: &Connection) -> Result<RemovedLinks> {
 }
 
 impl RemovedLinks {
+    pub(super) fn files_changed(&self) -> bool {
+        !self.file_tags.is_empty()
+    }
+
     pub(super) fn restore(self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
+        for change in self.file_tags {
+            let (id, pos) = (change.entry_id, change.position);
+            ensure!(
+                tx.prepare_cached(
+                    "SELECT 1 FROM entries e JOIN files f ON f.entry_id=e.id
+                    LEFT JOIN file_tags t ON t.entry_id=f.entry_id AND t.position=f.position
+                    WHERE e.id=? AND f.position=? AND e.folder=? AND coalesce(t.tags,'')=?"
+                )?
+                .exists((id, pos, change.folder, change.after))?,
+                "Вложение или его теги уже изменились. Отмена недоступна."
+            );
+            file_tags::write(tx, id, pos, &change.before)?;
+        }
+
         // Promoting a checklist can combine a referenced note and an already
         // referenced first checkbox. Undo the copied edges and give that
         // checkbox its original identity before re-creating the note node.

@@ -1,5 +1,7 @@
 //! Attachment browser. A single note can contribute several independently named files.
 mod preview;
+mod tags;
+pub(crate) use tags::FileTags;
 pub(super) mod tools;
 
 use super::*;
@@ -330,6 +332,7 @@ enum Action {
     Source,
     Links,
     Rename,
+    Tags,
     Parent,
     Reveal,
     Image,
@@ -366,6 +369,11 @@ impl Action {
                 ctx,
                 crate::store::links::Target::File(item.entry_id, item.position),
             ),
+            Self::Tags => {
+                if !app.moving() && !app.editing() && app.confirm.is_none() {
+                    app.confirm = Some(Confirm::FileTags(FileTags::new(item)));
+                }
+            }
             Self::Rename => {
                 let file = item.file.clone();
                 app.begin_rename_file(item.entry_id, item.position, &file);
@@ -394,6 +402,7 @@ impl Action {
 const ACTIONS: &[(Action, &str, &str)] = &[
     (Action::Rename, icon::PENCIL, "Переименовать"),
     (Action::Parent, icon::ARROW_UP_RIGHT, "Открыть запись"),
+    (Action::Tags, icon::TAG, "Теги файла"),
     (Action::Links, icon::LINK, "Ссылки и обратные ссылки"),
     (Action::Reveal, icon::FOLDER_OPEN, "Показать в папке"),
     #[cfg(windows)]
@@ -441,8 +450,10 @@ fn row(
     // context menu always has all the actions.
     let actions = if area.width() < 268. {
         &ACTIONS[1..2]
-    } else if area.width() < 480. {
+    } else if area.width() < 328. {
         &ACTIONS[..2]
+    } else if area.width() < 512. {
+        &ACTIONS[..3]
     } else {
         ACTIONS
     };
@@ -506,6 +517,10 @@ fn row(
     } else {
         format!("{kind}   ·   {size}")
     };
+    let own_tags = tags::summary(item);
+    if !own_tags.is_empty() {
+        meta = format!("{own_tags}   ·   {meta}");
+    }
     if line.width() >= 260. {
         meta.push_str(&format!("   ·   {}", list::date(item.created_at)));
         if !item.title.is_empty() {
@@ -530,7 +545,11 @@ fn row(
         } else {
             CursorIcon::PointingHand
         })
-        .on_hover_text(attachment::hint(&file.name));
+        .on_hover_text(if own_tags.is_empty() {
+            attachment::hint(&file.name)
+        } else {
+            format!("{}\n{own_tags}", attachment::hint(&file.name))
+        });
 
     ui.scope_builder(
         UiBuilder::new()
@@ -905,6 +924,7 @@ mod tests {
                                 file: file.clone(),
                                 created_at: 0,
                                 title: "Запись".to_owned(),
+                                tags: Vec::new(),
                             };
                             let (r, choice) = row(ui, &item, &mut thumbs, false, palette(ctx));
                             if let Some(rect) = prev {

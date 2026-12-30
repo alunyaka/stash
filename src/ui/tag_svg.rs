@@ -30,6 +30,11 @@ pub(super) fn read(path: &Path) -> Result<(String, Vec<u8>)> {
 // Render the alpha mask once, in enough detail for high DPI. The foreground
 // tint is chosen at paint time, including for dark themes and selected rows.
 pub(super) fn mask(data: &[u8]) -> Result<ColorImage> {
+    mask_sized(data, 80)
+}
+
+pub(super) fn mask_sized(data: &[u8], side: u32) -> Result<ColorImage> {
+    let side = side.clamp(1, 80);
     ensure!(
         data.len() <= MAX_ICON_BYTES,
         "Выберите SVG размером до 64 КиБ."
@@ -91,13 +96,12 @@ pub(super) fn mask(data: &[u8]) -> Result<ColorImage> {
     };
     let tree = usvg::Tree::from_xmltree(&doc, &opt, &resolvers)
         .context("Не удалось отобразить SVG. Проверьте размеры и viewBox.")?;
-    const SIDE: u32 = 80;
     let size = tree.size();
-    let scale = SIDE as f32 / size.width().max(size.height());
+    let scale = side as f32 / size.width().max(size.height());
     ensure!(scale.is_finite(), "Проверьте размеры SVG.");
-    let x = (SIDE as f32 - size.width() * scale) / 2.;
-    let y = (SIDE as f32 - size.height() * scale) / 2.;
-    let mut pixmap = tiny_skia::Pixmap::new(SIDE, SIDE).unwrap();
+    let x = (side as f32 - size.width() * scale) / 2.;
+    let y = (side as f32 - size.height() * scale) / 2.;
+    let mut pixmap = tiny_skia::Pixmap::new(side, side).unwrap();
     let transform = tiny_skia::Transform::from_row(scale, 0., 0., scale, x, y);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     let alpha: Vec<_> = pixmap.pixels().iter().map(|p| p.alpha()).collect();
@@ -106,7 +110,7 @@ pub(super) fn mask(data: &[u8]) -> Result<ColorImage> {
         "На значке нет видимых линий или фигур."
     );
     Ok(ColorImage {
-        size: [SIDE as usize; 2],
+        size: [side as usize; 2],
         pixels: alpha
             .into_iter()
             .map(eframe::egui::Color32::from_white_alpha)

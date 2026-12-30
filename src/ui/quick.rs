@@ -1573,6 +1573,34 @@ rule sample { condition: true }
     }
 
     #[test]
+    fn custom_language_uses_plain_text_and_keeps_source_literal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        quick_frame(&ctx, &mut quick, &mut db, vec![]);
+        let body = "print(42) #tasks/пример";
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut db,
+            vec![Event::Paste(format!("#snippets/свои/пример {body}"))],
+        );
+        assert_eq!(quick.note.snippet().unwrap().language, "text");
+        assert_eq!(quick.note.draft.body, body);
+        assert!(quick.save(&mut db, &ctx));
+        let entry = db
+            .search("#snippets/свои/пример", false, 1)
+            .unwrap()
+            .remove(0);
+        assert_eq!(entry.body, body);
+        assert_eq!(entry.syntax.as_deref(), Some("text"));
+        assert!(db.tasks().unwrap().is_empty());
+    }
+
+    #[test]
     fn inline_file_turns_into_a_card_without_leaking_a_token_into_the_code() {
         let tmp = tempfile::tempdir().unwrap();
         let mut db = Store::open(tmp.path()).unwrap();
@@ -1610,7 +1638,7 @@ rule sample { condition: true }
         let mut quick = Quick::default();
         quick.open();
         quick_frame(&ctx, &mut quick, &mut db, vec![]);
-        let text = "Пример `#tasks` и #tasks/личное\n~~~\n#snippets/python\n~~~";
+        let text = "Пример `#tasks` и `#tasks/личное`\n~~~\n#snippets/python\n~~~";
         quick_frame(&ctx, &mut quick, &mut db, vec![Event::Paste(text.into())]);
         assert!(!quick.note.is_task(false) && quick.note.snippet().is_none());
         assert!(quick.save(&mut db, &ctx));
@@ -1653,7 +1681,7 @@ rule sample { condition: true }
     }
 
     #[test]
-    fn typing_a_personal_subtag_letter_by_letter_leaves_it_intact() {
+    fn typing_a_path_after_tasks_starts_an_independent_label() {
         let tmp = tempfile::tempdir().unwrap();
         let mut db = Store::open(tmp.path()).unwrap();
         let ctx = Context::default();
@@ -1665,11 +1693,41 @@ rule sample { condition: true }
         for ch in text.chars() {
             quick_frame(&ctx, &mut quick, &mut db, vec![Event::Text(ch.to_string())]);
         }
-        assert_eq!(quick.note.draft.body, text);
-        assert!(!quick.note.is_task(false));
+        assert!(quick.note.is_task(false));
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut db,
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            }],
+        );
+        assert!(!quick.visible);
+        assert_eq!(db.tasks().unwrap()[0].inherited_tags, ["личное"]);
+        assert!(db.search("#tasks/личное", false, 1).unwrap().is_empty());
+        assert_eq!(
+            db.search("#личное", false, 1).unwrap()[0].body,
+            "- [ ] Список"
+        );
+
+        quick.open();
+        quick_frame(&ctx, &mut quick, &mut db, vec![]);
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut db,
+            vec![Event::Paste("Прочитать #tasks/книги".into())],
+        );
+        assert!(quick.note.is_task(false));
+        assert_eq!(quick.note.draft.body, "Прочитать");
+        assert_eq!(parse_tags(&quick.note.tags), ["tasks", "книги"]);
         assert!(quick.save(&mut db, &ctx));
-        assert!(db.tasks().unwrap().is_empty());
-        assert_eq!(db.search("#tasks/личное", false, 1).unwrap()[0].body, text);
+        assert!(!db.catalog().unwrap().is_parent("tasks"));
+        assert_eq!(db.tasks().unwrap()[0].inherited_tags, ["книги"]);
     }
 
     #[test]

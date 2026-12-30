@@ -1,47 +1,6 @@
 //! The title, language and line numbers are chrome, never part of the source.
 use super::*;
-use crate::store::SYNTAXES;
 use stash::snippets;
-
-fn language(ui: &mut Ui, syntax: &str, tags: &mut String) -> bool {
-    let mut changed = false;
-    let c = palette(ui.ctx());
-    ui.label(
-        RichText::new(icon::CODE)
-            .size(19.)
-            .color(crate::ui::tasks::priority_color(3, &c)),
-    );
-    ui.spacing_mut().button_padding = vec2(5., 2.);
-    ComboBox::from_id_salt("quick-language")
-        .selected_text(bold(note_syntax::label(syntax), 14.))
-        .width(0.)
-        .height((ui.ctx().screen_rect().height() * 0.5).min(240.))
-        .show_ui(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(4., 1.);
-            ui.spacing_mut().interact_size.y = 20.;
-            ui.spacing_mut().button_padding = vec2(4., 1.);
-            // Keep the full list reachable inside a short, undecorated window.
-            let rows = SYNTAXES.len().div_ceil(2);
-            for row in 0..rows {
-                ui.horizontal(|ui| {
-                    for &(key, name) in SYNTAXES.iter().skip(row).step_by(rows) {
-                        let selected = key == syntax;
-                        if ui
-                            .add_sized([134., 20.], SelectableLabel::new(selected, name))
-                            .clicked()
-                            && !selected
-                        {
-                            let mut labels = parse_tags(tags);
-                            snippets::assign(&mut labels, &snippets::path(key));
-                            *tags = labels.join(" ");
-                            changed = true;
-                        }
-                    }
-                });
-            }
-        });
-    changed
-}
 
 pub(super) fn show(
     ui: &mut Ui,
@@ -67,7 +26,12 @@ pub(super) fn show(
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing = vec2(5., 4.);
             ui.horizontal(|ui| {
-                if language(ui, snippet.language, tags) {
+                if let Some(key) =
+                    note_syntax::language(ui, &draft.body, snippet.language, true, true)
+                {
+                    let mut labels = parse_tags(tags);
+                    snippets::assign(&mut labels, &snippets::path(key));
+                    *tags = labels.join(" ");
                     focus = true;
                     changed = true;
                 }

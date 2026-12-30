@@ -231,7 +231,10 @@ pub fn parse(entry_id: i64, body: &str, manual: &[String]) -> Vec<Task> {
             if title.ends_with(' ') && body[cursor..end].starts_with(' ') {
                 cursor += 1;
             }
-            own.push(body[span].to_owned());
+            own.push(
+                tags::promoted_task_label(&body[span.clone()])
+                    .unwrap_or_else(|| body[span].to_owned()),
+            );
         }
         title.push_str(&body[cursor..end]);
         tasks.push(Task {
@@ -250,6 +253,7 @@ pub fn parse(entry_id: i64, body: &str, manual: &[String]) -> Vec<Task> {
         });
     }
     common.extend(spans.map(|s| body[s].to_owned()));
+    tags::expand_task_paths(&mut common);
     let inherited = distinct(common.into_iter().filter(|tag| !builtin(tag)));
     for task in &mut tasks {
         task.inherited_tags = inherited.clone();
@@ -277,7 +281,10 @@ impl TaskDraft {
         let labels = distinct(
             self.tags
                 .iter()
-                .map(|t| t.trim().trim_start_matches('#').to_owned()),
+                .map(|t| t.trim().trim_start_matches('#'))
+                .filter(|t| !builtin(t))
+                .map(|t| tags::promoted_task_label(t).unwrap_or_else(|| t.to_owned()))
+                .filter(|t| !t.is_empty()),
         );
         for tag in &labels {
             ensure!(
@@ -310,6 +317,9 @@ impl TaskDraft {
                 self.title.trim()
             ),
         };
+        if let std::borrow::Cow::Owned(rewritten) = tags::normalize_task_paths(&line, false) {
+            line = rewritten;
+        }
         let mut seen: HashSet<_> = tags::inline(&line)
             .iter()
             .map(|s| s.to_lowercase())

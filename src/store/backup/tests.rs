@@ -174,6 +174,29 @@ fn restore_switches_only_on_success_and_preserves_backup_and_original_after_move
 }
 
 #[test]
+fn restoring_an_older_backup_promotes_task_labels_only_in_the_new_copy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (profile, db) = fixture(dir.path())?;
+    db.db.execute_batch(
+        "DROP TABLE file_tags;
+         PRAGMA user_version=1;
+         UPDATE entries SET manual_tag_count=1 WHERE id=1;
+         UPDATE content SET body='- [ ] Проверить #tasks/дом',tags='tasks'||char(10)||'tasks/дом',
+             tag_keys=char(10)||'tasks'||char(10)||'tasks/дом'||char(10)
+         WHERE rowid=1;",
+    )?;
+    let snapshot = create(db.root(), &dir.path().join("copies"), false)?;
+    restore(&profile, db.root(), &snapshot.path, dir.path())?;
+    let restored = Store::open_profile(&profile)?;
+    assert_eq!(restored.tasks()?[0].tags, ["дом"]);
+    assert_eq!(restored.editor_entry(1)?.files.len(), 2);
+    assert!(!restored.catalog()?.is_parent("tasks"));
+    assert_eq!(db.editor_entry(1)?.body, "- [ ] Проверить #tasks/дом");
+    verify(&snapshot.path)?;
+    Ok(())
+}
+
+#[test]
 fn restore_rejects_bad_paths_and_a_damaged_snapshot_before_switching_profiles() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (profile, store) = fixture(dir.path())?;

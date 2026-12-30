@@ -45,6 +45,7 @@ impl Viewer {
                 file: file.clone(),
                 created_at: entry.created_at,
                 title: String::new(),
+                tags: Vec::new(),
             })
             .collect();
         let index = items.iter().position(|i| i.position == position)?;

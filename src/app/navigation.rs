@@ -29,6 +29,17 @@ impl App {
             self.query = if clear { String::new() } else { query };
             self.include_nested = true;
             self.filter_changed();
+            // A label assigned exclusively to attachments has no parent
+            // rows in the feed. Go straight to the matching files instead.
+            if self.rows.is_empty()
+                && self
+                    .query
+                    .strip_prefix('#')
+                    .is_some_and(|path| self.catalog.contains_tag(path))
+            {
+                self.open_files();
+                self.file_browser.set_query(self.query.clone());
+            }
         }
     }
 
@@ -54,7 +65,9 @@ impl App {
             self.tasks.exact_tag = !self.include_nested;
             self.navigate(Page::Tasks);
         } else {
+            // Only the section heading of a tag overview requests a filtered library.
             self.open_files();
+            self.file_browser.set_query(self.query.clone());
             self.file_browser.exact_tag = !self.include_nested;
         }
         self.trail.push(origin);

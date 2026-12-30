@@ -37,11 +37,24 @@ pub(super) fn upgrade_titles(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) const VERSION: u32 = 2;
+
 pub(super) fn migrate(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? >= 1 {
+    let version = tx.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+    if version >= VERSION {
         return Ok(());
     }
+    if version == 0 {
+        migrate_syntax(&tx)?;
+    }
+    migrate_types(&tx)?;
+    tx.pragma_update(None, "user_version", VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn migrate_syntax(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     // FTS rows may move during writes. Read only affected IDs up front.
     // Hidden entries must be ready when they are eventually restored.
     let ids = tx
@@ -71,13 +84,90 @@ pub(super) fn migrate(db: &mut Connection) -> Result<()> {
             };
             snippets::assign(&mut manual, &snippets::path(key));
         }
-        TagIndex::new(&body, &manual).apply(&tx, id, &body)?;
+        TagIndex::new(&body, &manual).apply(tx, id, &body)?;
     }
     if !ids.is_empty() {
-        tag_icons::reconcile(&tx, None)?;
+        tag_icons::reconcile(tx, None)?;
     }
-    tx.pragma_update(None, "user_version", 1)?;
-    tx.commit()?;
+    Ok(())
+}
+
+/// Before 0.4.4 an ordinary personal tag could be hidden below #tasks.
+/// Preserve the type of each existing entry and promote only those labels.
+/// This also updates archived and trashed entries, in the same transaction.
+fn migrate_types(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    use crate::tags::{normalize_task_paths, promoted_task_label};
+
+    let ids = tx
+        .prepare(
+            "SELECT rowid FROM content WHERE instr(tag_keys, char(10)||'tasks/')>0
+          OR (instr(tag_keys, char(10)||'snippets/')>0
+          AND rowid IN (SELECT id FROM entries WHERE syntax='auto'))",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let mut moved = false;
+    for id in ids {
+        let (labels, count, literal): (String, Option<usize>, bool) = tx.query_row(
+            "SELECT c.tags,e.manual_tag_count,e.syntax IS NOT NULL FROM content c
+             JOIN entries e ON e.id=c.rowid WHERE e.id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if !labels.lines().any(|t| crate::tags::task_child(t).is_some()) {
+            // Old custom snippet labels used auto-detection. Recompute just
+            // the syntax cache, without reading, rewriting or versioning code.
+            let tags: Vec<_> = labels.lines().map(str::to_owned).collect();
+            if snippets::manual(&tags) == Some("text") {
+                tx.execute("UPDATE entries SET syntax='text' WHERE id=?", [id])?;
+            }
+            continue;
+        }
+        moved = true;
+        let mut manual = tasks::manual_tags(&labels, count)?;
+        for label in &mut manual {
+            if let Some(new) = promoted_task_label(label) {
+                *label = new;
+            }
+        }
+        let body: String =
+            tx.query_row("SELECT body FROM content WHERE rowid=?", [id], |r| r.get(0))?;
+        let text = if literal {
+            std::borrow::Cow::Borrowed(body.as_str())
+        } else {
+            normalize_task_paths(&body, false)
+        };
+        TagIndex::new(&text, &manual).apply(tx, id, &text)?;
+    }
+    if moved {
+        // Keep the existing destination on collision, just as a user merge
+        // would. Scoped pins must move before reconciling unused paths.
+        let paths = tx
+            .prepare(
+                "SELECT path FROM tag_pins WHERE path LIKE 'tasks/%'
+             UNION SELECT path FROM tag_icons WHERE path LIKE 'tasks/%'
+             UNION SELECT scope FROM note_pins WHERE scope LIKE 'tasks/%'",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        for path in paths {
+            if let Some(target) = promoted_task_label(&path).filter(|s| !s.is_empty()) {
+                tx.execute(
+                    "UPDATE OR IGNORE tag_pins SET path=? WHERE path=?",
+                    [&target, &path],
+                )?;
+                tx.execute(
+                    "UPDATE OR IGNORE tag_icons SET path=? WHERE path=?",
+                    [&target, &path],
+                )?;
+                tx.execute(
+                    "UPDATE OR IGNORE note_pins SET scope=? WHERE scope=?",
+                    [&target, &path],
+                )?;
+            }
+        }
+        tag_icons::reconcile(tx, None)?;
+    }
     Ok(())
 }
 
@@ -112,6 +202,112 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_preserves_legacy_tasks_notes_pins_and_literal_snippets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let code = "print(123) #tasks/личное";
+        let add = |db: &mut Store,
+                   body: &str,
+                   labels: &str,
+                   count: usize,
+                   literal: bool|
+         -> Result<i64> {
+            let id = db.insert(&Draft {
+                body: "Старт".into(),
+                ..Draft::default()
+            })?;
+            db.db.execute(
+                "UPDATE entries SET syntax=?, manual_tag_count=? WHERE id=?",
+                params![literal.then_some("auto"), count, id],
+            )?;
+            db.db.execute(
+                "UPDATE content SET body=?,tags=?,tag_keys=?,snippet_title=? WHERE rowid=?",
+                params![
+                    body,
+                    labels,
+                    format!("\n{}\n", labels.to_lowercase()),
+                    if literal { "Мой пример" } else { "" },
+                    id
+                ],
+            )?;
+            Ok(id)
+        };
+        let task = add(
+            &mut db,
+            "- [ ] Тест #tasks/Личное @p2",
+            "tasks\ntasks/Личное",
+            1,
+            false,
+        )?;
+        let note = add(
+            &mut db,
+            "Текст #tasks/Личное `#tasks/код`",
+            "tasks/Личное",
+            0,
+            false,
+        )?;
+        let archived = add(&mut db, "Архив", "tasks/Проект/Логи\nпроект/логи", 2, false)?;
+        let snippet = add(&mut db, code, "snippets/особый\ntasks/Личное", 2, true)?;
+        let deleted = add(&mut db, code, "snippets/произвольный", 1, true)?;
+        db.set_note_pin(task, Some("tasks/личное"), true)?;
+        db.set_tag_pin("tasks/личное", true)?;
+        db.set_tag_icon("tasks/личное", Some(TagIcon::Builtin("star".into())))?;
+        db.change_shelf(&[archived], ShelfAction::Archive, 10)?;
+        db.change_shelf(&[deleted], ShelfAction::Trash, 11)?;
+        db.db.execute_batch(
+            "PRAGMA user_version=1;
+             CREATE TRIGGER interrupt_tags BEFORE UPDATE ON entries WHEN OLD.id=2
+             BEGIN SELECT RAISE(ABORT, 'simulate interrupted migration'); END;",
+        )?;
+        drop(db);
+        assert!(Store::open(dir.path()).is_err());
+        let conn = Connection::open(dir.path().join("stash.sqlite3"))?;
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT body FROM content WHERE rowid=?", [task], |row| {
+                row.get::<_, String>(0)
+            })?,
+            "- [ ] Тест #tasks/Личное @p2"
+        );
+        conn.execute_batch("DROP TRIGGER interrupt_tags")?;
+        drop(conn);
+        for _ in 0..2 {
+            let db = Store::open(dir.path())?;
+            let catalog = db.catalog()?;
+            assert!(!catalog.is_parent("tasks"));
+            assert_eq!(catalog.pinned_tags, ["Личное"]);
+            assert_eq!(catalog.icons["личное"], TagIcon::Builtin("star".into()));
+            assert_eq!(db.tasks()?.len(), 1);
+            let card = &db.tasks()?[0];
+            assert_eq!(card.tags, ["Личное"]);
+            assert_eq!(card.priority, 2);
+            let found = db.search("#личное", false, 4)?;
+            assert_eq!(found.len(), 3);
+            assert_eq!(found[0].id, task);
+            assert!(found[0].pinned);
+            assert_eq!(db.editor_entry(note)?.body, "Текст #Личное `#tasks/код`");
+            let archive = db
+                .search_filtered("#проект/логи", Filter::Archive, 1, true)?
+                .remove(0);
+            assert_eq!(archive.manual_tags(), ["Проект/Логи"]);
+            for row in [
+                db.editor_entry(snippet)?,
+                db.search_filtered("", Filter::Trash, 1, true)?.remove(0),
+            ] {
+                assert_eq!(row.syntax.as_deref(), Some("text"));
+                assert_eq!(row.body, code);
+                assert_eq!(row.snippet_title, "Мой пример");
+            }
+            assert_eq!(db.versions(task)?.len(), 1);
+            assert!(db.versions(deleted)?.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn code_is_literal_across_retagging_and_reopening() -> Result<()> {

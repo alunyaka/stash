@@ -264,15 +264,15 @@ pub fn run(
                 }
             }
         }
-        if !matching_tags {
-            continue;
-        }
         let target = if syntax.is_some() {
             Target::Snippet(id)
         } else {
             Target::Note(id)
         };
-        if accepts(target, "") && syntax.as_deref().is_none_or(|lang| q.matches_lang(lang)) {
+        if matching_tags
+            && accepts(target, "")
+            && syntax.as_deref().is_none_or(|lang| q.matches_lang(lang))
+        {
             let mut missing = terms(&tags);
             consume(row.get_ref(8)?.as_str()?, &mut missing);
             let at = consume(body, &mut missing);
@@ -296,7 +296,19 @@ pub fn run(
         {
             continue;
         }
+        // A sibling can share all the same parent tags and have different
+        // labels of its own. Filter each file independently before scanning.
+        let labels = if q.tags.is_empty() && !q.untagged && q.terms.is_empty() {
+            Vec::new()
+        } else {
+            super::file_tags::for_entry(&store.db, id)?
+        };
+        if !matching_tags && labels.is_empty() {
+            continue;
+        }
         let mut ocr = None;
+        let mut inherited = tags;
+        let parent_len = inherited.len();
         for (index, file) in store.read_files(id, Some(&folder))?.into_iter().enumerate() {
             if source.is_some_and(|m| m.files.binary_search(&index).is_err()) {
                 continue;
@@ -305,7 +317,16 @@ pub fn run(
             if !accepts(target, &file.name) || !q.matches_filename(&file.name) {
                 continue;
             }
-            let mut missing = terms(&tags);
+            inherited.truncate(parent_len);
+            if let Ok(i) = labels.binary_search_by_key(&index, |(pos, _)| *pos) {
+                inherited.extend(labels[i].1.lines().map(str::to_owned));
+                if !q.matches_tags(&inherited, false) {
+                    continue;
+                }
+            } else if !matching_tags {
+                continue;
+            }
+            let mut missing = terms(&inherited);
             consume(&file.name, &mut missing);
             if missing.is_empty() {
                 hits.push(Hit {

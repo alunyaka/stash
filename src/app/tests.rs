@@ -911,40 +911,39 @@ fn finish_sidebar_animation(s: &mut Session) {
 }
 
 #[test]
-fn sidebar_headers_fold_independently_preserving_tags_and_preferences() {
+fn tags_heading_toggles_the_entire_tree_without_hiding_roots_or_changing_filters() {
     let mut s = tag_session();
+    insert_note(&mut s, "Встреча #блог/макеты/сайт", vec![]);
+    resize_main_window(&mut s, 1210., 940.);
+    click_label(&mut s, "работа");
+    let root = ("filter-tag", "блог");
+    let child = ("filter-tag", "блог/макеты/сайт");
+    for expand in [true, false] {
+        click_label(&mut s, "ТЕГИ");
+        finish_sidebar_animation(&mut s);
+        assert!(s.ctx.read_response(egui::Id::new(root)).is_some());
+        assert_eq!(s.ctx.read_response(egui::Id::new(child)).is_some(), expand);
+        for path in ["tasks", "snippets", "блог", "блог/макеты"] {
+            assert_eq!(s.app.expanded_tags.contains(path), expand, "{path}");
+        }
+        assert_eq!(s.app.query, "#работа");
+        assert_eq!(s.app.rows.len(), 1);
+    }
+    // A partially opened tree collapses in one click as well.
     let arrow = widget_pos(&s, ("expand-tag", "блог"));
     click(&mut s, arrow, egui::PointerButton::Primary);
-    let tag = ("filter-tag", "блог/макеты");
-    let start = widget_pos(&s, tag).y;
-    let disclosure = widget_pos(&s, "fold-notes");
-    click(&mut s, disclosure, egui::PointerButton::Primary);
-    let intermediate = widget_pos(&s, tag).y;
-    finish_sidebar_animation(&mut s);
-    assert!(widget_pos(&s, tag).y < intermediate && intermediate < start);
-    assert_eq!(s.app.folded, 1);
     click_label(&mut s, "ТЕГИ");
-    finish_sidebar_animation(&mut s);
-    assert!(s.ctx.read_response(egui::Id::new(tag)).is_none());
-    assert_eq!(s.app.location.sidebar_sections(), 3);
-    let disclosure = widget_pos(&s, "fold-notes");
-    click(&mut s, disclosure, egui::PointerButton::Primary);
-    finish_sidebar_animation(&mut s);
-    assert_eq!(s.app.folded, 2);
-    click_label(&mut s, "ТЕГИ");
-    finish_sidebar_animation(&mut s);
-    assert_eq!(s.app.location.sidebar_sections(), 0);
-    assert_eq!(widget_pos(&s, tag).y, start);
+    assert!(s.app.expanded_tags.is_empty());
 }
 
 #[test]
-fn sidebar_folded_tags_open_only_for_the_duration_of_a_note_drag() {
+fn collapsed_tag_branches_leave_roots_available_for_drops() {
     let mut s = tag_session();
     let tag = ("filter-tag", "блог");
-    let target = widget_pos(&s, tag);
+    click_label(&mut s, "ТЕГИ");
     click_label(&mut s, "ТЕГИ");
     finish_sidebar_animation(&mut s);
-    assert!(s.ctx.read_response(egui::Id::new(tag)).is_none());
+    let target = widget_pos(&s, tag);
     let card = card_pos(&s, 0, "open");
     press_at(&mut s, card);
     s.event(Event::PointerMoved(target));
@@ -952,8 +951,8 @@ fn sidebar_folded_tags_open_only_for_the_duration_of_a_note_drag() {
     move_and_release(&mut s, target);
     s.frame(RawInput::default());
     assert_eq!(s.app.rows[0].manual_tags(), ["блог"]);
-    assert_eq!(s.app.folded, 2);
-    assert!(s.ctx.read_response(egui::Id::new(tag)).is_none());
+    assert!(s.app.expanded_tags.is_empty());
+    assert_eq!(widget_pos(&s, tag), target);
 }
 
 #[test]
@@ -1024,12 +1023,10 @@ fn sidebar_and_results_drag_independently_persist_and_reset_on_double_click() {
 }
 
 #[test]
-fn sidebar_disclosure_only_folds_nested_filters_and_notes_remains_selectable() {
+fn all_entries_filters_are_always_visible_while_task_scopes_collapse() {
     let mut s = tag_session();
     click_label(&mut s, "Без тегов");
-    let disclosure = widget_pos(&s, "fold-notes");
-    click(&mut s, disclosure, egui::PointerButton::Primary);
-    finish_sidebar_animation(&mut s);
+    assert!(s.ctx.read_response(egui::Id::new("fold-notes")).is_none());
     assert_eq!(s.app.filter, Filter::Untagged);
     let in_sidebar = |output: &FullOutput, label: &str| {
         output.shapes.iter().any(|sh| {
@@ -1038,10 +1035,7 @@ fn sidebar_disclosure_only_folds_nested_filters_and_notes_remains_selectable() {
         })
     };
     let output = s.frame(RawInput::default());
-    for label in ["Важные", "Без тегов"] {
-        assert!(!in_sidebar(&output, label));
-    }
-    for label in ["tasks", "snippets"] {
+    for label in ["Важные", "Без тегов", "tasks", "snippets"] {
         assert!(in_sidebar(&output, label));
     }
     let tasks = widget_pos(&s, ("expand-tag", "tasks"));
@@ -1054,11 +1048,12 @@ fn sidebar_disclosure_only_folds_nested_filters_and_notes_remains_selectable() {
     click(&mut s, tasks, egui::PointerButton::Primary);
     finish_sidebar_animation(&mut s);
     let output = s.frame(RawInput::default());
-    for label in ["Важные", "Без тегов", "Сегодня", "Без срока"] {
+    for label in ["Сегодня", "Без срока"] {
         assert!(!in_sidebar(&output, label));
     }
     assert!(in_sidebar(&output, "tasks"));
-    assert_eq!(s.app.location.sidebar_sections(), s.app.folded);
+    assert!(in_sidebar(&output, "Важные"));
+    assert!(in_sidebar(&output, "Без тегов"));
     click_label(&mut s, "tasks");
     assert!(s.app.page == Page::Tasks);
     click(&mut s, tasks, egui::PointerButton::Primary);
@@ -1069,7 +1064,6 @@ fn sidebar_disclosure_only_folds_nested_filters_and_notes_remains_selectable() {
     click_label(&mut s, "Все записи");
     assert_eq!(s.app.filter, Filter::All);
     assert!(s.app.page == Page::List);
-    assert_eq!(s.app.folded, 1);
 }
 
 #[test]
@@ -1079,7 +1073,6 @@ fn short_sidebar_fits_tags_and_narrow_rail_keeps_gallery_and_settings() {
     resize_main_window(&mut s, 1110., 420.);
     click_label(&mut s, "блог");
     assert_eq!(s.app.query, "#блог");
-    s.app.folded = 3;
     resize_main_window(&mut s, 680., 420.);
     click_label(&mut s, egui_phosphor::regular::PAPERCLIP);
     click_label(&mut s, egui_phosphor::regular::IMAGES);
@@ -3528,4 +3521,57 @@ fn transforms_regex_typing_updates_the_preview_without_mutating_the_draft() {
     assert_eq!(s.app.draft.body, "x1 x2");
     s.key(CTRL | Modifiers::SHIFT, Key::Enter);
     assert_eq!(s.app.draft.body, "x x");
+}
+
+#[test]
+fn file_tags_dialog_completes_updates_filters_and_undoes_one_file() {
+    let mut s = Session::new();
+    s.app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: "Встреча #проект".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = open_file_library(&mut s, vec![Incoming::Png(vec![1]); 2]);
+    let edit = |s: &mut Session| {
+        s.frame(RawInput::default());
+        let row = widget_pos(s, ("file-row", id, 1usize));
+        click(s, row, egui::PointerButton::Secondary);
+        click_label(s, "Теги файла");
+        for _ in 0..3 {
+            s.frame(RawInput::default());
+        }
+        assert!(matches!(s.app.confirm, Some(Confirm::FileTags(_))));
+        assert!(s
+            .ctx
+            .memory(|m| m.has_focus(egui::Id::new("file-tag-input"))));
+    };
+    edit(&mut s);
+    s.event(Event::Text("#про".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    assert!(s.app.confirm.is_some());
+    s.event(Event::Text(" #картинка".into()));
+    s.key(Modifiers::NONE, Key::Enter);
+    s.frame(RawInput::default());
+    assert!(s.app.confirm.is_none());
+    assert_eq!(s.app.file_browser.items[1].tags, ["проект", "картинка"]);
+    assert!(s.app.file_browser.items[0].tags.is_empty());
+    assert!(s.app.catalog.contains_tag("картинка"));
+    assert!(s.app.rows[0].tags.is_empty());
+    s.key(CTRL, Key::F);
+    s.event(Event::Text("#картинка".into()));
+    assert_eq!(s.app.file_browser.items.len(), 1);
+    assert_eq!(s.app.file_browser.items[0].position, 1);
+    edit(&mut s);
+    click_label(&mut s, "Убрать все");
+    click_label(&mut s, "Применить");
+    s.frame(RawInput::default());
+    assert!(s.app.file_browser.items.is_empty());
+    s.app.undo_action();
+    s.frame(RawInput::default());
+    assert_eq!(s.app.file_browser.items.len(), 1);
+    assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
 }

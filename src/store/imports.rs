@@ -430,8 +430,11 @@ impl Plan {
             Some((tags, title))
         };
         let tx = Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
+        let mut file_labels = Vec::new();
+        let mut reconcile = false;
         for source in &self.sources {
             source.archive(store, draft, &self.originals)?;
+            source.copy_tags(&tx, &mut file_labels)?;
         }
         let id = match self.destination {
             SaveTo::Append(id) => {
@@ -487,9 +490,7 @@ impl Plan {
                         ],
                     )?;
                     ensure!(n == 1, "Не удалось обновить содержимое записи");
-                    if original.is_none_or(|old| tags.labels != old.tags.join("\n")) {
-                        tag_icons::reconcile(&tx, None)?;
-                    }
+                    reconcile = original.is_none_or(|old| tags.labels != old.tags.join("\n"));
                     if !self.retain {
                         let slots = links::move_files(&tx, id, &self.originals, &draft.files)?;
                         // Read origins only under the write lock. An earlier
@@ -504,6 +505,13 @@ impl Plan {
                                 if let Some(&next) = slots.get(&old) {
                                     staged.paths.push((next, path));
                                 }
+                            }
+                        }
+                        for (old, labels) in file_tags::for_entry(&tx, id)? {
+                            if let Some(&next) = slots.get(&old) {
+                                file_labels.push((next, labels));
+                            } else {
+                                reconcile = true;
                             }
                         }
                         tx.execute("DELETE FROM files WHERE entry_id=?", [id])?;
@@ -537,6 +545,12 @@ impl Plan {
                 .map(|name| store.folder_path(name))
                 .transpose()?;
             staged.publish(&tx, id, self.first(), existing.as_deref())?;
+        }
+        for (pos, labels) in file_labels {
+            file_tags::write(&tx, id, pos, &labels)?;
+        }
+        if reconcile {
+            tag_icons::reconcile(&tx, None)?;
         }
         origins::save(&tx, id, self.capture.as_ref(), &staged.paths)?;
         article_images::save(&tx, id, &self.images)?;

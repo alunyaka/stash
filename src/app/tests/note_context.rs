@@ -83,3 +83,61 @@ fn right_clicking_another_row_finishes_inline_edits_before_archiving() {
     assert_eq!(s.app.rows[0].id, open);
     assert_eq!(s.app.rows[0].body, format!("{text} Правка"));
 }
+
+#[test]
+fn conversion_from_menu_uses_the_full_clicked_row_and_keeps_the_other_note_open() {
+    let mut s = Session::new();
+    let long = format!("# Выгрузка\n\n{}\n#проверка", "привет".repeat(1400));
+    insert_note(&mut s, &long, vec!["Проект".into()]);
+    let id = s.app.rows[0].id;
+    insert_note(&mut s, "Открыта", vec![]);
+    s.app.open_notes();
+    resize_main_window(&mut s, 1190., 870.);
+    let open = s.app.rows[s.app.selected].id;
+    assert_ne!(open, id);
+    choose(&mut s, id, "Преобразовать в сниппет");
+    assert_eq!(s.app.rows[s.app.selected].id, open);
+    let snippet = s.app.db.lock().unwrap().editor_entry(id).unwrap();
+    assert_eq!(snippet.syntax.as_deref(), Some("auto"));
+    assert_eq!(snippet.snippet_title, "Выгрузка");
+    assert_eq!(snippet.body, long.split_once("\n\n").unwrap().1);
+    assert_eq!(snippet.tags, ["Проект", "проверка", "snippets"]);
+    s.app.undo_action();
+    let original = s.app.db.lock().unwrap().editor_entry(id).unwrap();
+    assert_eq!(original.body, long);
+    assert_eq!(original.manual_tags(), ["Проект"]);
+    assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
+}
+
+#[test]
+fn other_actions_converts_the_open_entry_from_every_type_and_refreshes_the_reader() {
+    use stash::store::links::Target;
+    let mut s = Session::new();
+    insert_note(&mut s, "Проверить\nПодробности", vec!["проект".into()]);
+    let id = s.app.rows[0].id;
+    resize_main_window(&mut s, 1240., 850.);
+    s.app.navigate(Page::Detail);
+    for (action, target) in [
+        ("Преобразовать в задачу", Target::Task(id, 2)),
+        ("Преобразовать в сниппет", Target::Snippet(id)),
+        ("Преобразовать в заметку", Target::Note(id)),
+    ] {
+        if target == Target::Snippet(id) {
+            click_label(&mut s, "tasks");
+        } else if target == Target::Note(id) {
+            click_label(&mut s, "snippets");
+        }
+        finish_sidebar_animation(&mut s);
+        let dots = label_pos(&mut s, egui_phosphor::regular::DOTS_THREE, 510.);
+        click(&mut s, dots, egui::PointerButton::Primary);
+        click_label(&mut s, action);
+        s.frame(RawInput::default());
+        assert_eq!(s.app.current_target(), Some(target), "{:?}", s.app.errors);
+        assert!(!s.ctx.memory(|m| m.any_popup_open()));
+    }
+    let entry = &s.app.rows[s.app.selected];
+    assert_eq!(entry.body, "Проверить\nПодробности");
+    assert_eq!(entry.tags, ["проект"]);
+    assert!(s.app.tasks.for_entry(id).is_empty());
+    assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
+}

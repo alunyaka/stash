@@ -21,13 +21,15 @@ static IMAGES: LazyLock<String> = LazyLock::new(|| {
         .join(" OR ")
 });
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GalleryItem {
     pub entry_id: i64,
     pub position: usize,
     pub file: Attachment,
     pub created_at: i64,
     pub title: String,
+    /// Explicit file labels only. Parent labels are inherited in searches.
+    pub tags: Vec<String>,
 }
 
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -52,9 +54,10 @@ impl Store {
     pub fn gallery(&self, query: &str, archive: bool, limit: usize) -> Result<Vec<GalleryItem>> {
         let mut sql = format!(
             "SELECT f.entry_id,f.position,e.folder,f.name,f.size,e.created_at,
-                    substr(coalesce(nullif(c.snippet_title,''),c.body),1,160),l.width_pct
+                    substr(coalesce(nullif(c.snippet_title,''),c.body),1,160),l.width_pct,coalesce(ft.tags,'')
              FROM files f JOIN entries e ON e.id=f.entry_id JOIN content c ON c.rowid=e.id
              LEFT JOIN shelves s ON s.entry_id=e.id
+             LEFT JOIN file_tags ft ON ft.entry_id=f.entry_id AND ft.position=f.position
              LEFT JOIN image_layout l ON l.entry_id=f.entry_id AND l.position=f.position
              WHERE ({})",
             *IMAGES
@@ -65,7 +68,7 @@ impl Store {
             Filter::All
         };
         let mut args = Vec::new();
-        append_search(&mut sql, &mut args, query, filter, true);
+        append_search_in(&mut sql, &mut args, query, filter, true, true);
         sql.push_str(" ORDER BY f.entry_id DESC, f.position LIMIT ?");
         args.push(i64::try_from(limit)?.into());
         let mut stmt = self.db.prepare(&sql)?;
@@ -89,6 +92,12 @@ impl Store {
                 position,
                 created_at: row.get(5)?,
                 title,
+                tags: row
+                    .get_ref(8)?
+                    .as_str()?
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
                 file: Attachment {
                     path: copy_path(&self.folder_path(&folder)?, position, &name),
                     name,

@@ -1,4 +1,6 @@
 //! Local SQLite store. External files are imported only on explicit saves.
+mod conversion;
+pub use conversion::EntryKind;
 mod tabs;
 mod undo;
 pub use undo::Change;
@@ -7,6 +9,7 @@ mod versions;
 pub use versions::Version;
 pub mod export;
 mod file_library;
+mod file_tags;
 mod gallery;
 pub mod global_search;
 pub mod links;
@@ -291,7 +294,7 @@ impl Store {
         file_library::init(&tx)?;
         tag_icons::init(&tx)?;
         pins::init(&tx)?;
-        tx.pragma_update(None, "user_version", 1)?;
+        tx.pragma_update(None, "user_version", note_syntax::VERSION)?;
         tx.commit()?;
         Ok(())
     }
@@ -763,6 +766,17 @@ fn append_search(
     filter: Filter,
     include_nested: bool,
 ) {
+    append_search_in(sql, args, q, filter, include_nested, false)
+}
+
+fn append_search_in(
+    sql: &mut String,
+    args: &mut Vec<Value>,
+    q: &str,
+    filter: Filter,
+    include_nested: bool,
+    files: bool,
+) {
     let mut words = Vec::new();
     if !filter.hidden() {
         sql.push_str(" AND s.entry_id IS NULL");
@@ -784,6 +798,14 @@ fn append_search(
             if include_nested || tag == crate::snippets::ROOT {
                 sql.push_str(" OR instr(c.tag_keys, ?) > 0");
                 args.push(format!("\n{tag}/").into());
+            }
+            if files {
+                sql.push_str(" OR instr(ft.tag_keys, ?) > 0");
+                args.push(format!("\n{tag}\n").into());
+                if include_nested {
+                    sql.push_str(" OR instr(ft.tag_keys, ?) > 0");
+                    args.push(format!("\n{tag}/").into());
+                }
             }
             if tag == tasks::ROOT {
                 // Include legacy standalone tasks and Markdown checklists.
@@ -912,8 +934,8 @@ mod tests {
         assert!(db.is_autocommit());
         assert!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))?);
         assert_eq!(
-            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            1
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
+            note_syntax::VERSION
         );
         Ok(())
     }

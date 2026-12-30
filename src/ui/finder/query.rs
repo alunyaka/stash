@@ -181,9 +181,49 @@ impl Finder {
             Ok(notes) => {
                 self.results = notes;
                 self.index_hits();
+                if !self.filters.is_empty() && self.hits.len() < LIMIT {
+                    if let Err(e) = self.tagged_files(db) {
+                        self.error = Some(format!("Ошибка поиска. {e}"));
+                    }
+                }
             }
             Err(e) => self.error = Some(format!("Ошибка поиска. {e}")),
         }
+    }
+
+    fn tagged_files(&mut self, db: &Store) -> anyhow::Result<()> {
+        let mut previous = None;
+        let ordinary = self.results.len();
+        for (id, position) in db.matching_file_tags(self.search_text().trim(), LIMIT)? {
+            if self.results[..ordinary].iter().any(|e| e.id == id) {
+                // The parent matched all conditions, so index_hits already
+                // chose the relevant siblings and applied type filters.
+                continue;
+            }
+            if previous != Some(id) {
+                // Reuse the bounded preview projection, not full editor bodies.
+                let Some(note) = db
+                    .list_page("", Filter::All, 1, true, Some(id))?
+                    .pop()
+                    .filter(|e| e.id == id)
+                else {
+                    continue;
+                };
+                self.results.push(note);
+                previous = Some(id);
+            }
+            let entry = self.results.len() - 1;
+            if self.results[entry].files.get(position).is_some() {
+                self.hits.push(Hit {
+                    entry,
+                    file: Some(position),
+                });
+                if self.hits.len() == LIMIT {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     // One FTS row can represent a note and several attachments. Keep only

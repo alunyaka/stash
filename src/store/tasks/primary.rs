@@ -7,7 +7,7 @@ use std::{borrow::Cow, ops::Range};
 
 pub const ROOT: &str = "tasks";
 
-/// Only reserve the exact name. Existing #tasks/foo labels remain user tags.
+/// The type label itself. Children are split from it before indexing.
 pub fn builtin(tag: &str) -> bool {
     tag.trim_start_matches('#').eq_ignore_ascii_case(ROOT)
 }
@@ -34,6 +34,7 @@ pub(in crate::store) fn primary_marker(body: &str, tagged: bool) -> Option<usize
 }
 
 pub fn assign(tags: &mut Vec<String>) {
+    tags::expand_task_paths(tags);
     tags.retain(|tag| !snippets::is_snippet(tag) && !builtin(tag));
     tags.push(ROOT.into());
 }
@@ -45,7 +46,9 @@ pub fn prepare_entry(body: &str, tags: &[String]) -> String {
 }
 
 pub(in crate::store) fn prepared<'a>(body: &'a str, labels: &[String]) -> Cow<'a, str> {
-    let explicit = labels.iter().any(|s| builtin(s));
+    let explicit = labels
+        .iter()
+        .any(|s| builtin(s) || tags::task_child(s).is_some());
     if !explicit && !body.contains('#') || snippets::manual(labels).is_some() {
         return Cow::Borrowed(body);
     }
@@ -62,8 +65,9 @@ pub(in crate::store) fn prepared<'a>(body: &'a str, labels: &[String]) -> Cow<'a
             return Cow::Borrowed(body);
         }
     }
-    if body.trim().is_empty() || head(body).is_some() {
-        return Cow::Borrowed(body);
+    let body = tags::normalize_task_paths(body, !explicit);
+    if body.trim().is_empty() || head(&body).is_some() {
+        return body;
     }
     Cow::Owned(format!("- [ ] {body}"))
 }
@@ -71,7 +75,10 @@ pub(in crate::store) fn prepared<'a>(body: &'a str, labels: &[String]) -> Cow<'a
 /// Convert just the parent task to prose. Its scheduling suffix belongs to
 /// the removed checkbox, so repeated reminders stop. Keep all child tasks.
 pub fn unassign(body: &str, labels: &mut Vec<String>) -> String {
+    tags::expand_task_paths(labels);
     labels.retain(|s| !builtin(s));
+    let normalized = tags::normalize_task_paths(body, false);
+    let body = normalized.as_ref();
     let Some(range) = head(body) else {
         return tags::rewrite(body, |s| builtin(s).then(String::new));
     };
@@ -113,7 +120,7 @@ mod tests {
         ];
         assign(&mut tags);
         assign(&mut tags);
-        assert_eq!(tags, ["Работа", "tasks/team", "tasks"]);
+        assert_eq!(tags, ["Работа", "team", "tasks"]);
         let original = "Сводка  \r\n\r\n- [ ] Подзадача #личное @p1\r\n";
         let task = prepare_entry(original, &tags);
         assert_eq!(task, format!("- [ ] {original}"));
@@ -121,9 +128,13 @@ mod tests {
         assert!(primary(&task, &tags));
         assert!(!primary(&task, &[]));
         assert_eq!(unassign(&task, &mut tags), original);
-        assert_eq!(tags, ["Работа", "tasks/team"]);
+        assert_eq!(tags, ["Работа", "team"]);
         assert_eq!(prepare_entry(original, &tags), original);
-        for literal in ["`#tasks`", "~~~\n#TASKS\n~~~", "#tasks/team", "#tasks2"] {
+        assert_eq!(
+            prepare_entry("Отчёт #tasks/team", &[]),
+            "- [ ] Отчёт #tasks #team"
+        );
+        for literal in ["`#tasks`", "~~~\n#TASKS\n~~~", "`#tasks/team`", "#tasks2"] {
             assert_eq!(prepare_entry(literal, &[]), literal);
         }
         let code = "print('x') #tasks";
@@ -135,7 +146,49 @@ mod tests {
         );
         assign(&mut tags);
         snippets::assign(&mut tags, "snippets/sql");
-        assert_eq!(tags, ["Работа", "tasks/team", "snippets/sql"]);
+        assert_eq!(tags, ["Работа", "team", "snippets/sql"]);
+    }
+
+    #[test]
+    fn task_paths_become_visible_labels_in_all_editors() -> Result<()> {
+        use super::super::TaskDraft;
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let id = db.create_task(&TaskDraft {
+            title: "Позвонить #tasks/работа/отдел".into(),
+            tags: vec!["#Tasks/Дом".into(), "дом".into()],
+            ..Default::default()
+        })?;
+        let entry = db.editor_entry(id)?;
+        assert_eq!(entry.body, "- [ ] Позвонить #работа/отдел #Дом");
+        assert_eq!(entry.tags, ["tasks", "работа/отдел", "Дом"]);
+        let task = db.tasks()?.remove(0);
+        assert_eq!(task.tags, ["работа/отдел", "Дом"]);
+        assert_eq!(task.title, "Позвонить");
+        db.edit_task(
+            &task,
+            &TaskDraft {
+                tags: vec!["tasks/личное".into()],
+                ..TaskDraft::from(&task)
+            },
+        )?;
+        assert_eq!(db.tasks()?[0].tags, ["личное"]);
+
+        let note_id = db.insert(&note("Готово"))?;
+        db.set_editor_tags(note_id, &["#tasks/личное".into()])?;
+        assert_eq!(db.editor_entry(note_id)?.manual_tags(), ["tasks", "личное"]);
+        assert_eq!(db.tasks()?.len(), 2);
+        assert_eq!(db.search("#личное", false, 4)?.len(), 2);
+        assert!(!db.catalog()?.is_parent("tasks"));
+        assert!(!db.catalog()?.with_snippets().is_parent("tasks"));
+        assert!(db.catalog()?.tag_move("личное", "tasks").is_err());
+
+        let id = db.insert(&note("Вопрос #tasks/snippets/сеть #tasks/abc"))?;
+        let entry = db.editor_entry(id)?;
+        assert!(entry.syntax.is_none());
+        assert!(primary(&entry.body, &entry.tags));
+        assert_eq!(entry.tags, ["tasks", "tasks-snippets/сеть", "tasks-abc"]);
+        Ok(())
     }
 
     #[test]
@@ -328,10 +381,15 @@ mod tests {
         assert!(catalog.tag_rename("tasks", "x").is_err());
         assert!(db.set_tag_pin("tasks", true).is_err());
         assert!(db.set_tag_icon("tasks", None).is_err());
-        let id = db.insert(&note("Текст #tasks/личное"))?;
-        let plan = db.catalog()?.tag_rename("tasks/личное", "команда")?;
+        let task = db.insert(&note("Текст #tasks/личное"))?;
+        let catalog = db.catalog()?;
+        assert!(catalog.tag_move("личное", "tasks").is_err());
+        assert!(!catalog.is_parent("tasks"));
+        let plan = catalog.tag_rename("личное", "команда")?;
         db.apply_tag_change(&plan)?;
-        assert_eq!(db.editor_entry(id)?.body, "Текст #tasks/команда");
+        assert_eq!(db.editor_entry(task)?.body, "- [ ] Текст #tasks #команда");
+        db.delete(task)?;
+        let id = db.insert(&note("Текст #команда"))?;
         // Simulate a pre-existing reserved spelling, without a conversion.
         db.db.execute(
             "UPDATE content SET tags='Tasks',tag_keys=char(10)||'tasks'||char(10) WHERE rowid=?",
@@ -342,7 +400,7 @@ mod tests {
         drop(db);
         let mut db = Store::open(dir.path())?;
         let old = db.editor_entry(id)?;
-        assert_eq!(old.body, "Текст #tasks/команда");
+        assert_eq!(old.body, "Текст #команда");
         assert!(db.tasks()?.is_empty());
         assert_eq!(db.search("#tasks", false, 10)?[0].id, id);
         assert!(db.add_tag_to_entries(&[id, i64::MAX], "tasks").is_err());

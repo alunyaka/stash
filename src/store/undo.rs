@@ -58,14 +58,17 @@ impl Store {
         let token = (|| -> Result<_> {
             let end = marker(&self.db)?;
             let after = metadata(&self.db)?;
-            Ok((end > start || before != after).then_some(Change {
-                from: start,
-                through: end,
-                generation: version,
-                before,
-                after,
-                removed: removed?,
-            }))
+            let removed = removed?;
+            Ok(
+                (end > start || before != after || removed.files_changed()).then_some(Change {
+                    from: start,
+                    through: end,
+                    generation: version,
+                    before,
+                    after,
+                    removed,
+                }),
+            )
         })()
         .ok()
         .flatten();

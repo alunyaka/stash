@@ -126,6 +126,11 @@ impl Store {
                 tree.add(id, tag);
             }
         }
+        file_tags::matching(&self.db, query, i64::MAX, |_, _, id, labels| {
+            for tag in labels.lines() {
+                tree.add(id, tag);
+            }
+        })?;
         let mut tags = Vec::new();
         tree.flatten(&mut tags);
         Ok(tags)

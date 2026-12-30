@@ -39,11 +39,14 @@ pub(super) fn header(app: &mut App, ctx: &Context) -> bool {
     let mut toggle = false;
     let mut history = false;
     let mut transition = None;
+    let mut convert = None;
     let mut edit_tags = false;
     let mut copy = false;
     let mut template = entry.template;
     let mut apply = false;
     let locked = app.lock_editor_navigation();
+    let convertible =
+        !app.filter.hidden() && !app.edit_tags && !app.editing() && !entry.body.trim().is_empty();
     // A save can remove the current row from the active filter. A release
     // over another entry must never trigger the original toolbar press.
     TopBottomPanel::top(Id::new(("reader_header", entry.id)))
@@ -90,6 +93,9 @@ pub(super) fn header(app: &mut App, ctx: &Context) -> bool {
                                 edit_tags = ui.selectable_label(false, "Изменить теги").clicked();
                                 if !app.edit_tags {
                                     history = ui.selectable_label(false, "История изменений").clicked();
+                                }
+                                if convertible {
+                                    convert = list::conversion_actions(ui, target);
                                 }
                                 if entry.syntax.is_some() {
                                     ui.separator();
@@ -138,6 +144,8 @@ pub(super) fn header(app: &mut App, ctx: &Context) -> bool {
         });
     if pin {
         app.toggle_note_pin(idx);
+    } else if let Some(kind) = convert {
+        app.convert_entry(entry.id, kind);
     } else if let Some(action) = transition {
         app.shelf_action(action);
     } else if history {

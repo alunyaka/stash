@@ -540,3 +540,36 @@ fn file_hit_delivers_only_the_selected_attachment_and_opens_its_exact_slot() -> 
     );
     Ok(())
 }
+
+#[test]
+fn finder_routes_a_file_label_to_its_exact_slot_without_sibling_or_parent_hits(
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path())?;
+    let id = db.insert(&Draft {
+        body: "Встреча #команда".into(),
+        files: vec![crate::store::Incoming::Png(vec![2]); 3],
+        ..Default::default()
+    })?;
+    let file = db.file_library("", false, None, 3)?.remove(2);
+    db.set_file_tags(&file, "#Логи/Пример")?;
+    let tags = db.catalog()?.tags;
+    let mut finder = Finder {
+        visible: true,
+        query: "встреч #ло".into(),
+        ..Default::default()
+    };
+    finder.update_results(&db, &tags);
+    assert_eq!(finder.tags[0].0, "Логи");
+    let ctx = Context::default();
+    finder.complete(&ctx);
+    finder.update_results(&db, &tags);
+    assert_eq!(finder.len(), 1);
+    assert_eq!(finder.file_index(0), Some(2));
+    assert!(finder.apply(&ctx, &db, Action::Open, false).is_none());
+    assert_eq!(
+        finder.apply(&ctx, &db, Action::Open, false),
+        Some(FinderChoice::File(id, 2))
+    );
+    Ok(())
+}

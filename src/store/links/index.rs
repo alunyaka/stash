@@ -342,6 +342,7 @@ impl LibraryIndex {
                 tree.add(id, tag);
             }
         }
+        crate::store::file_tags::collect(db, true, &mut tree)?;
         tree.flatten(&mut catalog.tags);
         catalog.finish(db)
     }

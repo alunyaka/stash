@@ -95,7 +95,9 @@ fn used_on_shelf(tx: &Transaction<'_>, path: &str) -> Result<bool> {
     Ok(tx.query_row(
         "SELECT EXISTS(
             SELECT 1 FROM shelves s JOIN content c ON c.rowid=s.entry_id
-            WHERE instr(c.tag_keys, ?) > 0 OR instr(c.tag_keys, ?) > 0
+            WHERE instr(c.tag_keys, ?1) > 0 OR instr(c.tag_keys, ?2) > 0
+            UNION ALL SELECT 1 FROM shelves s JOIN file_tags f ON f.entry_id=s.entry_id
+            WHERE instr(f.tag_keys, ?1) > 0 OR instr(f.tag_keys, ?2) > 0
         )",
         [format!("\n{path}\n"), format!("\n{path}/")],
         |row| row.get(0),

@@ -14,6 +14,81 @@ pub fn builtin(path: &str) -> bool {
     crate::store::tasks::builtin(path) || crate::snippets::builtin(path)
 }
 
+/// #tasks is a type switch, never a parent. A path typed after it names
+/// an independent label, including its own ordinary descendants.
+pub fn task_child(path: &str) -> Option<&str> {
+    let (root, rest) = path.split_once('/')?;
+    crate::store::tasks::builtin(root).then_some(rest)
+}
+
+/// Avoid accidentally turning a task into a snippet, another reserved path,
+/// a colour literal (#abc) or a compiler directive when promoting a child.
+pub(crate) fn promoted_task_label(path: &str) -> Option<String> {
+    let rest = task_child(path)?.trim_matches('/');
+    if rest.is_empty() {
+        return Some(String::new());
+    }
+    let first = rest.split('/').next()?;
+    let candidate_text = format!("#{first}");
+    Some(
+        if crate::store::tasks::builtin(first)
+            || crate::snippets::is_snippet(first)
+            || !first.chars().any(char::is_alphanumeric)
+            || candidate(&candidate_text, 0) != Some(first)
+        {
+            format!("tasks-{rest}")
+        } else {
+            rest.to_owned()
+        },
+    )
+}
+
+/// Split accidental #tasks/foo input in manual fields and in live chips.
+/// Callers resolving conflicts between types still see the original order.
+pub fn expand_task_paths(tags: &mut Vec<String>) {
+    if !tags.iter().any(|t| task_child(t).is_some()) {
+        return;
+    }
+    for t in std::mem::take(tags) {
+        if let Some(label) = promoted_task_label(&t) {
+            tags.push(crate::store::tasks::ROOT.to_owned());
+            if !label.is_empty() {
+                tags.push(label);
+            }
+        } else {
+            tags.push(t);
+        }
+    }
+}
+
+/// Rewrite only actual Markdown hashtags. Inline code, links and fenced
+/// examples must stay byte-identical, especially when upgrading a library.
+pub(crate) fn normalize_task_paths(text: &str, add_type: bool) -> std::borrow::Cow<'_, str> {
+    const PREFIX: &[u8] = b"#tasks/";
+    if !text.contains('#')
+        || !text
+            .as_bytes()
+            .windows(PREFIX.len())
+            .any(|w| w.eq_ignore_ascii_case(PREFIX))
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut added = !add_type || occurrences(text).any(|s| crate::store::tasks::builtin(&text[s]));
+    std::borrow::Cow::Owned(render(
+        text,
+        |_, tag| {
+            let label = promoted_task_label(tag)?;
+            if added {
+                Some(label)
+            } else {
+                added = true;
+                Some(format!("tasks #{label}"))
+            }
+        },
+        false,
+    ))
+}
+
 /// Byte ranges exclude the leading '#' and trailing punctuation. Keep all
 /// occurrences and their original spelling until the caller chooses to dedupe.
 pub fn occurrences(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
@@ -39,11 +114,22 @@ pub fn inline(text: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut seen = HashSet::new();
-    occurrences(text)
-        .map(|span| &text[span])
-        .filter(|tag| seen.insert(tag.to_lowercase()))
-        .map(str::to_owned)
-        .collect()
+    let mut labels = Vec::new();
+    let mut add = |s: &str| {
+        if seen.insert(s.to_lowercase()) {
+            labels.push(s.to_owned());
+        }
+    };
+    for range in occurrences(text) {
+        let tag = &text[range];
+        if let Some(label) = promoted_task_label(tag) {
+            add(crate::store::tasks::ROOT);
+            add(&label);
+        } else {
+            add(tag);
+        }
+    }
+    labels
 }
 
 /// Replace recognized paths in one pass over the original note. Both the input

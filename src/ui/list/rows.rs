@@ -224,11 +224,10 @@ pub(super) fn row(
             toggle = Some(task.clone());
         }
         title_area.min.x += 22.;
-    } else if item.syntax.is_some() {
-        controls::glyph(
-            p,
+    } else if let Some(syntax) = &item.syntax {
+        tag_icons::language(ui.ctx(), syntax, 16.).paint(
+            ui,
             title_area.left_center() + vec2(7.5, 0.),
-            icon::CODE,
             16.,
             colors.muted,
         );

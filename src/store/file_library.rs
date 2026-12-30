@@ -4,6 +4,7 @@ use rusqlite::{Transaction, TransactionBehavior};
 use std::collections::BTreeMap;
 
 pub(super) fn init(db: &Connection) -> Result<()> {
+    file_tags::init(db)?;
     // The primary key is ASC/ASC. Browsing reverses entry order while keeping
     // each entry's attachment positions ascending, in both paging directions.
     db.execute_batch(
@@ -14,9 +15,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 
 const FILE_SELECT: &str = "SELECT f.entry_id,f.position,e.folder,f.name,f.size,e.created_at,
                     coalesce(nullif(c.snippet_title,''),substr(c.body,1,160)),l.width_pct,
-                    nullif(c.snippet_title,'') IS NOT NULL
+                    nullif(c.snippet_title,'') IS NOT NULL,coalesce(ft.tags,'')
              FROM files f JOIN entries e ON e.id=f.entry_id JOIN content c ON c.rowid=e.id
              LEFT JOIN shelves s ON s.entry_id=e.id
+             LEFT JOIN file_tags ft ON ft.entry_id=f.entry_id AND ft.position=f.position
              LEFT JOIN image_layout l ON l.entry_id=f.entry_id AND l.position=f.position
              WHERE 1";
 
@@ -81,7 +83,7 @@ impl Store {
             Filter::All
         };
         let mut args = Vec::new();
-        append_search(&mut sql, &mut args, &tags.join(" "), filter, nested);
+        append_search_in(&mut sql, &mut args, &tags.join(" "), filter, nested, true);
         sql.push_str(" ORDER BY f.entry_id DESC, f.position");
         let mut stmt = self.db.prepare(&sql)?;
         let mut rows = stmt.query(params_from_iter(args))?;
@@ -181,6 +183,12 @@ impl Store {
                 position,
                 created_at: row.get(5)?,
                 title: title.to_owned(),
+                tags: row
+                    .get_ref(9)?
+                    .as_str()?
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
                 file: Attachment {
                     path: copy_path(&self.folder_path(&folder)?, position, &name),
                     name,

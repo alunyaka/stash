@@ -11,7 +11,7 @@ pub(crate) mod fonts;
 pub(crate) mod fragments;
 mod gallery;
 pub(crate) mod transforms;
-pub(crate) use files::Files;
+pub(crate) use files::{FileTags, Files};
 mod file_rename;
 pub(crate) use file_rename::FileRename;
 pub(crate) mod versions;
@@ -303,6 +303,7 @@ pub fn render(app: &mut App, ctx: &Context) {
             Confirm::MoveOrMergeTag(plan) => return tag_tree::confirm(app, ctx, plan),
             Confirm::Icon(picker) => return icon_picker::show(app, ctx, picker),
             Confirm::RenameFile(rename) => return rename.show(app, ctx),
+            Confirm::FileTags(tags) => return tags.show(app, ctx),
             Confirm::RenameTag { source, name, focus } => return tag_actions::rename(app, ctx, source, name, focus),
             Confirm::DeleteTag(plan) => return tag_actions::delete(app, ctx, plan),
             Confirm::Delete(_, false) => ("Переместить в корзину?", "Записи и вложения можно восстановить в течение 30 дней.", "В корзину"),

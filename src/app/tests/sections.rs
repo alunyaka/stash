@@ -46,7 +46,7 @@ fn find_in_preview_traverses_the_whole_file_and_leaves_library_search_alone() {
 }
 
 #[test]
-fn common_tag_follows_notes_tasks_snippets_and_files() {
+fn opening_sections_resets_implicit_filters_but_keeps_explicit_ctrl_clicks() {
     let mut s = Session::new();
     resize_main_window(&mut s, 1150., 780.);
     let file = s.dir.path().join("report.txt");
@@ -87,19 +87,27 @@ fn common_tag_follows_notes_tasks_snippets_and_files() {
     let tasks = widget_pos(&s, ("expand-tag", "tasks"));
     click(&mut s, tasks, egui::PointerButton::Primary);
     click_label(&mut s, "Без срока");
-    assert_eq!(s.app.tasks.tag, "проект");
+    assert!(s.app.tasks.tag.is_empty());
     assert!(s.app.page == Page::Tasks);
+    assert!(painted_text(&mut s, "Посторонняя").is_some());
+    let project = tag_pos(&s, "проект");
+    click_with(&mut s, project, egui::PointerButton::Primary, CTRL);
+    assert_eq!(s.app.tasks.tag, "проект");
     assert!(painted_text(&mut s, "Без срока").is_some());
     assert!(painted_text(&mut s, "Вложенная задача").is_some());
     assert!(painted_text(&mut s, "Посторонняя").is_none());
     click_label(&mut s, "snippets");
     assert_eq!(s.app.filter, Filter::Snippets);
+    assert_eq!(s.app.query, "#snippets");
+    assert_eq!(s.app.rows.len(), 2);
+    let project = tag_pos(&s, "проект");
+    click_with(&mut s, project, egui::PointerButton::Primary, CTRL);
     assert_eq!(s.app.rows.len(), 1);
     assert_eq!(s.app.rows[0].body, "print(5)");
     click_label(&mut s, "Файлы");
     assert!(s.app.page == Page::Files);
-    assert_eq!(s.app.file_browser.query, "#проект");
-    assert_eq!(s.app.file_browser.items.len(), 1);
+    assert!(s.app.file_browser.query.is_empty());
+    assert_eq!(s.app.file_browser.items.len(), 2);
     let pos = tag_pos(&s, "личное");
     click_with(&mut s, pos, egui::PointerButton::Primary, CTRL);
     assert!(s.app.page == Page::Files);
@@ -114,6 +122,13 @@ fn common_tag_follows_notes_tasks_snippets_and_files() {
     click_with(&mut s, pos, egui::PointerButton::Primary, CTRL);
     assert_eq!(s.app.query, "#личное");
     assert_eq!(s.app.rows.len(), 3);
+    click_label(&mut s, "Файлы");
+    assert!(s.app.file_browser.query.is_empty());
+    assert_eq!(s.app.file_browser.items.len(), 2);
+    click_label(&mut s, "проект");
+    click_label(&mut s, "Python");
+    assert_eq!(s.app.query, "#snippets/python");
+    assert_eq!(s.app.rows.len(), 2);
 }
 
 #[test]
@@ -378,8 +393,8 @@ fn changing_language_keeps_the_selected_snippet_in_its_project() {
         vec!["snippets/python".into(), "проект".into()],
     );
     let id = s.app.rows[0].id;
-    s.app.tag_clicked(&s.ctx, "#проект".into());
     s.app.toggle_tag("#snippets/python".into());
+    s.app.toggle_tag("#проект".into());
     s.app.detail_tags = "snippets/js проект".into();
     s.app.update_tags();
     assert_eq!(s.app.rows[s.app.selected].id, id);
@@ -496,4 +511,33 @@ fn sidebar_counters_show_only_requested_totals_and_apply_on_confirmation() {
     s.app.counters.files = true;
     s.app.counters.trash = true;
     assert_eq!(badges(&mut s), [0, 0]);
+}
+
+#[test]
+fn only_tags_exclusive_to_attachments_go_directly_to_matching_files() {
+    let mut s = Session::new();
+    let id = open_file_library(&mut s, vec![Incoming::Png(vec![1]), Incoming::Png(vec![2])]);
+    let item = s.app.file_browser.items[1].clone();
+    s.app
+        .db
+        .lock()
+        .unwrap()
+        .set_file_tags(&item, "#вложения/фото")
+        .unwrap();
+    s.app.changed();
+    s.app.open_notes();
+    resize_main_window(&mut s, 1200., 780.);
+    click_label(&mut s, "вложения");
+    assert!(s.app.page == Page::Files);
+    assert_eq!(s.app.file_browser.query, "#вложения");
+    assert_eq!(s.app.file_browser.items.len(), 1);
+    assert_eq!(s.app.file_browser.items[0].entry_id, id);
+    assert_eq!(s.app.file_browser.items[0].position, item.position);
+    s.app.open_notes();
+    insert_note(&mut s, "Общий тег #вложения", vec![]);
+    click_label(&mut s, "вложения");
+    assert!(s.app.page == Page::List);
+    assert_eq!(s.app.rows.len(), 1);
+    assert_eq!(s.app.rows[0].body, "Общий тег #вложения");
+    assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
 }

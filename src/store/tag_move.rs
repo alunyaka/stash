@@ -194,6 +194,10 @@ impl Catalog {
             "Встроенный тег нельзя изменять"
         );
         ensure!(
+            tags::task_child(&to).is_none(),
+            "У #tasks не может быть вложенных тегов"
+        );
+        ensure!(
             crate::snippets::is_snippet(from) == crate::snippets::is_snippet(&to)
                 && (change == Change::Delete || !crate::tags::builtin(&to)),
             "Для смены типа назначьте записи тег #tasks или #snippets"
@@ -300,8 +304,9 @@ impl Store {
                 |row| row.get(0),
             )?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let files = super::file_tags::remap(&tx, plan)?;
         ensure!(
-            ids.len() == plan.count,
+            ids.len() + files == plan.count,
             "Список записей изменился. Повторите действие."
         );
         for &id in &ids {
@@ -309,7 +314,7 @@ impl Store {
         }
         super::tag_icons::reconcile(&tx, Some((plan, &current)))?;
         tx.commit()?;
-        Ok(ids.len())
+        Ok(ids.len() + files)
     }
 }
 

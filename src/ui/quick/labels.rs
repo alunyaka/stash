@@ -10,8 +10,8 @@ pub(super) struct Picker {
     focus: bool,
 }
 
-// A complete system tag takes effect immediately. If the next character
-// extends its path, put the token back so #tasks/home stays a personal tag.
+// Remember the token until the next character disambiguates a path
+// (#snippets/python/tools) or a longer label (#tasks-work).
 pub(super) struct TypedTag {
     removed: String,
     previous: String,
@@ -19,7 +19,7 @@ pub(super) struct TypedTag {
 }
 
 fn system(tag: &str) -> bool {
-    tasks::builtin(tag) || snippets::is_snippet(tag)
+    tasks::builtin(tag) || tags::task_child(tag).is_some() || snippets::is_snippet(tag)
 }
 
 // Don't eat "#snippets" on the way to "/python", or "js" on the way to "json".
@@ -62,12 +62,19 @@ impl QuickDraft {
         }
         labels.retain(|t| !system(t));
         if !tag.is_empty() {
-            labels.push(tag.to_owned());
+            for item in parse_tags(tag) {
+                if !labels
+                    .iter()
+                    .any(|t| t.to_lowercase() == item.to_lowercase())
+                {
+                    labels.push(item);
+                }
+            }
             // In the other two editors files are cards, never Markdown URLs.
             unplace(ctx, id, &mut self.draft, &mut self.padding);
         }
         self.tags = labels.join(" ");
-        self.task_disabled = !tasks::builtin(tag);
+        self.task_disabled = !labels.iter().any(|t| tasks::builtin(t));
         self.error = None;
         self.after_tag = None;
         suggest::dismiss_suggestions(ctx);
@@ -91,11 +98,20 @@ impl QuickDraft {
             }
             // A child may still be under construction. Keep tag chains and
             // aliases intact until accepted, delimited or explicitly saved.
-            finish || span.end != byte || (!prefix(tag) && tags::builtin(tag))
+            finish
+                || span.end != byte
+                || (!prefix(tag) && tags::builtin(tag))
+                || (tags::task_child(tag).is_some()
+                    && ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_)))))
         }) else {
             return;
         };
-        let tag = body[range.clone()].to_lowercase();
+        let raw = &body[range.clone()];
+        let tag = if tags::builtin(raw) {
+            raw.to_ascii_lowercase()
+        } else {
+            raw.to_owned()
+        };
         let mut start = range.start - 1;
         let mut end = range.end;
         let before = &body[..start];
@@ -140,6 +156,7 @@ impl QuickDraft {
             self.after_tag = None;
             return;
         }
+        let mut task_path = false;
         let extend = ctx.input_mut(|input| {
             for (i, event) in input.events.iter().enumerate() {
                 match event {
@@ -148,10 +165,14 @@ impl QuickDraft {
                             input.events.remove(i);
                             return Some(false);
                         }
+                        task_path = !self.task_disabled && s.starts_with('/');
                         return Some(s.starts_with(['/', '-', '_']));
                     }
-                    Event::Paste(_)
-                    | Event::PointerButton { pressed: true, .. }
+                    Event::Paste(s) => {
+                        task_path = !self.task_disabled && s.starts_with('/');
+                        return Some(task_path);
+                    }
+                    Event::PointerButton { pressed: true, .. }
                     | Event::Key {
                         pressed: true,
                         key:
@@ -174,8 +195,13 @@ impl QuickDraft {
             let Some(previous) = self.after_tag.take().filter(|_| extend) else {
                 return;
             };
-            self.tags = previous.previous;
-            self.task_disabled = previous.disabled;
+            // Keep the task editor active until the suffix is complete.
+            // Treat #tasks/snippets/x and #tasks/abc exactly as on paste:
+            // neither a change of type nor a colour literal.
+            if !task_path {
+                self.tags = previous.previous;
+                self.task_disabled = previous.disabled;
+            }
             self.draft.body.push_str(&previous.removed);
             caret(ctx, id, self.draft.body.chars().count());
         }
@@ -411,6 +437,8 @@ impl Picker {
                 let tag = &items[i];
                 let label = if tag.is_empty() {
                     "Убрать тег".to_owned()
+                } else if tags::task_child(tag).is_some() {
+                    format!("#{}", parse_tags(tag).join("  #"))
                 } else {
                     format!("#{tag}")
                 };
@@ -438,13 +466,9 @@ impl Picker {
                 } else {
                     c.muted
                 };
-                ui.painter().text(
-                    area.left_center() + vec2(14., 0.),
-                    Align2::CENTER_CENTER,
-                    glyph,
-                    FontId::proportional(16.),
-                    color,
-                );
+                tag_icons::get(ui.ctx(), tag)
+                    .unwrap_or(tag_icons::Mark::Glyph(glyph))
+                    .paint(ui, area.left_center() + vec2(14., 0.), 16., color);
                 list::line(
                     ui.painter(),
                     area.shrink2(vec2(30., 0.)),

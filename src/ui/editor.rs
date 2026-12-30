@@ -1089,7 +1089,11 @@ mod unified {
         let out = frame(&ctx, &mut app, vec![]);
         assert!(label(&out, "Результат").y < label(&out, "Python").y);
         assert!(label(&out, "1").y < label(&out, "2").y);
-        let copied = click(&ctx, &mut app, label(&out, "Копировать код"));
+        assert!(!out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(t) if t.galley.text().contains("Копировать код")
+        )));
+        let copied = click(&ctx, &mut app, label(&out, icon::COPY));
         assert!(copied
             .platform_output
             .commands

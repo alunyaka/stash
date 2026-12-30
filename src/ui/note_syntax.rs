@@ -141,13 +141,13 @@ pub(super) fn tag_menu(ui: &mut Ui, buffer: &mut String) -> bool {
             for row in 0..rows {
                 ui.horizontal(|ui| {
                     for index in [row, row + rows] {
-                        let (path, title, active) = if index == SYNTAXES.len() {
+                        let (key, path, title, active) = if index == SYNTAXES.len() {
                             if selected.is_none() {
                                 continue;
                             }
-                            (String::new(), "Вернуть форматирование Markdown", false)
+                            ("", String::new(), "Вернуть форматирование Markdown", false)
                         } else if let Some(&(key, name)) = SYNTAXES.get(index) {
-                            (snippets::path(key), name, selected == Some(key))
+                            (key, snippets::path(key), name, selected == Some(key))
                         } else {
                             continue;
                         };
@@ -156,12 +156,8 @@ pub(super) fn tag_menu(ui: &mut Ui, buffer: &mut String) -> bool {
                         } else {
                             format!("#{path}")
                         };
-                        let label = RichText::new(label).size(if short { 13. } else { 14. });
-                        if ui
-                            .add_sized(
-                                [(width - 6.) * 0.5, row_height],
-                                SelectableLabel::new(active, label),
-                            )
+                        let size = vec2((width - 6.) * 0.5, row_height);
+                        if option(ui, size, key, &label, active)
                             .on_hover_text(title)
                             .clicked()
                         {
@@ -303,68 +299,170 @@ pub(super) fn card(ui: &Ui) -> Frame {
         .inner_margin(Margin::symmetric(18, 14))
 }
 
+// Shared by the compact tag picker and the language dropdown.
+fn option(ui: &mut Ui, size: Vec2, key: &str, name: &str, selected: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, name)
+    });
+    if ui.is_rect_visible(rect) {
+        let c = palette(ui.ctx());
+        if response.hovered() || response.has_focus() || selected {
+            ui.painter()
+                .rect_filled(rect, 5, if selected { c.selected } else { c.hover });
+        }
+        let ink = if selected { c.accent } else { c.ink };
+        let mark = if key.is_empty() {
+            tag_icons::Mark::Glyph(icon::X)
+        } else {
+            tag_icons::language(ui.ctx(), key, 17.)
+        };
+        mark.paint(ui, rect.left_center() + vec2(15., 0.), 17., ink);
+        let mut label = rect;
+        label.min.x += 30.;
+        list::line(ui.painter(), label, name, FontId::proportional(14.), ink);
+    }
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn choices(ui: &mut Ui, syntax: &str, compact: bool, height: f32) -> Option<&'static str> {
+    // Two columns keep the last languages reachable on a short quick capture.
+    let columns = if compact { 2 } else { 1 };
+    let rows = SYNTAXES.len().div_ceil(columns);
+    let size = if compact {
+        vec2(158., 21.)
+    } else {
+        vec2(184., 26.)
+    };
+    ui.set_width((size.x + 4.) * columns as f32 + 8.);
+    ui.set_height(height.min((size.y + 2.) * rows as f32 - 2.));
+    ui.spacing_mut().item_spacing = vec2(4., 2.);
+    ui.spacing_mut().interact_size.y = size.y;
+    let mut change = None;
+    ScrollArea::vertical().max_height(height).show(ui, |ui| {
+        for row in 0..rows {
+            ui.horizontal(|ui| {
+                for &(key, name) in SYNTAXES.iter().skip(row).step_by(rows) {
+                    let selected = key == syntax;
+                    if option(ui, size, key, name, selected).clicked() && !selected {
+                        change = Some(key);
+                    }
+                }
+            });
+        }
+    });
+    change
+}
+
+// One hit target for the icon, language and chevron. Align all three to the
+// same ink center regardless of the metrics of the chosen interface font.
+pub(super) fn language(
+    ui: &mut Ui,
+    text: &str,
+    syntax: &str,
+    editable: bool,
+    compact: bool,
+) -> Option<&'static str> {
+    let c = palette(ui.ctx());
+    let (title, key) = if syntax == "auto" {
+        let title = markdown::syntax::label("", text);
+        let key = SYNTAXES
+            .iter()
+            .find(|(_, name)| *name == title)
+            .map_or(syntax, |s| s.0);
+        (title, key)
+    } else {
+        (label(syntax), syntax)
+    };
+    let p = ui.painter().clone();
+    let font = bold_font(if compact { 14. } else { 15. });
+    let label_width = p
+        .layout_no_wrap(title.to_owned(), font.clone(), c.ink)
+        .size()
+        .x;
+    let height = if compact { 25. } else { 32. };
+    let extra = if editable { 55. } else { 30. };
+    let width = (label_width.ceil() + extra + 1.).min((ui.available_width() - 44.).max(extra));
+    let sense = if editable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+    let center = rect.left_center();
+    let id = response.id.with("snippet-language");
+    if editable {
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, ui.is_enabled(), title));
+        if response.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(id));
+        }
+        if response.hovered() {
+            p.rect_filled(rect.expand2(vec2(4., 0.)), 7, c.hover);
+        } else if response.has_focus() {
+            p.rect_stroke(rect, 7, Stroke::new(1_f32, c.line), StrokeKind::Inside);
+        }
+        controls::glyph(
+            &p,
+            rect.right_center() - vec2(11., 0.),
+            icon::CARET_DOWN,
+            14.,
+            c.muted,
+        );
+    }
+    let side = if compact { 19. } else { 22. };
+    tag_icons::language(ui.ctx(), key, side).paint(
+        ui,
+        center + vec2(10., 0.),
+        side,
+        tasks::priority_color(3, &c),
+    );
+    let mut label = rect;
+    label.min.x += 28.;
+    label.max.x -= extra - 28.;
+    list::line(&p, label, title, font, c.ink);
+    if !editable {
+        return None;
+    }
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let screen = ui.ctx().screen_rect();
+    let above = rect.top() - screen.top();
+    let below = screen.bottom() - rect.bottom();
+    let height = (above.max(below) - 20.).clamp(60., 520.);
+    popup_above_or_below_widget(
+        ui,
+        id,
+        &response,
+        if above > below {
+            AboveOrBelow::Above
+        } else {
+            AboveOrBelow::Below
+        },
+        PopupCloseBehavior::CloseOnClick,
+        |ui| choices(ui, syntax, compact, height),
+    )
+    .flatten()
+}
+
 /// The language changes only the tag. Keep both the title and the gutter out
 /// of the clipboard even for a template or a snippet that also owns files.
 pub(super) fn tools(ui: &mut Ui, text: &str, syntax: &str, editable: bool) -> Option<&'static str> {
     let c = palette(ui.ctx());
     let mut change = None;
     ui.horizontal(|ui| {
-        ui.set_height(30.);
-        let title = if syntax == "auto" {
-            markdown::syntax::label("", text)
-        } else {
-            label(syntax)
-        };
-        if ui.available_width() > 275. {
-            ui.label(
-                RichText::new(icon::CODE)
-                    .size(21.)
-                    .color(tasks::priority_color(3, &c)),
-            );
-        }
-        if editable {
-            ComboBox::from_id_salt("snippet-language")
-                .selected_text(bold(title, 15.))
-                .width(110.)
-                .height((ui.ctx().screen_rect().height() * 0.56).min(540.))
-                .show_ui(ui, |ui| {
-                    for &(lang, name) in SYNTAXES {
-                        if ui.selectable_label(syntax == lang, name).clicked() && lang != syntax {
-                            change = Some(lang);
-                        }
-                    }
-                });
-        } else {
-            ui.label(bold(title, 15.).color(c.muted));
-        }
+        change = language(ui, text, syntax, editable, false);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let caption = if syntax == "text" {
                 "Копировать текст"
             } else {
                 "Копировать код"
             };
-            let clicked = if ui.available_width() >= 185. {
-                ui.add(
-                    Button::new(
-                        RichText::new(format!("{}   {caption}", icon::COPY))
-                            .size(15.)
-                            .color(c.muted),
-                    )
-                    .frame(false),
-                )
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            } else {
-                tool(ui, icon::COPY, caption, c.muted).clicked()
-            };
-            if clicked {
+            if tool(ui, icon::COPY, caption, c.muted).clicked() {
                 ui.ctx().copy_text(text.to_owned());
             }
         });
     });
-    ui.add_space(6.);
     ui.separator();
-    ui.add_space(10.);
+    ui.add_space(6.);
     change
 }
 
@@ -393,18 +491,8 @@ pub(super) fn read(ui: &mut Ui, text: &str, syntax: &str) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing = vec2(7., 4.);
-            let title = if syntax == "auto" {
-                markdown::syntax::label("", text)
-            } else {
-                label(syntax)
-            };
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(icon::CODE)
-                        .size(19.)
-                        .color(tasks::priority_color(3, &c)),
-                );
-                ui.label(bold(title, 14.));
+                language(ui, text, syntax, false, true);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(small(count).color(c.muted));
                 });
@@ -441,4 +529,68 @@ pub(super) fn code(ui: &mut Ui, text: &str, syntax: &str, full: bool) {
                 fragments::label(ui, Label::new(galley).extend(), None);
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn powershell_header_aligns_the_language_and_only_fills_on_hover() {
+        let ctx = Context::default();
+        setup(&ctx);
+        let render = |events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        tools(ui, "Get-Date", "powershell", true);
+                    });
+                },
+            )
+        };
+        let first = render(vec![]);
+        let label = |name: &str| {
+            first
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == name => Some(t.visual_bounding_rect()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let title = label("PowerShell");
+        let image = first
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.brush.is_some() => Some(r.rect),
+                Shape::Mesh(m) => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .expect("language icon");
+        for ink in [image, label(icon::CARET_DOWN), label(icon::COPY)] {
+            assert!(
+                (ink.center().y - title.center().y).abs() <= 1.,
+                "{ink:?} vs {title:?}"
+            );
+        }
+        assert!(image.right() < title.left());
+        let background = |frame: &FullOutput| {
+            frame.shapes.iter().any(|s| {
+                matches!(&s.shape,
+                Shape::Rect(r) if r.fill == palette(&ctx).hover && r.rect.contains(title.center()))
+            })
+        };
+        assert!(!background(&first));
+        let hover = render(vec![Event::PointerMoved(title.center())]);
+        assert!(background(&hover));
+        assert!(!background(&render(vec![Event::PointerMoved(pos2(
+            400., 400.
+        ))])));
+    }
 }

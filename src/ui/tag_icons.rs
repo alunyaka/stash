@@ -1,7 +1,9 @@
 //! Resolve persisted keys for the main window, tag completions and quick search.
 //! Each imported SVG shares one lazily uploaded texture across all of its tags.
+mod languages;
 use super::*;
 use crate::store::{Catalog, CustomIcon, TagIcon};
+pub(super) use languages::language;
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
@@ -129,6 +131,16 @@ impl TagIcons {
 }
 
 pub(super) fn get(ctx: &Context, path: &str) -> Option<Mark> {
+    if let Some((root, name)) = path.trim_start_matches('#').split_once('/') {
+        if root.eq_ignore_ascii_case(stash::snippets::ROOT) {
+            if let Some((key, _)) = stash::snippets::SYNTAXES
+                .iter()
+                .find(|(key, _)| name.eq_ignore_ascii_case(key))
+            {
+                return Some(language(ctx, key, 18.));
+            }
+        }
+    }
     let marks = ctx.data(|d| d.get_temp::<Marks>(Id::new("tag-icons")))?;
     if marks.is_empty() {
         return None;

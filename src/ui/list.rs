@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::{is_image, Entry, Filter, ShelfAction};
+use crate::store::{is_image, Entry, EntryKind, Filter, ShelfAction};
 use chrono::{DateTime, Local};
 use stash::snippets;
 use theme::mix;
@@ -554,6 +554,7 @@ pub fn show(app: &mut App, ctx: &Context) {
             let mut tab = None;
             let mut pin_index = None;
             let mut shelf = None;
+            let mut convert = None;
             let mut drop_pin = None;
             let mut menu_shown = false;
             let pinnable = !app.edit_tags
@@ -679,6 +680,9 @@ pub fn show(app: &mut App, ctx: &Context) {
                                     &app.links,
                                     marker,
                                 ) {
+                                    Some(NoteAction::Convert(kind)) => {
+                                        convert = Some((item.id, kind))
+                                    }
                                     Some(NoteAction::Star) => star_index = Some(i),
                                     Some(NoteAction::Pin) => pin_index = Some(i),
                                     Some(NoteAction::Tab) => tab = Some(item.id),
@@ -724,6 +728,9 @@ pub fn show(app: &mut App, ctx: &Context) {
             }
             if let Some(task) = complete {
                 app.toggle_task(&task);
+            } else if let Some((id, kind)) = convert {
+                app.convert_entry(id, kind);
+                ctx.request_repaint();
             } else if let Some((batch, id, action)) = shelf {
                 let ids = if batch { app.target_ids() } else { vec![id] };
                 app.shelf_targets(ids, action);
@@ -778,7 +785,46 @@ pub(super) fn thumbnail(ui: &Ui, area: Rect, image: Option<TextureHandle>, color
     }
 }
 
+pub(super) fn conversion_actions(
+    ui: &mut Ui,
+    target: stash::store::links::Target,
+) -> Option<EntryKind> {
+    use stash::store::links::Target;
+    let current = match target {
+        Target::Note(_) => EntryKind::Note,
+        Target::Task(..) => EntryKind::Task,
+        Target::Snippet(_) => EntryKind::Snippet,
+        Target::File(..) => return None,
+    };
+    ui.separator();
+    for (kind, glyph, label) in [
+        (EntryKind::Note, icon::NOTE, "Преобразовать в заметку"),
+        (
+            EntryKind::Task,
+            icon::CHECK_SQUARE,
+            "Преобразовать в задачу",
+        ),
+        (EntryKind::Snippet, icon::CODE, "Преобразовать в сниппет"),
+    ] {
+        if kind == current {
+            continue;
+        }
+        let button = ui.selectable_label(false, format!("{glyph}   {label}"));
+        let clicked = button.clicked();
+        if current == EntryKind::Task {
+            button.on_hover_text(
+                "Флажок и расписание основной задачи будут сняты. Подзадачи останутся в тексте.",
+            );
+        }
+        if clicked {
+            return Some(kind);
+        }
+    }
+    None
+}
+
 enum NoteAction {
+    Convert(EntryKind),
     Star,
     Pin,
     Tab,
@@ -834,6 +880,12 @@ fn note_actions(
             if menu_button(ui, icon::LINK, "Скопировать ссылку", colors.ink) {
                 ui.ctx().copy_text(format!("[[{}]]", link.label));
                 return None;
+            }
+        }
+        if !filter.hidden() && !item.body.trim().is_empty() {
+            if let Some(kind) = conversion_actions(ui, target) {
+                ui.close_menu();
+                return Some(NoteAction::Convert(kind));
             }
         }
         ui.separator();

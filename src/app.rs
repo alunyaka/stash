@@ -43,6 +43,7 @@ pub enum Page {
 pub enum Confirm {
     MoveOrMergeTag(TagMove),
     RenameFile(ui::FileRename),
+    FileTags(ui::FileTags),
     RenameTag {
         source: String,
         name: String,
@@ -193,7 +194,6 @@ pub struct App {
     pub(crate) compact_list: bool,
     pub(crate) counters: SidebarCounters,
     pub(crate) review: triage::Review,
-    pub(crate) folded: u8,
     pub(crate) panel_widths: [f32; 2],
     tray: bool,
     hidden: bool,
@@ -234,7 +234,6 @@ impl App {
             tabs: Default::default(),
             root: db.root().to_owned(),
             db: Arc::new(Mutex::new(db)),
-            folded: location.sidebar_sections(),
             panel_widths: location.panel_widths(),
             gallery: ui::Gallery::default(),
             file_browser: ui::Files::default(),
@@ -506,26 +505,13 @@ impl App {
         }
     }
 
-    pub(crate) fn toggle_section(&mut self, bit: u8) {
-        self.folded ^= bit;
-        if let Err(err) = self.location.save_sidebar_sections(self.folded) {
-            self.error(err);
-        }
-    }
-
     pub(crate) fn open_files(&mut self) {
         if !self.editing() && !self.edit_tags && !self.moving() {
             self.end_selection();
-            let tag = self
-                .shared_tag()
-                .map(|tag| format!("#{tag}"))
-                .unwrap_or_default();
             self.file_browser = ui::Files::default();
             if self.page == Page::Gallery {
                 self.file_browser.archive = self.gallery.archive;
                 self.file_browser.set_query(self.gallery.query.clone());
-            } else {
-                self.file_browser.set_query(tag);
             }
             self.navigate(Page::Files);
         }
@@ -540,6 +526,26 @@ impl App {
         if !self.editing() && !self.moving() && self.confirm.is_none() {
             self.confirm = Some(Confirm::RenameFile(ui::FileRename::new(id, position, file)));
         }
+    }
+
+    pub(crate) fn set_file_tags(
+        &mut self,
+        item: &crate::store::GalleryItem,
+        raw: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.moving() && !self.editing(),
+            "Завершите текущую операцию"
+        );
+        let (_, change) = self
+            .db
+            .lock()
+            .unwrap()
+            .reversible(|db| db.set_file_tags(item, raw))?;
+        self.reload_catalog();
+        self.undo = change.map(Undo::Library);
+        self.say("Теги файла обновлены");
+        Ok(())
     }
 
     pub(crate) fn rename_file(
@@ -636,8 +642,7 @@ impl App {
         self.filter_changed();
     }
 
-    /// Only the common tag follows the user between sections. Keep search
-    /// words, language, dates and file formats local to their own views.
+    /// The ordinary tag in this view, independent of its built-in type filter.
     pub(crate) fn shared_tag(&self) -> Option<&str> {
         let query = match self.page {
             Page::Tasks => return (!self.tasks.tag.is_empty()).then_some(self.tasks.tag.as_str()),
@@ -661,10 +666,12 @@ impl App {
         if self.editing() || self.edit_tags || self.tasks.editing() || self.moving() {
             return;
         }
-        let tag = self.shared_tag().unwrap_or_default().to_owned();
         self.end_selection();
-        self.tasks.reset_filters();
-        self.tasks.tag = tag;
+        // A scope change inside Tasks keeps an explicit Ctrl+click filter.
+        // Entering from another section always starts with the entire list.
+        if self.page != Page::Tasks {
+            self.tasks.reset_filters();
+        }
         self.navigate(Page::Tasks);
     }
 
@@ -682,18 +689,11 @@ impl App {
             return;
         }
         if stash::snippets::is_snippet(path) {
-            let shared = self.shared_tag().map(str::to_owned);
             let clear = matches!(self.page, Page::List | Page::Detail | Page::Compose)
                 && self
                     .snippet_scope()
                     .is_some_and(|s| s.eq_ignore_ascii_case(path));
             self.query = if clear { String::new() } else { query };
-            if let Some(tag) = shared {
-                if !self.query.is_empty() {
-                    self.query.push(' ');
-                }
-                self.query.push_str(&format!("#{tag}"));
-            }
             self.filter = if clear { Filter::All } else { Filter::Snippets };
         } else if self.page == Page::Tasks {
             self.tasks.toggle_tag(path);
@@ -1563,6 +1563,38 @@ impl App {
         }
     }
 
+    pub(crate) fn convert_entry(&mut self, id: i64, kind: crate::store::EntryKind) {
+        if self.editing() || self.edit_tags || self.moving() || self.filter.hidden() {
+            return;
+        }
+        let selected = self.rows.get(self.selected).is_some_and(|row| row.id == id);
+        let result = self
+            .db
+            .lock()
+            .unwrap()
+            .reversible(|db| db.convert_entry(id, kind));
+        match result {
+            Ok(((), point)) => {
+                if selected {
+                    self.end_selection();
+                    self.raw_view = false;
+                    if self.page == Page::Tasks {
+                        self.navigate(Page::Detail);
+                    }
+                }
+                self.changed();
+                // A converted item may no longer match #snippets or the
+                // previous search. Follow it only if it was the open entry.
+                if selected {
+                    self.reveal_created(id);
+                }
+                self.undo = point.map(|p| Undo::Triage(p, id));
+                self.say("Тип записи изменён · Ctrl+Z для отмены");
+            }
+            Err(err) => self.error(format!("Не удалось изменить тип записи. {err:#}")),
+        }
+    }
+
     pub fn update_tags(&mut self) {
         if self.editing() {
             return;
@@ -1835,7 +1867,7 @@ impl App {
                 }
                 self.refresh();
                 self.undo = point.map(Undo::Library);
-                self.say(&format!("{message}. Обновлено записей — {count}"));
+                self.say(&format!("{message}. Обновлено записей и файлов — {count}"));
             }
             Err(err) => self.error(format!("Не удалось изменить тег. {err:#}")),
         }
@@ -1863,7 +1895,7 @@ impl App {
                     Err(err) => self.error(err),
                 }
             }
-            Confirm::Icon(_) | Confirm::RenameFile(_) => {} // Handled by the dialog.
+            Confirm::Icon(_) | Confirm::RenameFile(_) | Confirm::FileTags(_) => {} // Handled by the dialog.
             Confirm::DeleteTag(plan) => self.apply_tag_change(plan, "Тег удалён"),
             Confirm::Delete(ids, permanent) => {
                 let action = if permanent {
@@ -2355,6 +2387,9 @@ impl App {
                     return;
                 }
             }
+            if matches!(self.confirm, Some(Confirm::FileTags(_))) && ui::dismiss_suggestions(ctx) {
+                return;
+            }
             if self.confirm.take().is_none() && !ui::dismiss_suggestions(ctx) {
                 if self.reviewing() && !self.edit_tags {
                     self.toggle_review(ctx);
@@ -2815,6 +2850,7 @@ pub fn parse_tags(tags: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
+    stash::tags::expand_task_paths(&mut parsed);
     // The last explicit type wins, including when pasted as plain text.
     let is_task = |s: &String| crate::store::tasks::builtin(s);
     if parsed.iter().any(is_task) && parsed.iter().any(|t| stash::snippets::is_snippet(t)) {

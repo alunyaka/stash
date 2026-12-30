@@ -78,51 +78,49 @@ pub(in crate::ui) fn rail_highlight(
     }
 }
 
-const NOTES: u8 = 1;
-const TAGS: u8 = 2;
 pub(in crate::ui) const SECTION_HEIGHT: f32 = 28.;
 
-fn disclosure(app: &mut App, ui: &Ui, mask: u8, response: Response, center: Pos2) -> f32 {
-    if response.clicked() {
-        app.toggle_section(mask);
-    }
-    let expanded = app.folded & mask == 0;
-    let openness = ui.ctx().animate_bool_with_time_and_easing(
-        response.id.with("open"),
-        expanded,
-        0.14,
-        emath::easing::quadratic_in_out,
-    );
-    let c = palette(ui.ctx());
-    let hot = response.hovered() || response.has_focus();
-    rail_highlight(ui, response.id, response.rect, false, hot, c);
-    let turn = emath::Rot2::from_angle(openness * std::f32::consts::FRAC_PI_2);
-    let points = [vec2(-2., -4.), vec2(2., 0.), vec2(-2., 4.)].map(|v| center + turn * v);
-    let color = if hot { c.rail_title } else { c.rail_muted };
-    if hot || !expanded {
-        ui.painter()
-            .add(Shape::line(points.to_vec(), Stroke::new(1.5_f32, color)));
-    }
-    let hint = match (mask, expanded) {
-        (NOTES, true) => "Свернуть раздел «Все записи»",
-        (NOTES, false) => "Развернуть раздел «Все записи»",
-        (_, true) => "Свернуть теги. Перетащите вложенный тег сюда, чтобы вернуть его в корень",
-        (_, false) => "Развернуть теги",
-    };
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
-    response
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(hint);
-    openness
-}
-
-pub(in crate::ui) fn tags_header(app: &mut App, ui: &mut Ui, c: Palette) -> f32 {
+pub(in crate::ui) fn tags_header(app: &mut App, ui: &mut Ui, c: Palette) {
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), SECTION_HEIGHT));
     let mut title = rect;
     title.max.x -= 36.;
     let response = ui.interact(title, ui.make_persistent_id("fold-tags"), Sense::click());
     let hot = response.hovered() || response.has_focus();
-    let openness = disclosure(app, ui, TAGS, response, rect.left_center() + vec2(7., 0.));
+    let expand = app.expanded_tags.is_empty();
+    if response.clicked() {
+        if expand {
+            for (i, (tag, _)) in app.catalog.tags.iter().enumerate() {
+                if app.catalog.has_children(i) || crate::store::tasks::builtin(tag) {
+                    app.expanded_tags.insert(tag.to_lowercase());
+                }
+            }
+        } else {
+            app.expanded_tags.clear();
+        }
+    }
+    let hint = if expand {
+        "Развернуть все вложенные теги"
+    } else {
+        "Свернуть все вложенные теги"
+    };
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
+    rail_highlight(ui, response.id, title, false, hot, c);
+    if hot {
+        controls::glyph(
+            ui.painter(),
+            rect.left_center() + vec2(7., 0.),
+            if expand {
+                icon::CARET_DOWN
+            } else {
+                icon::CARET_UP
+            },
+            13.,
+            c.rail_title,
+        );
+    }
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(hint);
     ui.painter().text(
         rect.left_center() + vec2(16., 0.),
         Align2::LEFT_CENTER,
@@ -173,13 +171,11 @@ pub(in crate::ui) fn tags_header(app: &mut App, ui: &mut Ui, c: Palette) -> f32 
             });
         }
     }
-    openness
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Level {
     Rail,
-    Section,
     Main,
     Child,
 }
@@ -195,12 +191,8 @@ fn nav(
     let colors = palette(ui.ctx());
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ui.spacing().interact_size.y));
     let id = ui.make_persistent_id(("navigation", title));
-    let mut hit = rect;
-    if level == Level::Section {
-        hit.min.x += 18.;
-    }
     let response = ui
-        .interact(hit, id, Sense::click())
+        .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, title)
@@ -301,31 +293,20 @@ pub(in crate::ui) fn task_scopes(app: &mut App, ui: &mut Ui) {
         };
         let active = app.task_filter() && app.tasks.scope() == scope;
         let count = (app.counters.tasks == stash::location::TaskCounter::BySection).then(|| {
-            app.tasks
-                .scope_count(scope, app.shared_tag().unwrap_or_default())
+            app.tasks.scope_count(
+                scope,
+                if app.task_filter() {
+                    &app.tasks.tag
+                } else {
+                    ""
+                },
+            )
         });
         if nav(ui, glyph, title, count, active, Level::Child).clicked() {
             app.open_tasks();
             app.tasks.set_scope(scope);
         }
     }
-}
-
-fn children(app: &mut App, ui: &mut Ui, row: Rect) {
-    let id = "fold-notes";
-    let arrow = Rect::from_min_max(row.min - vec2(18., 0.), row.left_bottom());
-    let response = ui.interact(arrow, Id::new(id), Sense::click());
-    let openness = disclosure(app, ui, NOTES, response, arrow.center());
-    if openness <= 0. {
-        return;
-    }
-    let h = ui.spacing().interact_size.y;
-    let height = 2. * h + ui.spacing().item_spacing.y;
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height * openness));
-    let mut body = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
-    body.shrink_clip_rect(rect);
-    body.multiply_opacity(openness);
-    note_filters(app, &mut body, Level::Main);
 }
 
 pub(in crate::ui) fn separator(ui: &mut Ui, c: Palette, height: f32) {
@@ -354,7 +335,7 @@ pub(super) fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool
     }
     sidebar_header(app, ui, narrow, can_expand);
     ui.add_space(if spacious { 16. } else { 5. });
-    let level = if narrow { Level::Rail } else { Level::Section };
+    let level = if narrow { Level::Rail } else { Level::Main };
     let list_page =
         !app.task_filter() && matches!(app.page, Page::List | Page::Detail | Page::Compose);
     let notes = nav(
@@ -399,7 +380,7 @@ pub(super) fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool
         }
         app.tag_menu.take();
     } else {
-        children(app, ui, notes.rect);
+        note_filters(app, ui, Level::Main);
         separator(ui, colors, if spacious { 32. } else { 12. });
     }
     // Keep the library links at the bottom, reachable even with a large tree.

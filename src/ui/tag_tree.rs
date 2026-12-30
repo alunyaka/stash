@@ -161,9 +161,7 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
     let mut target = None;
     let mut menu_shown = false;
     let mut tag = None;
-    // Unfold immediately for drops, including fast drags released on this frame.
-    // Leave the user's choice intact when the operation ends.
-    let openness = if moving_tag || assigning {
+    if moving_tag || assigning {
         let (header, _) = ui.allocate_exact_size(
             vec2(ui.available_width(), list::SECTION_HEIGHT),
             Sense::hover(),
@@ -197,14 +195,13 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
                 colors.rail_muted,
             );
         }
-        1.
     } else {
-        list::tags_header(app, ui, colors)
-    };
+        list::tags_header(app, ui, colors);
+    }
     if ui.spacing().interact_size.y > 35. {
         ui.add_space(3.);
     }
-    let height = ui.available_height() * openness;
+    let height = ui.available_height();
     if height >= 1. {
         ScrollArea::vertical()
             .id_salt("tags")
@@ -212,7 +209,6 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
             .max_height(height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.multiply_opacity(openness);
                 if moving_tag || assigning {
                     scroll_at_edge(ui);
                 }
@@ -224,7 +220,6 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
                 section(app, ui, Part::Tasks);
                 if app.expanded_tags.contains(task_tags::ROOT) {
                     list::task_scopes(app, ui);
-                    section(app, ui, Part::TaskTags);
                 }
                 section(app, ui, Part::Snippets);
                 if app.expanded_tags.contains(snippets::ROOT) {
@@ -322,7 +317,6 @@ pub(crate) fn tag_rows(catalog: &crate::store::Catalog) -> Vec<TagRow> {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Part {
     Tasks,
-    TaskTags,
     Snippets,
     Languages,
     Shared,
@@ -331,11 +325,6 @@ enum Part {
 fn part(path: &str) -> Part {
     if task_tags::builtin(path) {
         Part::Tasks
-    } else if path
-        .split_once('/')
-        .is_some_and(|(root, _)| task_tags::builtin(root))
-    {
-        Part::TaskTags
     } else if path.eq_ignore_ascii_case(snippets::ROOT) {
         Part::Snippets
     } else if snippets::is_snippet(path) {
@@ -453,7 +442,7 @@ fn rows(
             Part::Tasks => {
                 app.task_filter() && (!expanded || app.tasks.scope() == tasks::Scope::Active)
             }
-            Part::Shared | Part::TaskTags => shared.as_ref() == Some(&path),
+            Part::Shared => shared.as_ref() == Some(&path),
             Part::Snippets | Part::Languages => {
                 language.as_ref() == Some(&path)
                     || group == Part::Snippets && language.is_some() && !expanded
@@ -528,7 +517,7 @@ fn rows(
             Part::Snippets | Part::Languages => {
                 (app.counters.snippets && (root || *count > 0)).then_some(*count)
             }
-            Part::Shared | Part::TaskTags => (app.counters.tags && *count > 0).then_some(*count),
+            Part::Shared => (app.counters.tags && *count > 0).then_some(*count),
         };
         let badge = number.map(|n| {
             let color = if overdue {
@@ -676,8 +665,6 @@ fn rows(
             tag_icons::Mark::Glyph(icon::CHECK_SQUARE)
         } else if group == Part::Snippets {
             tag_icons::Mark::Glyph(icon::CODE)
-        } else if builtin {
-            tag_icons::Mark::Glyph(icon::FILE_CODE)
         } else {
             tag_icons::get(ui.ctx(), name).unwrap_or(tag_icons::Mark::Glyph(glyph))
         };
@@ -1059,17 +1046,17 @@ pub(super) fn confirm(app: &mut App, ctx: &Context, plan: TagMove) {
                 });
             if merge {
                 ui.label(format!(
-                    "Тег с таким путём уже есть. Записей для обновления — {count}."
+                    "Тег с таким путём уже есть. Записей и файлов для обновления — {count}."
                 ));
                 if app.catalog.is_parent(plan.from()) {
                     ui.label("Вложенные теги сохранятся, одноимённые объединятся.");
                 }
                 ui.label(small(
-                    "Если в заметке есть оба тега, в списке останется один. В тексте Stash сохранит первое вхождение."
+                    "Если оба тега уже назначены, останется один. В тексте Stash сохранит первое вхождение."
                 ).color(colors.muted));
             } else {
                 ui.label(format!(
-                    "Записей в ветке — {count}. Stash обновит пути всех её тегов, в том числе в тексте заметок."
+                    "Записей и файлов в ветке — {count}. Stash обновит пути всех её тегов, в том числе в тексте заметок."
                 ));
             }
             ui.add_space(5.);

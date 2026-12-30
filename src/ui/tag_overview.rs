@@ -162,26 +162,6 @@ fn collect(groups: &mut [Group; 4], entry: Entry, key: &str, nested: bool, today
             });
         }
     }
-
-    for (position, file) in entry.files.into_iter().enumerate() {
-        let mut detail = attachment::size(file.size);
-        if !title.is_empty() && (note || entry.syntax.is_some()) {
-            detail.push_str(&format!("  ·  {title}"));
-        } else {
-            detail.push_str(&format!("  ·  {}", list::date(entry.created_at)));
-        }
-        let mark = if is_image(&file.name) {
-            Mark::Image(file.path)
-        } else {
-            Mark::Plain
-        };
-        groups[Files as usize].rows.push(Row {
-            target: Target::File(id, position),
-            title: file.name,
-            detail,
-            mark,
-        });
-    }
 }
 
 fn load(db: &Store, path: &str, nested: bool) -> anyhow::Result<[Group; 4]> {
@@ -191,6 +171,26 @@ fn load(db: &Store, path: &str, nested: bool) -> anyhow::Result<[Group; 4]> {
     db.visit_filtered(path, Filter::All, i64::MAX as usize, nested, |entry| {
         collect(&mut groups, entry, &key, nested, today);
     })?;
+    // Do not infer files from matching entries. A file label may have no
+    // matching note at all, or overlap an inherited tag on the same note.
+    for item in db.file_library_scoped(path, false, None, usize::MAX, nested)? {
+        let file = item.file;
+        let context = if item.title.is_empty() {
+            list::date(item.created_at)
+        } else {
+            item.title
+        };
+        groups[Files as usize].rows.push(Row {
+            target: Target::File(item.entry_id, item.position),
+            title: file.name.clone(),
+            detail: format!("{}  ·  {context}", attachment::size(file.size)),
+            mark: if is_image(&file.name) {
+                Mark::Image(file.path)
+            } else {
+                Mark::Plain
+            },
+        });
+    }
     groups[Tasks as usize]
         .rows
         .sort_by_key(|r| matches!(r.mark, Mark::Task { done: true, .. }));
@@ -555,6 +555,26 @@ pub(super) fn show(app: &mut App, ui: &mut Ui) {
 mod tests {
     use super::*;
     use crate::store::{Draft, Incoming, ShelfAction};
+
+    #[test]
+    fn file_tags_do_not_promote_the_parent_or_repeat_inherited_matches() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let id = db.insert(&Draft {
+            body: "Обзор #личное".into(),
+            files: vec![Incoming::Png(vec![2]); 2],
+            ..Default::default()
+        })?;
+        let item = db.file_library("", false, None, 2)?.remove(1);
+        db.set_file_tags(&item, "личное фото/поездка")?;
+        let groups = load(&db, "#фото", true)?;
+        assert!(groups[Notes as usize].rows.is_empty());
+        assert_eq!(groups[Files as usize].rows.len(), 1);
+        assert_eq!(groups[Files as usize].rows[0].target, Target::File(id, 1));
+        assert!(load(&db, "#фото", false)?[Files as usize].rows.is_empty());
+        assert_eq!(load(&db, "#личное", true)?[Files as usize].rows.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn one_tag_finds_the_exact_objects_and_only_matching_tasks() {

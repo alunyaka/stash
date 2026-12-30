@@ -177,7 +177,7 @@ impl Finder {
                 } else if let Some(syntax) = &entry.syntax {
                     code = true;
                     meta_color = theme::mix(blue, c.ink, 14);
-                    tag_icons::Mark::Glyph(icon::CODE).paint(ui, center, 24., blue);
+                    tag_icons::language(ui.ctx(), syntax, 24.).paint(ui, center, 24., blue);
                     subtitle = entry
                         .preview_body()
                         .lines()

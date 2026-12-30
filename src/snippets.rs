@@ -51,7 +51,9 @@ pub fn builtin(tag: &str) -> bool {
 }
 
 fn key(tag: &str) -> &'static str {
-    let segment = tag.split('/').nth(1).unwrap_or_default();
+    let Some(segment) = tag.split('/').nth(1).filter(|s| !s.is_empty()) else {
+        return "auto";
+    };
     if let Some(lang) = known(segment) {
         return lang;
     }
@@ -66,7 +68,9 @@ fn key(tag: &str) -> &'static str {
         "sh" | "zsh" | "shell" => "bash",
         "ps1" | "pwsh" => "powershell",
         "golang" => "go",
-        _ => "auto",
+        // User-defined languages are literal, even if the source happens
+        // to look like another language. Only #snippets requests detection.
+        _ => "text",
     }
 }
 
@@ -129,7 +133,8 @@ mod tests {
             ("snippets/PYTHON/demo", "python"),
             ("snippets/yar", "yara"),
             ("snippets/text", "text"),
-            ("snippets/misc", "auto"),
+            ("snippets/misc", "text"),
+            ("snippets/конфиги/test", "text"),
         ] {
             assert_eq!(language("", &[tag.into()]), Some(expected));
         }

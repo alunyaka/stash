@@ -134,13 +134,13 @@ pub(super) fn rename(app: &mut App, ctx: &Context, source: String, mut name: Str
                         let hint = if merge {
                             "Такой тег уже есть. Можно объединить теги без повторов.".to_owned()
                         } else {
-                            format!("Записей для обновления — {}. Теги в тексте тоже изменятся.", plan.count())
+                            format!("Записей и файлов для обновления — {}. Теги в тексте тоже изменятся.", plan.count())
                         };
                         ui.label(small(hint).color(colors.muted));
                     }
                     Err(_) if name == leaf(&source) => {
                         ui.label(small(
-                            "Введите новое имя. Stash обновит тег во всех записях, в том числе в тексте заметок.",
+                            "Введите новое имя. Stash обновит тег у записей и файлов, в том числе в тексте заметок.",
                         ).color(colors.muted));
                     }
                     Err(err) => {
@@ -188,7 +188,7 @@ pub(super) fn delete(app: &mut App, ctx: &Context, plan: TagMove) {
             ui.label(bold("Удалить тег?", 20.));
             path_label(ui, plan.from(), colors.accent);
             ui.label(format!(
-                "Stash уберёт тег из текста и списка тегов. Записей для обновления — {}.",
+                "Stash уберёт тег из текста и списка тегов. Записей и файлов для обновления — {}.",
                 plan.count()
             ));
             if app.catalog.is_parent(plan.from()) {

@@ -13,6 +13,17 @@ pub(super) struct Source {
 }
 
 impl Source {
+    pub(super) fn copy_tags(
+        &self,
+        tx: &Transaction<'_>,
+        labels: &mut Vec<(usize, String)>,
+    ) -> Result<()> {
+        for (pos, tags) in file_tags::for_entry(tx, self.id)? {
+            labels.push((self.files.start + pos, tags));
+        }
+        Ok(())
+    }
+
     pub(super) fn archive(&self, store: &Store, draft: &Draft, files: &[Attachment]) -> Result<()> {
         let original = self
             .original_body

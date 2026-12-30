@@ -20,9 +20,11 @@ impl TagIndex {
             .iter()
             .flat_map(|s| s.split_whitespace())
             .map(|t| t.trim_start_matches('#'))
-            .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
+            .filter(|t| !t.is_empty())
             .map(str::to_owned)
             .collect();
+        crate::tags::expand_task_paths(&mut names);
+        names.retain(|tag| seen.insert(tag.to_lowercase()));
         // Explicit types take precedence over literal hashtags in the body.
         let mut syntax = crate::snippets::manual(&names);
         if syntax.is_some() {
@@ -70,7 +72,10 @@ impl TagIndex {
         use std::borrow::Cow;
 
         let to_snippet = tags.iter().any(|s| snippets::is_snippet(s));
-        let to_task = !to_snippet && tags.iter().any(|s| tasks::builtin(s));
+        let to_task = !to_snippet
+            && tags
+                .iter()
+                .any(|s| tasks::builtin(s) || crate::tags::task_child(s).is_some());
         let was_task = !labels.lines().any(snippets::is_snippet)
             && tasks::primary_marker(body, labels.lines().any(tasks::builtin)).is_some();
         let text = if to_task {
@@ -186,6 +191,7 @@ pub(super) fn scan_tags(db: &Connection, active: bool) -> Result<Tagged> {
             tree.add(id, tag);
         }
     }
+    super::file_tags::collect(db, active, &mut tree)?;
     let mut paths = Vec::new();
     tree.flatten(&mut paths);
     Ok(Tagged { entries, paths })

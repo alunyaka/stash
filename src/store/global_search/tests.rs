@@ -407,3 +407,32 @@ fn task_filter_sees_embedded_tasks_and_the_parent_description_once() -> Result<(
     assert_eq!(search(&db, "no:tags #snippets")?.len(), 1);
     Ok(())
 }
+
+#[test]
+fn file_tags_match_only_the_correct_attachment_in_global_search() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path())?;
+    let id = db.insert(&Draft {
+        body: "Фото #проект".into(),
+        files: vec![Incoming::Png(vec![1]); 3],
+        ..Default::default()
+    })?;
+    let item = db.file_library("", false, None, 3)?.remove(1);
+    db.set_file_tags(&item, "#референсы/осень")?;
+    for raw in [
+        "#референсы",
+        "type:image #осень",
+        "#проект #референсы/осень",
+        "type:file осень",
+    ] {
+        let hits = search(&db, raw)?;
+        if raw == "type:image #осень" {
+            assert!(hits.is_empty());
+        } else {
+            assert_eq!(hits.len(), 1, "{raw}");
+            assert_eq!(hits[0].target, Target::File(id, 1));
+        }
+    }
+    assert_eq!(search(&db, "type:file #проект")?.len(), 3);
+    Ok(())
+}
