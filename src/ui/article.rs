@@ -80,7 +80,7 @@ impl App {
             if snippet.is_none() {
                 let id = Id::new(if self.editing() { "edit-body" } else { "draft" });
                 match attachment::insert_inline(ctx, id, self.active_draft(), files) {
-                    Ok(()) => self.draft_changed(),
+                    Ok(_) => self.draft_changed(),
                     Err(e) => self.error(e),
                 }
                 return;

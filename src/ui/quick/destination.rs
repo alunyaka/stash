@@ -3,7 +3,7 @@
 use super::*;
 use std::time::Duration;
 
-const NEW: &str = "Новая заметка";
+const NEW: &str = "Новая запись";
 const PAGE: usize = 50;
 
 pub(super) struct Destination {
@@ -66,7 +66,7 @@ impl Destination {
             .selected
             .as_ref()
             .map_or(NEW, |(_, title)| title.as_str());
-        let font = bold_font(16.);
+        let font = FontId::proportional(14.);
         let natural = ui
             .painter()
             .layout_no_wrap(title.to_owned(), font.clone(), colors.ink)
@@ -87,7 +87,7 @@ impl Destination {
             if self.selected.is_some() {
                 colors.accent
             } else {
-                colors.ink
+                colors.muted
             },
         );
         ui.painter().text(

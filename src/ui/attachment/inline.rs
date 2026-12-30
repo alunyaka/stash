@@ -41,21 +41,23 @@ fn label(name: &str) -> String {
     out
 }
 
+/// Returns the number of *new* line breaks before/after the block. Quick
+/// capture uses this to restore the exact source on a switch to code.
 pub(crate) fn insert_inline(
     ctx: &Context,
     id: Id,
     draft: &mut Draft,
     files: Vec<Incoming>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(usize, usize)> {
     if files.is_empty() {
-        return Ok(());
+        return Ok((0, 0));
     }
     // A file-only capture belongs in Files, not in Notes. Keep its body
     // genuinely empty so the library can still classify it that way.
     if draft.body.trim().is_empty() {
         draft.files.extend(files);
         ctx.request_repaint();
-        return Ok(());
+        return Ok((0, 0));
     }
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
     let text = &mut draft.body;
@@ -74,6 +76,7 @@ pub(crate) fn insert_inline(
     if byte != 0 && !text[..byte].ends_with("\n\n") {
         block.push('\n');
     }
+    let leading = block.len();
     let mut bindings = Vec::with_capacity(files.len());
     for (offset, file) in files.iter().enumerate() {
         let index = draft.files.len() + offset;
@@ -103,7 +106,7 @@ pub(crate) fn insert_inline(
     if !crate::store::inline_attachments(text).any(|(_, key)| key == bindings[0].1) {
         text.replace_range(byte..byte + block.len(), "");
         ctx.request_repaint();
-        return Ok(());
+        return Ok((0, 0));
     }
     draft.inline.extend(bindings);
     state
@@ -112,7 +115,7 @@ pub(crate) fn insert_inline(
     state.store(ctx, id);
     ctx.memory_mut(|m| m.request_focus(id));
     ctx.request_repaint();
-    Ok(())
+    Ok((leading, 2 - trailing))
 }
 
 struct Card {
@@ -162,8 +165,68 @@ pub(in crate::ui) struct Inline<'a> {
     original_files: &'a [Attachment],
     bindings: &'a [(usize, String)],
     previews: &'a mut thumbnails::Previews,
+    quick: bool,
     displayed: Cards,
     remove: Option<usize>,
+}
+
+fn close_button(ui: &Ui, id: Id, rect: Rect, wide: bool) -> Response {
+    let center = if wide {
+        rect.right_top() + vec2(-21., 21.)
+    } else {
+        rect.right_center() - vec2(18., 0.)
+    };
+    ui.interact(
+        Rect::from_center_size(center, Vec2::splat(30.)),
+        id.with("remove"),
+        Sense::click(),
+    )
+    .on_hover_cursor(CursorIcon::PointingHand)
+    .on_hover_text("Убрать вложение")
+}
+
+fn photo(
+    painter: &Painter,
+    rect: Rect,
+    image: Option<TextureHandle>,
+    name: &str,
+    close: &Response,
+    selected: bool,
+) {
+    let c = palette(&close.ctx);
+    painter.rect_filled(rect, 10, c.pale);
+    if let Some(image) = image {
+        // Crop only the UV rectangle. Keep the original pixels in the draft.
+        let ratio = rect.size() / image.size_vec2();
+        let uv = Rect::from_center_size(pos2(0.5, 0.5), ratio / ratio.max_elem());
+        painter
+            .add(epaint::RectShape::filled(rect, 10, Color32::WHITE).with_texture(image.id(), uv));
+    } else {
+        // Also serves as the fallback for corrupt and oversized images.
+        list::line(
+            painter,
+            rect.shrink2(vec2(40., 0.)),
+            &format!("{}   {name}", icon::IMAGE),
+            FontId::proportional(14.),
+            c.muted,
+        );
+    }
+    if selected {
+        painter.rect_stroke(rect, 10, Stroke::new(2_f32, c.accent), StrokeKind::Inside);
+    }
+    let center = close.rect.center();
+    painter.circle_filled(center, 13., c.panel);
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        icon::X,
+        FontId::proportional(15.),
+        if close.hovered() || close.has_focus() {
+            c.red
+        } else {
+            c.muted
+        },
+    );
 }
 
 impl Inline<'_> {
@@ -197,7 +260,11 @@ impl Inline<'_> {
                 row.format = TextFormat {
                     font_id: FontId::proportional(1.),
                     color: Color32::TRANSPARENT,
-                    line_height: Some(if image { 96. } else { 52. }),
+                    line_height: Some(match (image, self.quick) {
+                        (true, true) => 116.,
+                        (true, false) => 96.,
+                        (false, _) => 52.,
+                    }),
                     ..Default::default()
                 };
                 section.byte_range.start = row.byte_range.end;
@@ -238,12 +305,9 @@ impl Inline<'_> {
                 .response
                 .id
                 .with(("editor-attachment", card.bytes.start));
-            let close =
-                Rect::from_center_size(rect.right_center() - vec2(18., 0.), Vec2::splat(30.));
-            let remove = ui
-                .interact(close, id.with("remove"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Убрать вложение");
+            let wide = self.quick && is_image(&file_name);
+            let remove = close_button(ui, id, rect, wide);
+            let close = remove.rect;
             let select = ui
                 .interact(
                     Rect::from_min_max(rect.min, pos2(close.left(), rect.bottom())),
@@ -275,6 +339,17 @@ impl Inline<'_> {
                 let [a, b] = r.sorted();
                 a.index < card.chars.end && b.index > card.chars.start
             });
+            if wide {
+                photo(
+                    &painter,
+                    rect,
+                    self.previews.texture(ui.ctx(), card.index, file),
+                    &file_name,
+                    &remove,
+                    selected,
+                );
+                continue;
+            }
             painter.rect_filled(
                 rect,
                 8,
@@ -384,6 +459,7 @@ pub(in crate::ui) fn editor(
         original_files,
         bindings: &draft.inline,
         previews,
+        quick: quick::is_body(id),
         displayed: Arc::default(),
         remove: None,
     };
@@ -422,6 +498,31 @@ pub(in crate::ui) fn footer(
     snippet: bool,
 ) -> bool {
     let colors = palette(ui.ctx());
+    if quick::is_body(id) && draft.files.len() == 1 && (snippet || has_footer(ui.ctx(), draft)) {
+        let file = &draft.files[0];
+        let label = name(file, original_files, 0);
+        if is_image(&label) {
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(ui.available_width(), files_height), Sense::hover());
+            response.on_hover_text(&label);
+            let close = close_button(ui, id, rect, true);
+            if ui.is_rect_visible(rect) {
+                photo(
+                    ui.painter(),
+                    rect,
+                    previews.texture(ui.ctx(), 0, file),
+                    &label,
+                    &close,
+                    false,
+                );
+            }
+            if close.clicked() {
+                remove(ui.ctx(), id, draft, 0, previews);
+                return true;
+            }
+            return false;
+        }
+    }
     if draft.inline.is_empty() {
         let count = draft.files.len();
         super::super::editor::incoming(

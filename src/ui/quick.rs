@@ -1,5 +1,8 @@
 //! The quick editor owns its text, files and native window independently of the library.
+mod code;
 mod destination;
+mod labels;
+mod properties;
 use super::*;
 use crate::{
     app::{imports::ImportJob, parse_tags},
@@ -7,13 +10,22 @@ use crate::{
 };
 use std::borrow::Cow;
 
+const WIDTH: f32 = 646.;
+const COMPACT: f32 = 262.;
+const EXPANDED: f32 = 366.;
+
+pub(super) fn is_body(id: Id) -> bool {
+    id == Id::new("quick-body") || id == Id::new("quick-task-body")
+}
+
 #[derive(Default)]
 pub struct Quick {
     pub(crate) record_paths: bool,
     import: Option<ImportJob>,
     visible: bool,
     activate: bool,
-    as_task: bool,
+    // Which hotkey opened the draft, independent of its current system tag.
+    task_slot: bool,
     destination: destination::Destination,
     blocked_note: Option<i64>,
     note: QuickDraft,
@@ -26,6 +38,10 @@ pub struct Quick {
 struct QuickDraft {
     confirm_clear: bool,
     task_disabled: bool,
+    properties: properties::Properties,
+    picker: labels::Picker,
+    after_tag: Option<labels::TypedTag>,
+    padding: std::collections::HashMap<String, (usize, usize)>,
     draft: Draft,
     tags: String,
     previews: Previews,
@@ -37,10 +53,21 @@ impl QuickDraft {
         if files.is_empty() {
             return;
         }
-        if as_task || note_syntax::snippet(&self.draft.body, &self.tags).is_some() {
+        if as_task || self.snippet().is_some() {
             self.draft.files.extend(files);
-        } else if let Err(err) = attachment::insert_inline(ctx, body_id, &mut self.draft, files) {
-            self.error = Some(err.to_string());
+            return;
+        }
+        let first = self.draft.inline.len();
+        match attachment::insert_inline(ctx, body_id, &mut self.draft, files) {
+            Ok((before, after)) => {
+                let added = &self.draft.inline[first..];
+                for (i, (_, key)) in added.iter().enumerate() {
+                    let left = if i == 0 { before } else { 0 };
+                    let right = if i + 1 == added.len() { after } else { 2 };
+                    self.padding.insert(key.clone(), (left, right));
+                }
+            }
+            Err(e) => self.error = Some(e.to_string()),
         }
     }
 
@@ -50,19 +77,25 @@ impl QuickDraft {
             || !self.draft.files.is_empty()
             || self.draft.starred
             || !self.tags.is_empty()
+            || self.properties.changed()
     }
 
     fn prepare(&mut self, as_task: bool) -> Option<Draft> {
         let now = chrono::Local::now().naive_local();
         let mut tags = parse_tags(&self.tags);
         let body = if as_task {
-            let source = task_markdown(self.draft.body.trim_start());
-            if stash::snippets::language(&source, &tags).is_some() {
+            if stash::snippets::language(&self.draft.body, &tags).is_some() {
                 self.error = Some("Для задачи уберите тег #snippets или его вложенный тег.".into());
                 return None;
             }
             tasks::assign(&mut tags);
-            let body = task_input::prepare(&source, None, false, now);
+            let body = match self.properties.prepare(&self.draft.body, now) {
+                Ok(body) => body,
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    return None;
+                }
+            };
             if tasks::parse(0, &body, &[])
                 .first()
                 .is_none_or(|t| t.title.is_empty())
@@ -121,7 +154,7 @@ impl Quick {
     }
 
     fn current(&mut self) -> &mut QuickDraft {
-        if self.as_task {
+        if self.task_slot {
             &mut self.task
         } else {
             &mut self.note
@@ -131,7 +164,7 @@ impl Quick {
     // Each draft owns its text selection and undo history, including while the
     // same native popup switches modes without closing.
     fn fields(&self) -> [Id; 2] {
-        if self.as_task {
+        if self.task_slot {
             [Id::new("quick-task-body"), Id::new("quick-task-tags")]
         } else {
             [Id::new("quick-body"), Id::new("quick-tags")]
@@ -159,7 +192,7 @@ impl Quick {
         #[cfg(windows)]
         self.native.prepare();
         self.current().confirm_clear = false;
-        self.as_task = as_task;
+        self.task_slot = as_task;
         self.visible = true;
         self.activate = true;
     }
@@ -180,15 +213,16 @@ impl Quick {
         if self.importing() {
             return false;
         }
-        let as_task = self.as_task;
-        let target =
-            if !as_task && note_syntax::snippet(&self.note.draft.body, &self.note.tags).is_none() {
-                self.destination.id()
-            } else {
-                None
-            };
+        let slot = self.task_slot;
+        let current = self.current();
+        let as_task = current.is_task(slot);
+        let target = if !as_task && current.snippet().is_none() {
+            self.destination.id()
+        } else {
+            None
+        };
         if target.is_some() && self.blocked_note == target {
-            self.note.error = Some(
+            self.current().error = Some(
                 "Завершите редактирование этой заметки в основном окне или выберите другую.".into(),
             );
             return false;
@@ -269,18 +303,18 @@ impl Quick {
                 m.request_focus(body_id);
             });
         }
-        let as_task = self.as_task;
-        if activate && !as_task {
+        let slot = self.task_slot;
+        let before = self.height();
+        if activate && !self.current().is_task(slot) && self.current().snippet().is_none() {
             if let Err(err) = self.destination.reopen(db, Instant::now()) {
-                self.note.error = Some(err.to_string());
+                self.current().error = Some(err.to_string());
             }
         }
-        let current = if as_task {
-            &mut self.task
-        } else {
-            &mut self.note
-        };
+        let current = if slot { &mut self.task } else { &mut self.note };
         let destination = &mut self.destination;
+        current.continue_tag(ctx, body_id);
+        let as_task = current.is_task(slot);
+        let snippet = current.snippet();
         #[cfg(windows)]
         if let Some(paste) = crate::desktop::take_quick_paste() {
             match paste {
@@ -296,50 +330,37 @@ impl Quick {
                 .collect()
         });
         current.attach(ctx, body_id, as_task, dropped);
-        let snippet = note_syntax::snippet(&current.draft.body, &current.tags);
         let colors = palette(ctx);
         let mut submit = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter))
-            && !ctx.memory(|m| m.is_popup_open(destination::popup_id()));
+            && !ctx.memory(|m| m.any_popup_open());
         let mut cancel = false;
         CentralPanel::default()
-            .frame(popup_frame(ctx, colors))
+            .frame(popup_frame(ctx, colors).inner_margin(Margin::symmetric(22, 13)))
             .show(ctx, |ui| {
-                let mut focus_code = false;
-                ui.spacing_mut().item_spacing.y = 6.;
+                let mut focus = false;
+                ui.spacing_mut().item_spacing = vec2(5., 5.);
                 ui.horizontal(|ui| {
-                    let (badge, _) = ui.allocate_exact_size(vec2(33., 33.), Sense::hover());
-                    ui.painter().rect_filled(badge, 10, colors.tint);
-                    ui.painter().text(
-                        badge.center(),
-                        Align2::CENTER_CENTER,
-                        if as_task {
-                            icon::CHECK_SQUARE
-                        } else if snippet.is_some() {
-                            icon::CODE
-                        } else {
-                            icon::NOTE_PENCIL
-                        },
-                        FontId::proportional(21.),
-                        colors.accent,
+                    ui.label(
+                        RichText::new(icon::NOTE_PENCIL)
+                            .size(19.)
+                            .color(colors.accent),
                     );
-                    if snippet.is_some() && !as_task && !current.confirm_clear {
-                        // Reuse the header so even with attachments the small
-                        // popup keeps the same amount of room for the source.
-                        let response = note_syntax::title_field(
-                            ui,
-                            body_id.with("title"),
-                            &mut current.draft.snippet_title,
-                            ui.available_width() - 140.,
-                            true,
-                        );
-                        focus_code =
-                            response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    } else if !as_task && !current.confirm_clear {
+                    if current.confirm_clear {
+                        ui.label("Очистить черновик?");
+                        if compact_danger(ui, "Очистить").clicked() {
+                            *current = QuickDraft::default();
+                            Self::reset_fields(ctx, [body_id, tags_id]);
+                            focus = true;
+                        }
+                        if compact_button(ui, "Отмена").clicked() {
+                            current.confirm_clear = false;
+                        }
+                    } else if !as_task && snippet.is_none() {
                         let now = chrono::Local::now().naive_local();
                         let suggestion = task_input::suggest(&current.draft.body, now);
                         if destination.show(ui, db, suggestion.is_some(), colors) {
                             current.error = None;
-                            focus_code = true;
+                            focus = true;
                         }
                         if let Some(suggestion) = suggestion {
                             task_input::badge(
@@ -350,81 +371,69 @@ impl Quick {
                             );
                         }
                     } else {
-                        ui.label(bold(
-                            if as_task {
-                                "Новая задача"
-                            } else if snippet.is_some() {
-                                "Сниппет"
-                            } else {
-                                "Быстрая запись"
-                            },
-                            17.,
-                        ));
+                        ui.label(RichText::new("Новая запись").size(14.).color(colors.muted));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if tool(
+                        cancel = tool(
                             ui,
                             icon::X,
                             "Скрыть и оставить черновик · Esc",
                             colors.muted,
                         )
-                        .clicked()
-                        {
-                            cancel = true;
-                        }
+                        .clicked();
                         if star(ui, current.draft.starred).clicked() {
                             current.draft.starred = !current.draft.starred;
                         }
-                        if current.confirm_clear {
-                            if compact_button(ui, "Отмена").clicked() {
-                                current.confirm_clear = false;
-                            }
-                            if compact_danger(ui, "Очистить").clicked() {
-                                *current = QuickDraft::default();
-                                Self::reset_fields(ctx, [body_id, tags_id]);
-                                ctx.memory_mut(|m| m.request_focus(body_id));
-                            }
-                        } else {
-                            if current.has_draft()
-                                && tool(ui, icon::TRASH, "Очистить черновик", colors.muted)
-                                    .clicked()
-                            {
-                                current.confirm_clear = true;
-                            }
-                            if !as_task
-                                && snippet.is_none()
-                                && tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted)
-                                    .clicked()
-                            {
-                                editor::insert_task(ctx, body_id, &mut current.draft.body);
-                            }
+                        if current.has_draft()
+                            && !current.confirm_clear
+                            && tool(ui, icon::TRASH, "Очистить черновик", colors.muted).clicked()
+                        {
+                            current.confirm_clear = true;
                         }
                     });
                 });
                 if let Some(msg) = current.error.as_ref() {
-                    ui.add(Label::new(RichText::new(msg).size(13.).color(colors.red)).truncate());
+                    ui.add(Label::new(RichText::new(msg).size(13.).color(colors.red)).truncate())
+                        .on_hover_text(msg);
                 }
+                ui.add_space(7.);
                 let files = !current.draft.files.is_empty()
                     && (as_task
                         || snippet.is_some()
                         || attachment::has_footer(ctx, &current.draft));
-                ui.add_space(6.);
-                let h = (ui.available_height() - if files { 113. } else { 61. }).max(44.);
+                let file_height = if files
+                    && current.draft.files.len() == 1
+                    && crate::store::is_image(&attachment::name(&current.draft.files[0], &[], 0))
+                {
+                    110.
+                } else {
+                    54.
+                };
+                let h = (ui.available_height() - 61. - if files { file_height + 6. } else { 0. })
+                    .max(42.);
                 ScrollArea::vertical()
                     .id_salt(body_id)
+                    .min_scrolled_height(36.)
                     .max_height(h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let response = if as_task {
-                            task_field(ui, body_id, &mut current.draft.body, tags, h)
-                        } else if let Some(snippet) = snippet {
-                            note_syntax::editor(
+                            task_field(
                                 ui,
                                 body_id,
                                 &mut current.draft.body,
-                                snippet,
-                                h,
                                 tags,
+                                h,
+                                &mut current.properties,
+                            )
+                        } else if let Some(snippet) = snippet {
+                            code::show(
+                                ui,
+                                body_id,
+                                &mut current.draft,
+                                &mut current.tags,
+                                tags,
+                                snippet,
                             )
                         } else {
                             attachment::editor(
@@ -436,20 +445,25 @@ impl Quick {
                                 tags,
                                 suggest::Body {
                                     height: h,
-                                    font: fonts::note(ui.ctx(), 18., false),
-                                    hint: "Текст, #тег, скриншот или / для вставки блока…",
+                                    font: fonts::note(ui.ctx(), 16., false),
+                                    hint: "Что записать?",
                                     previous: None,
                                     auto: !current.task_disabled,
                                 },
                             )
                         };
-                        if focus_code {
+                        if focus {
                             response.request_focus();
                         }
                         if response.changed() {
                             current.error = None;
-                            if current.draft.body.is_empty() {
-                                current.task_disabled = false;
+                            if snippet.is_none() {
+                                let accepted = ctx.input(|i| {
+                                    i.key_pressed(Key::Tab)
+                                        || i.key_pressed(Key::Enter)
+                                        || i.pointer.primary_pressed()
+                                });
+                                current.extract_system(ctx, body_id, accepted || submit);
                             }
                             ctx.request_repaint();
                         }
@@ -461,59 +475,49 @@ impl Quick {
                         &mut current.draft,
                         &[],
                         &mut current.previews,
-                        44.,
+                        file_height,
                         as_task || snippet.is_some(),
                     );
                 }
                 ui.separator();
+                ui.add_space(3.);
                 ui.horizontal(|ui| {
-                    #[cfg(windows)]
-                    if tool(ui, icon::PAPERCLIP, "Прикрепить файлы", colors.muted).clicked()
-                    {
-                        if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            current.attach(
-                                ctx,
-                                body_id,
-                                as_task,
-                                files.into_iter().map(Incoming::File).collect(),
-                            );
-                        }
-                    }
-                    if !as_task && note_syntax::tag_menu(ui, &mut current.tags) {
-                        current.error = None;
-                        ctx.memory_mut(|m| m.request_focus(body_id));
-                    }
-                    if editor::tag_field(
-                        ui,
-                        tags_id,
-                        &mut current.tags,
-                        ui.available_width() - 278.,
-                        colors,
-                        tags,
-                        as_task,
-                    )
-                    .changed()
-                    {
-                        current.error = None;
-                        ctx.request_repaint();
-                    }
+                    let tags_width = (ui.available_width() - 218.).max(120.);
+                    ui.allocate_ui_with_layout(
+                        vec2(tags_width, 38.),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_width(tags_width);
+                            current.chips(ui, body_id, tags_id, slot, tags);
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let valid = !current.draft.body.trim().is_empty()
-                            || (!as_task && !current.draft.files.is_empty());
-                        let action = if !as_task && snippet.is_none() && destination.id().is_some()
+                        let action = if !current.is_task(slot)
+                            && current.snippet().is_none()
+                            && destination.id().is_some()
                         {
                             "Дополнить"
                         } else {
                             "Сохранить"
                         };
+                        let valid = !current.draft.body.trim().is_empty()
+                            || (!current.is_task(slot) && !current.draft.files.is_empty());
                         submit |= ui
-                            .add_enabled_ui(valid, |ui| primary(ui, action))
+                            .add_enabled_ui(valid, |ui| save_button(ui, action, colors))
                             .inner
                             .clicked();
-                        submit |= ui
-                            .add_enabled_ui(valid, |ui| keycap(ui, "Ctrl + Enter"))
-                            .inner
-                            .clicked();
+                        #[cfg(windows)]
+                        if tool(ui, icon::PAPERCLIP, "Прикрепить файлы", colors.muted).clicked()
+                        {
+                            if let Some(files) = rfd::FileDialog::new().pick_files() {
+                                current.attach(
+                                    ctx,
+                                    body_id,
+                                    current.is_task(slot),
+                                    files.into_iter().map(Incoming::File).collect(),
+                                );
+                            }
+                        }
                     });
                 });
             });
@@ -521,8 +525,60 @@ impl Quick {
             self.dismiss(ctx);
             return false;
         }
+        // Commit ambiguous prefixes (#snippets, /c, /js) before choosing
+        // between a new entry and the remembered append target.
+        if submit && current.snippet().is_none() {
+            current.extract_system(ctx, body_id, true);
+        }
+        let after = self.height();
+        if before != after {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, after)));
+            ctx.request_repaint();
+        }
         submit && self.save(db, ctx)
     }
+
+    fn height(&self) -> f32 {
+        let draft = if self.task_slot {
+            &self.task
+        } else {
+            &self.note
+        };
+        if draft.is_task(self.task_slot)
+            || draft.snippet().is_some()
+            || !draft.draft.files.is_empty()
+        {
+            EXPANDED
+        } else {
+            COMPACT
+        }
+    }
+}
+
+fn save_button(ui: &mut Ui, action: &str, c: Palette) -> Response {
+    let (rect, button) = ui.allocate_exact_size(vec2(169., 38.), Sense::click());
+    let fill = if button.hovered() || button.has_focus() {
+        theme::mix(c.fill, c.ink, 12)
+    } else {
+        c.fill
+    };
+    ui.painter().rect_filled(rect, 9, fill);
+    ui.painter().text(
+        rect.left_center() + vec2(13., 0.),
+        Align2::LEFT_CENTER,
+        action,
+        bold_font(14.),
+        c.on_fill,
+    );
+    ui.painter().text(
+        rect.right_center() - vec2(13., 0.),
+        Align2::RIGHT_CENTER,
+        "Ctrl+Enter",
+        FontId::proportional(12.),
+        theme::mix(c.on_fill, fill, 10),
+    );
+    button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), action));
+    button.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 // The checkbox is implicit in the task popup. Reuse explicit checklist parsing
@@ -538,49 +594,131 @@ fn task_markdown(text: &str) -> Cow<'_, str> {
     }
 }
 
+// The first line and the description stay in one edit buffer, including
+// selection, multiline pastes, undo, and the position of the caret.
+pub(super) fn heading(ctx: &Context, job: &mut text::LayoutJob) {
+    let end = job.text.find('\n').unwrap_or(job.text.len());
+    if job.text.starts_with(['#', '-', '*', '>', '`']) || job.text.starts_with("    ") {
+        return;
+    }
+    let mut font = fonts::note(ctx, 22., true);
+    if !ctx.fonts(|f| f.families().contains(&font.family)) {
+        font.family = FontFamily::Proportional;
+    }
+    let mut split = None;
+    for (i, section) in job.sections.iter_mut().enumerate() {
+        if section.byte_range.start >= end {
+            break;
+        }
+        if section.byte_range.end > end {
+            let mut rest = section.clone();
+            rest.byte_range.start = end;
+            section.byte_range.end = end;
+            split = Some((i + 1, rest));
+        }
+        section.format.font_id = font.clone();
+        section.format.line_height = Some(font.size * 1.4);
+    }
+    if let Some((i, rest)) = split {
+        job.sections.insert(i, rest)
+    }
+}
+
 fn task_field(
     ui: &mut Ui,
     id: Id,
     text: &mut String,
     tags: &[(String, usize)],
     height: f32,
+    properties: &mut properties::Properties,
 ) -> Response {
-    suggest::field(
-        ui,
-        id,
-        text,
-        suggest::Source::TaskTitle,
-        tags,
-        |ui, buffer| {
-            let now = chrono::Local::now().naive_local();
-            let font = fonts::note(ui.ctx(), 18., false);
-            let mut layouter = |ui: &Ui, text: &str, width: f32| {
-                let mut spans = Vec::new();
-                if text.len() <= 64 * 1024 {
-                    let input = task_markdown(text);
-                    let prefix = input.len() - text.len();
-                    spans = task_input::spans(&input, None, false, now);
-                    for span in &mut spans {
-                        span.start -= prefix;
-                        span.end -= prefix;
+    let mut title_bottom = 0.;
+    let mut origin = Pos2::ZERO;
+    let mut response = suggest::field(ui, id, text, suggest::Source::Body, tags, |ui, buffer| {
+        let now = chrono::Local::now().naive_local();
+        let font = fonts::note(ui.ctx(), 16., false);
+        let mut layouter = |ui: &Ui, text: &str, width: f32| {
+            let mut spans = Vec::new();
+            if text.len() <= task_input::MAX_LIVE_BYTES {
+                let input = task_markdown(text);
+                let prefix = input.len() - text.len();
+                spans = task_input::spans(&input, None, false, now);
+                for span in &mut spans {
+                    span.start -= prefix;
+                    span.end -= prefix;
+                }
+            }
+            let mut job = task_input::highlight_job(ui, text, width, font.clone(), &spans);
+            heading(ui.ctx(), &mut job);
+            markdown::style_source(ui.ctx(), &mut job, None);
+            if let Some(first) = job.sections.first_mut() {
+                first.leading_space = 32.;
+            }
+            let mut galley = ui.fonts(|f| f.layout_job(job));
+            // Reserve space below the last wrapped row of the title, without
+            // injecting a synthetic character or newline into the document.
+            if let Some(last) = galley.rows.iter().position(|row| row.ends_with_newline) {
+                let g = std::sync::Arc::make_mut(&mut galley);
+                let shift = vec2(0., 48.);
+                for row in &mut g.rows[last + 1..] {
+                    row.rect = row.rect.translate(shift);
+                    row.visuals.mesh.translate(shift);
+                    row.visuals.mesh_bounds = row.visuals.mesh_bounds.translate(shift);
+                    for glyph in &mut row.glyphs {
+                        glyph.pos += shift;
                     }
                 }
-                task_input::highlight(ui, text, width, font.clone(), &spans)
-            };
-            TextEdit::multiline(buffer)
-                .id(id)
-                .frame(false)
-                .font(font.clone())
-                .layouter(&mut layouter)
-                .min_size(vec2(ui.available_width(), height))
-                .desired_width(f32::INFINITY)
-                .hint_text(
-                    RichText::new("Завтра в 10:00 созвон с коллегой #работа")
-                        .color(palette(ui.ctx()).muted),
-                )
-                .show(ui)
-        },
-    )
+                g.rect.max.y += shift.y;
+                g.mesh_bounds.max.y += shift.y;
+            }
+            galley
+        };
+        let out = TextEdit::multiline(buffer)
+            .id(id)
+            .frame(false)
+            .font(font.clone())
+            .lock_focus(true)
+            .layouter(&mut layouter)
+            .desired_rows(1)
+            .min_size(vec2(ui.available_width(), height))
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        let g = &out.galley;
+        title_bottom = g
+            .rows
+            .iter()
+            .find(|r| r.ends_with_newline)
+            .map_or(g.rect.bottom(), |r| r.rect.bottom())
+            .max(30.);
+        origin = out.galley_pos;
+        if buffer.is_empty() {
+            ui.painter().text(
+                origin + vec2(32., 15.),
+                Align2::LEFT_CENTER,
+                "Что нужно сделать?",
+                fonts::note(ui.ctx(), 20., false),
+                palette(ui.ctx()).muted,
+            );
+        }
+        out
+    });
+    let controls = |pos: Pos2, size: Vec2| {
+        UiBuilder::new()
+            .max_rect(Rect::from_min_size(pos, size))
+            .layout(Layout::top_down(Align::Min))
+    };
+    let mut circle = ui.new_child(controls(origin, vec2(24., 30.)));
+    let mut attrs = ui.new_child(controls(
+        origin + vec2(0., title_bottom + 8.),
+        vec2(response.rect.width(), 30.),
+    ));
+    let clicked = properties.circle(&mut circle, text);
+    if properties.show(&mut attrs, text) || clicked {
+        response.mark_changed();
+        ui.ctx().request_repaint();
+    }
+    ui.expand_to_include_rect(attrs.min_rect());
+    response
 }
 
 pub fn quick_window(
@@ -602,7 +740,7 @@ pub fn quick_window(
         .with_visible(false)
         .with_always_on_top()
         .with_drag_and_drop(true)
-        .with_inner_size([620., 262.]);
+        .with_inner_size([WIDTH, quick.height()]);
     ctx.show_viewport_immediate(ViewportId::from_hash_of("quick"), builder, |ctx, _| {
         quick.draw(ctx, db, tags)
     })
@@ -681,7 +819,7 @@ mod tests {
         assert!(db.sources(id).unwrap().is_empty());
         quick.record_paths = true;
         quick.open();
-        picker_click(&ctx, &mut quick, &mut db, "Новая заметка");
+        picker_click(&ctx, &mut quick, &mut db, "Новая запись");
         picker_click(&ctx, &mut quick, &mut db, "Первая");
         assert_eq!(quick.destination.id(), Some(id));
         quick.note.draft.files.push(Incoming::File(path.clone()));
@@ -711,7 +849,7 @@ mod tests {
         assert_eq!(db.article_images(id)?, [(0, first.clone())]);
 
         quick.open();
-        picker_click(&ctx, &mut quick, &mut db, "Новая заметка");
+        picker_click(&ctx, &mut quick, &mut db, "Новая запись");
         picker_click(&ctx, &mut quick, &mut db, "Первая");
         assert_eq!(quick.destination.id(), Some(id));
         quick.note.draft.body = "ДоПосле".into();
@@ -813,7 +951,7 @@ mod tests {
         let text = "я = 42";
         quick.note.draft.body = text.into();
         for (tag, expected) in [
-            ("", fonts::note(&ctx, 18., false)),
+            ("", fonts::note(&ctx, 22., true)),
             ("snippets/text", fonts::note(&ctx, 16., false)),
             ("#snippets/python", fonts::code(&ctx, 14.)),
         ] {
@@ -994,7 +1132,7 @@ mod tests {
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                Shape::Text(label) if label.galley.text() == icon::BRACKETS_CURLY => {
+                Shape::Text(label) if label.galley.text() == icon::PLUS => {
                     Some(label.visual_bounding_rect().center())
                 }
                 _ => None,
@@ -1131,7 +1269,7 @@ rule sample { condition: true }
             ("#snippets/yara", "работа snippets/yara"),
             ("Убрать тег", "работа"),
         ] {
-            click(&mut quick, icon::BRACKETS_CURLY);
+            click(&mut quick, icon::PLUS);
             click(&mut quick, label);
             assert_eq!(quick.note.tags, expected);
             assert_eq!(quick.note.draft.body, code);
@@ -1297,7 +1435,7 @@ rule sample { condition: true }
         let mut quick = Quick::default();
         quick.open();
         quick.note.draft.body = "Добавлено".into();
-        picker_click(&ctx, &mut quick, &mut db, "Новая заметка");
+        picker_click(&ctx, &mut quick, &mut db, "Новая запись");
         quick_frame(
             &ctx,
             &mut quick,
@@ -1348,7 +1486,7 @@ rule sample { condition: true }
             &ctx,
             &mut quick,
             &mut db,
-            &format!("{}   Новая заметка", icon::PLUS),
+            &format!("{}   Новая запись", icon::PLUS),
         );
         assert_eq!(quick.destination.id(), None);
         quick.note.draft.body = "Новая строка".into();
@@ -1357,5 +1495,277 @@ rule sample { condition: true }
         quick_frame(&ctx, &mut quick, &mut db, vec![]);
         assert_eq!(quick.destination.id(), None);
         assert_eq!(db.quick_targets("", None, 10).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn typed_system_tags_switch_the_current_draft_without_changing_its_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(tmp.path()).unwrap();
+        let old = db
+            .insert(&Draft {
+                body: "Протокол".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open_task();
+        quick.task.draft.body = "Отдельный черновик".into();
+        quick.open();
+        picker_click(&ctx, &mut quick, &mut db, "Новая запись");
+        picker_click(&ctx, &mut quick, &mut db, "Протокол");
+        quick.note.tags = "работа".into();
+        for ch in "Проверить импорт завтра в 10:00 #tasks".chars() {
+            quick_frame(&ctx, &mut quick, &mut db, vec![Event::Text(ch.to_string())]);
+        }
+        assert!(quick.note.is_task(false));
+        assert_eq!(quick.note.draft.body, "Проверить импорт завтра в 10:00");
+        assert!(ctx.memory(|m| m.has_focus(quick.fields()[0])));
+        assert_eq!(quick.height(), EXPANDED);
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut db,
+            vec![Event::Paste("\nОписание".into())],
+        );
+        assert!(quick.save(&mut db, &ctx));
+        let found = db.tasks().unwrap().pop().unwrap();
+        assert_ne!(old, found.entry_id);
+        assert_eq!(found.title, "Проверить импорт");
+        assert_eq!(found.time, chrono::NaiveTime::from_hms_opt(10, 0, 0));
+        assert_eq!(db.editor_entry(old).unwrap().body, "Протокол");
+        let entry = db.editor_entry(found.entry_id).unwrap();
+        assert!(entry.body.ends_with("\nОписание"));
+        assert!(!entry.body.contains("#tasks"));
+        assert!(entry.tags.iter().any(|s| s == "работа"));
+        assert_eq!(quick.task.draft.body, "Отдельный черновик");
+    }
+
+    #[test]
+    fn removing_a_task_chip_keeps_an_ordinary_note_even_with_a_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        quick_frame(&ctx, &mut quick, &mut db, vec![]);
+        let text = "Завтра в 10:00 обсудить бюджет #финансы";
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut db,
+            vec![Event::Paste(format!("#tasks {text}"))],
+        );
+        assert!(quick.note.is_task(false));
+        picker_click(&ctx, &mut quick, &mut db, "#tasks");
+        assert!(!quick.note.is_task(false));
+        assert_eq!(quick.height(), COMPACT);
+        assert!(quick.save(&mut db, &ctx));
+        assert!(db.tasks().unwrap().is_empty());
+        assert_eq!(db.search("#финансы", false, 1).unwrap()[0].body, text);
+    }
+
+    #[test]
+    fn quick_snippet_prefixes_do_not_steal_code_or_comment_tags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        for lang in ["python", "json", "cpp", "csharp", "yara"] {
+            quick.open();
+            quick_frame(&ctx, &mut quick, &mut db, vec![]);
+            let token = format!("#snippets/{lang}");
+            for ch in token.chars() {
+                quick_frame(&ctx, &mut quick, &mut db, vec![Event::Text(ch.to_string())]);
+            }
+            assert_eq!(quick.note.snippet().unwrap().language, lang);
+            assert_eq!(quick.note.draft.body, "");
+            quick_frame(&ctx, &mut quick, &mut db, vec![Event::Text(" ".into())]);
+            let code = "    print(42) #tasks #snippets/sql\n";
+            quick_frame(&ctx, &mut quick, &mut db, vec![Event::Paste(code.into())]);
+            assert_eq!(quick.note.draft.body, code);
+            assert_eq!(quick.note.snippet().unwrap().language, lang);
+            assert!(quick.save(&mut db, &ctx));
+            let entry = db.search(&token, false, 1).unwrap().remove(0);
+            assert_eq!(entry.body, code);
+            assert_eq!(entry.syntax.as_deref(), Some(lang));
+        }
+        assert!(db.tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn inline_file_turns_into_a_card_without_leaking_a_token_into_the_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        quick.note.draft.body = "print(42)".into();
+        let id = quick.fields()[0];
+        quick
+            .note
+            .attach(&ctx, id, false, vec![Incoming::Png(vec![1])]);
+        assert!(!quick.note.draft.inline.is_empty());
+        picker_click(&ctx, &mut quick, &mut db, icon::PLUS);
+        picker_click(&ctx, &mut quick, &mut db, "#snippets/python");
+        assert_eq!(quick.note.draft.body, "print(42)");
+        assert_eq!(quick.note.draft.files.len(), 1);
+        assert!(quick.note.draft.inline.is_empty());
+        quick.note.draft.snippet_title = "Проверка".into();
+        picker_click(&ctx, &mut quick, &mut db, "#snippets/python");
+        assert_eq!(quick.note.draft.body, "Проверка\nprint(42)");
+        assert!(save_with_files(&mut quick, &mut db, &ctx));
+        let entry = db.search("Проверка", false, 1).unwrap().remove(0);
+        assert_eq!(entry.files.len(), 1);
+        assert_eq!(entry.body, "Проверка\nprint(42)");
+        assert_eq!(entry.syntax, None);
+    }
+
+    #[test]
+    fn protected_literals_do_not_change_the_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        quick_frame(&ctx, &mut quick, &mut db, vec![]);
+        let text = "Пример `#tasks` и #tasks/личное\n~~~\n#snippets/python\n~~~";
+        quick_frame(&ctx, &mut quick, &mut db, vec![Event::Paste(text.into())]);
+        assert!(!quick.note.is_task(false) && quick.note.snippet().is_none());
+        assert!(quick.save(&mut db, &ctx));
+        assert_eq!(db.search("Пример", false, 1).unwrap()[0].body, text);
+    }
+
+    #[test]
+    fn quick_tag_picker_filters_and_creates_labels_without_stealing_the_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        quick.note.draft.body = "Запись".into();
+        picker_click(&ctx, &mut quick, &mut db, icon::PLUS);
+        quick_frame(&ctx, &mut quick, &mut db, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(quick.fields()[1])));
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut db,
+            vec![Event::Text("#проект/отчёт".into())],
+        );
+        quick_frame(
+            &ctx,
+            &mut quick,
+            &mut db,
+            vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+                repeat: false,
+            }],
+        );
+        assert_eq!(quick.note.tags, "проект/отчёт");
+        assert_eq!(quick.note.draft.body, "Запись");
+        assert!(ctx.memory(|m| m.has_focus(quick.fields()[0])));
+    }
+
+    #[test]
+    fn typing_a_personal_subtag_letter_by_letter_leaves_it_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        quick_frame(&ctx, &mut quick, &mut db, vec![]);
+        let text = "Список #tasks/личное";
+        for ch in text.chars() {
+            quick_frame(&ctx, &mut quick, &mut db, vec![Event::Text(ch.to_string())]);
+        }
+        assert_eq!(quick.note.draft.body, text);
+        assert!(!quick.note.is_task(false));
+        assert!(quick.save(&mut db, &ctx));
+        assert!(db.tasks().unwrap().is_empty());
+        assert_eq!(db.search("#tasks/личное", false, 1).unwrap()[0].body, text);
+    }
+
+    #[test]
+    fn swapping_inline_files_for_cards_restores_original_whitespace() {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let id = Id::new("quick-body");
+        for text in [
+            "  print(42)",
+            "  print(42)\n",
+            "  print(42)\n\n",
+            "  print(42)\n\n\n",
+        ] {
+            let mut quick = QuickDraft::default();
+            quick.draft.body = text.into();
+            Quick::reset_fields(&ctx, [id, Id::new("quick-tags")]);
+            quick.attach(
+                &ctx,
+                id,
+                false,
+                vec![Incoming::Png(vec![0]), Incoming::File("build.log".into())],
+            );
+            assert_eq!(quick.draft.inline.len(), 2);
+            quick.draft.body.push_str("#snippets/python");
+            quick.extract_system(&ctx, id, true);
+            assert_eq!(quick.draft.body, text);
+            assert_eq!(quick.draft.files.len(), 2);
+            assert!(quick.draft.inline.is_empty());
+        }
+    }
+
+    #[test]
+    fn completion_in_the_task_draft_can_switch_to_code_and_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Store::open(tmp.path()).unwrap();
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open_task();
+        let catalog = [("snippets/python".into(), 0), ("tasks".into(), 0)];
+        let mut frame = |quick: &mut Quick, events| {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, EXPANDED))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    quick.draw(ctx, &mut db, &catalog);
+                },
+            );
+        };
+        frame(&mut quick, vec![]);
+        frame(&mut quick, vec![Event::Text("#snippets/py".into())]);
+        frame(
+            &mut quick,
+            vec![Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+                repeat: false,
+            }],
+        );
+        assert_eq!(quick.task.snippet().unwrap().language, "python");
+        assert!(!quick.task.is_task(true));
+        frame(&mut quick, vec![Event::Paste("print(42)".into())]);
+        assert_eq!(quick.task.draft.body, "print(42)");
+        picker_click(&ctx, &mut quick, &mut db, "#snippets/python");
+        assert!(quick.task.snippet().is_none() && !quick.task.is_task(true));
+        assert_eq!(quick.task.draft.body, "print(42)");
+        assert!(quick.save(&mut db, &ctx));
+        assert!(db.tasks().unwrap().is_empty());
     }
 }

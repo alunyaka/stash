@@ -576,6 +576,9 @@ pub(super) fn body_inline(
                     CCursorRange::one(CCursor::new(end.saturating_sub(removed)))
                 }
             });
+            if super::quick::is_body(id) {
+                super::quick::heading(ui.ctx(), &mut job);
+            }
             markdown::style_source(ui.ctx(), &mut job, active);
             if let Some(files) = &mut inline {
                 files.layout(ui, &mut job);

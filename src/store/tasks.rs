@@ -258,7 +258,8 @@ pub fn parse(entry_id: i64, body: &str, manual: &[String]) -> Vec<Task> {
 }
 
 impl TaskDraft {
-    fn line(&self, original: Option<&Task>) -> Result<String> {
+    /// Serialize one checkbox, preserving the original title layout and inline tags.
+    pub fn line(&self, original: Option<&Task>) -> Result<String> {
         ensure!(
             !self.title.contains(['\r', '\n']),
             "Название задачи должно занимать одну строку"

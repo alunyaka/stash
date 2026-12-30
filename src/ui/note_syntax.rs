@@ -35,17 +35,18 @@ pub(super) fn title_field(
     compact: bool,
 ) -> Response {
     let c = palette(ui.ctx());
-    let font = if compact {
-        bold_font(17.)
+    let font = fonts::note(ui.ctx(), if compact { 22. } else { 33. }, true);
+    let hint = if compact {
+        "Название сниппета (необязательно)"
     } else {
-        fonts::note(ui.ctx(), 33., true)
+        "Название сниппета"
     };
     let response = ui.add(
         TextEdit::singleline(title)
             .id(id)
             .frame(false)
             .font(font.clone())
-            .hint_text(RichText::new("Название сниппета").font(font).color(c.muted))
+            .hint_text(RichText::new(hint).font(font).color(c.muted))
             .desired_width(width)
             .vertical_align(Align::Center),
     );
@@ -206,8 +207,7 @@ pub(super) fn editor(
     height: f32,
     tags: &[(String, usize)],
 ) -> Response {
-    let numbered =
-        snippet.language != "text" && (id == Id::new("edit-body") || id == Id::new("draft"));
+    let compact = id != Id::new("edit-body") && id != Id::new("draft");
     let draw = |ui: &mut Ui, body: &mut String| {
         let colors = palette(ui.ctx());
         let editor = TextEdit::multiline(body)
@@ -226,9 +226,7 @@ pub(super) fn editor(
         let font = fonts::code(ui.ctx(), 14.);
         let mut layouter = |ui: &Ui, text: &str, width: f32| {
             let mut job = highlight(ui.ctx(), text, snippet.language, &colors, font.clone());
-            if numbered {
-                leading(&mut job, &font);
-            }
+            leading(&mut job, &font, compact);
             job.wrap.max_width = width;
             ui.fonts(|f| f.layout_job(job))
         };
@@ -237,11 +235,8 @@ pub(super) fn editor(
             .font(font.clone())
             .layouter(&mut layouter)
             .hint_text(RichText::new("Вставьте код без разметки…").color(colors.muted));
-        if !numbered {
-            return editor.show(ui);
-        }
         let mut rect = ui.available_rect_before_wrap();
-        rect.min.x += 50.;
+        rect.min.x += if compact { 42. } else { 50. };
         editor = editor.min_size(vec2(rect.width().max(1.), height));
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
             let output = editor.show(ui);
@@ -259,9 +254,9 @@ pub(super) fn editor(
     }
 }
 
-fn leading(job: &mut text::LayoutJob, font: &FontId) {
+fn leading(job: &mut text::LayoutJob, font: &FontId, compact: bool) {
     for part in &mut job.sections {
-        part.format.line_height = Some(font.size * 1.85);
+        part.format.line_height = Some(font.size * if compact { 1.56 } else { 1.85 });
         part.format.valign = Align::Center;
     }
 }
@@ -400,7 +395,7 @@ pub(super) fn code(ui: &mut Ui, text: &str, syntax: &str, full: bool) {
     let font = fonts::code(ui.ctx(), 14.);
     let mut job = highlight(ui.ctx(), text, syntax, &c, font.clone());
     if full {
-        leading(&mut job, &font);
+        leading(&mut job, &font, false);
     }
     ScrollArea::horizontal()
         .id_salt("whole-note")

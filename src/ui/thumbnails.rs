@@ -174,15 +174,18 @@ impl Previews {
         {
             return None;
         }
+        // A quick-capture photo fills the width of the dialog. Use its own
+        // draft worker and a shorter cache, leaving library previews at 96 px.
+        let quick = ctx.viewport_id() == ViewportId::from_hash_of("quick");
         let jobs = self
             .worker
-            .get_or_init(|| worker(ctx.clone(), 96, 1))
+            .get_or_init(|| worker(ctx.clone(), if quick { 640 } else { 96 }, 1))
             .as_ref()?;
         let slot = Arc::new(Slot::new());
         jobs.try_send((source.clone(), Arc::downgrade(&slot), ctx.viewport_id()))
             .ok()?;
         self.recent.push_front((index, slot));
-        self.recent.truncate(12);
+        self.recent.truncate(if quick { 6 } else { 12 });
         None
     }
 
