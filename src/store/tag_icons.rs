@@ -21,8 +21,7 @@ pub struct CustomIcon {
     pub svg: Vec<u8>,
 }
 
-pub(super) fn init(db: &Connection) -> Result<()> {
-    let tx = db.unchecked_transaction()?;
+pub(super) fn init(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS custom_icons (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -36,7 +35,6 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             CHECK ((builtin IS NULL) <> (custom_id IS NULL))
          );",
     )?;
-    tx.commit()?;
     Ok(())
 }
 

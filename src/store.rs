@@ -246,10 +246,18 @@ impl Store {
         }
         let attachments = std::path::absolute(root)?.join("attachments");
         fs::create_dir_all(&attachments)?;
-        let db = Connection::open(path)?;
-        db.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS entries (
+        let mut db = Connection::open(path)?;
+        Self::create_schema(&mut db)?;
+        Ok(Self { db, attachments })
+    }
+
+    // Each independent library (including every test fixture) needs just one
+    // durable commit. SQLite ignores changes to foreign_keys inside a transaction.
+    fn create_schema(db: &mut Connection) -> Result<()> {
+        db.pragma_update(None, "foreign_keys", true)?;
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at INTEGER NOT NULL DEFAULT (unixepoch()),
                 starred INTEGER NOT NULL,
@@ -269,22 +277,23 @@ impl Store {
              );
              CREATE TABLE IF NOT EXISTS pending_removal (folder TEXT PRIMARY KEY NOT NULL);",
         )?;
-        links::init(&db)?;
-        versions::init(&db)?;
-        global_search::init(&db)?;
-        register_sections(&db)?;
-        page::init(&db)?;
-        shelves::init(&db)?;
-        templates::init(&db)?;
-        origins::init(&db)?;
-        article_images::init(&db)?;
-        recognition::init(&db)?;
-        gallery::init(&db)?;
-        file_library::init(&db)?;
-        tag_icons::init(&db)?;
-        pins::init(&db)?;
-        db.pragma_update(None, "user_version", 1)?;
-        Ok(Self { db, attachments })
+        links::init(&tx)?;
+        versions::init(&tx)?;
+        global_search::init(&tx)?;
+        register_sections(&tx)?;
+        page::init(&tx)?;
+        shelves::init(&tx)?;
+        templates::init(&tx)?;
+        origins::init(&tx)?;
+        article_images::init(&tx)?;
+        recognition::init(&tx)?;
+        gallery::init(&tx)?;
+        file_library::init(&tx)?;
+        tag_icons::init(&tx)?;
+        pins::init(&tx)?;
+        tx.pragma_update(None, "user_version", 1)?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn open_existing(root: &Path) -> Result<Self> {
@@ -320,7 +329,9 @@ impl Store {
         recognition::init(&db)?;
         gallery::init(&db)?;
         file_library::init(&db)?;
-        tag_icons::init(&db)?;
+        let tx = db.transaction()?;
+        tag_icons::init(&tx)?;
+        tx.commit()?;
         pins::init(&db)?;
         note_syntax::migrate(&mut db)?;
         let store = Self { db, attachments };
@@ -882,6 +893,30 @@ fn index_file(path: &Path, budget: &mut usize, text: &mut String) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creating_schema_is_atomic_and_keeps_foreign_keys_enabled() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        // Force a conflict in the last group of indexes, after the FTS tables
+        // and the initial settings rows have already been created.
+        db.execute_batch("CREATE TABLE pins_by_scope(dummy INTEGER)")?;
+        assert!(Store::create_schema(&mut db).is_err());
+        assert!(db.is_autocommit());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r
+                .get::<_, i64>(0))?,
+            1
+        );
+        db.execute_batch("DROP TABLE pins_by_scope")?;
+        Store::create_schema(&mut db)?;
+        assert!(db.is_autocommit());
+        assert!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))?);
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        Ok(())
+    }
 
     #[test]
     fn untagged_counts_notes_once_and_filters_before_limit() -> Result<()> {
