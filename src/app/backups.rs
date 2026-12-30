@@ -169,6 +169,11 @@ impl App {
         let writing = !matches!(operation, Operation::Inspect | Operation::Verify(_));
         let restoring = matches!(operation, Operation::Restore { .. });
         let automatic = matches!(operation, Operation::Automatic(_));
+        #[cfg(windows)]
+        if restoring && self.clip.is_some() {
+            self.backups.error = Some("Дождитесь сохранения статьи.".into());
+            return;
+        }
         if restoring && self.any_draft() {
             self.backups.error = Some("Сохраните или отмените незавершённые правки и быстрые записи перед восстановлением.".into());
             return;

@@ -6,6 +6,8 @@ mod article;
 mod capture;
 #[cfg(any(windows, test))]
 mod clipboard_source;
+#[cfg(any(windows, test))]
+mod clipper;
 #[cfg(windows)]
 mod desktop;
 #[cfg(any(windows, test))]
@@ -43,6 +45,8 @@ fn run() -> anyhow::Result<()> {
         }
     };
     let db = store::Store::open_profile(&location)?;
+    #[cfg(windows)]
+    clipper::setup::refresh(&location);
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(ui::logo())
@@ -68,6 +72,12 @@ fn run() -> anyhow::Result<()> {
 }
 
 fn main() {
+    // Chrome and Edge start the same EXE with a framed request on stdin.
+    // Handle that invocation before the single-instance check or any UI.
+    #[cfg(windows)]
+    if clipper::serve_if_requested() {
+        return;
+    }
     if let Err(err) = run() {
         #[cfg(windows)]
         rfd::MessageDialog::new()

@@ -77,6 +77,10 @@ impl ImportJob {
     }
 
     pub fn poll(&self, db: &mut Store, original: Option<&Entry>) -> Option<anyhow::Result<i64>> {
+        Some(self.staged()?.and_then(|ready| ready.commit(db, original)))
+    }
+
+    fn staged(&self) -> Option<anyhow::Result<ReadyImport>> {
         let ready = match self.result.try_recv() {
             Ok(ready) => ready,
             Err(TryRecvError::Empty) => return None,
@@ -85,7 +89,7 @@ impl ImportJob {
         Some(if self.cancel.load(Ordering::Relaxed) {
             Err(anyhow::anyhow!("Сохранение отменено"))
         } else {
-            ready.and_then(|ready| ready.commit(db, original))
+            ready
         })
     }
 
@@ -123,6 +127,54 @@ pub(super) enum Source {
 impl App {
     pub(super) fn importing(&self) -> bool {
         self.import.is_some() || self.quick.importing()
+    }
+
+    #[cfg(windows)]
+    pub(super) fn import_clip(&mut self, ctx: &Context, request: crate::clipper::bridge::Request) {
+        use crate::clipper::{self, Outcome};
+        // A request can wait in the tray queue during a move or another save.
+        // Recheck the connection and the active profile before staging it.
+        if !clipper::setup::enabled(&self.location) {
+            request.reply.finish(Outcome::Disabled);
+            return;
+        }
+        let plan = clipper::plan(&self.db.lock().unwrap(), request.article, self.source_prefs);
+        match plan.and_then(|plan| ImportJob::launch(ctx, SaveTo::New, plan).map_err(|(_, e)| e)) {
+            Ok(job) => self.clip = Some((job, request.reply, self.source_prefs)),
+            Err(_) => request.reply.finish(Outcome::Failed),
+        }
+    }
+
+    // This job only adds a new entry. Staging must not take over the editor
+    // with a progress panel, drop keyboard focus, or consume Escape.
+    #[cfg(windows)]
+    pub(super) fn poll_clip(&mut self) {
+        use crate::clipper::{self, Outcome};
+        if let Some((job, _, _)) = &self.clip {
+            let Some(staged) = job.staged() else { return };
+            let (_, mut reply, prefs) = self.clip.take().unwrap();
+            if !clipper::setup::enabled(&self.location) {
+                reply.finish(Outcome::Disabled);
+            } else if prefs != self.source_prefs {
+                reply.finish(Outcome::Failed);
+            } else if reply.committing() {
+                let result =
+                    staged.and_then(|ready| ready.commit(&mut self.db.lock().unwrap(), None));
+                if result.is_ok() {
+                    reply.finish(Outcome::Saved);
+                    self.clip_dirty = true;
+                } else {
+                    reply.finish(Outcome::Failed);
+                }
+            }
+        }
+        // reload_catalog resets transient dialogs. Let the user finish an
+        // open form before invalidating those snapshots.
+        if self.clip_dirty && !self.modal_open() && !self.edit_tags {
+            self.clip_dirty = false;
+            self.changed();
+            self.say("Статья сохранена в заметках");
+        }
     }
 
     pub(crate) fn import_article(&mut self, ctx: &Context, article: crate::article::Article) {

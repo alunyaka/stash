@@ -16,6 +16,8 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, c: Palette) {
             ui.separator();
             ui.add_space(5.);
             saved_sources(ui, app, c);
+            #[cfg(windows)]
+            clipper(ui, app, c);
         });
 }
 
@@ -33,7 +35,10 @@ fn options(ui: &mut Ui, app: &mut App, c: Palette) {
     let prefs = &mut app.settings.source_prefs;
     ui.checkbox(&mut prefs.window, "Приложение и заголовок окна");
     ui.checkbox(&mut prefs.url, "Адрес страницы");
-    ui.label(small("Только если браузер передал адрес при копировании. Stash отбросит параметры запроса и фрагмент после #.").color(c.muted));
+    ui.label(
+        small("Если браузер передал адрес, Stash отбросит параметры запроса и фрагмент после #.")
+            .color(c.muted),
+    );
     ui.add_space(8.);
     ui.checkbox(&mut prefs.files, "Исходные пути импортированных файлов");
     ui.label(
@@ -42,6 +47,57 @@ fn options(ui: &mut Ui, app: &mut App, c: Palette) {
         )
         .color(c.muted),
     );
+}
+
+#[cfg(windows)]
+fn clipper(ui: &mut Ui, app: &mut App, c: Palette) {
+    use crate::clipper::setup::{self, Status};
+
+    let status = *app
+        .settings
+        .clipper
+        .get_or_insert_with(|| setup::status(&app.location));
+    ui.add_space(10.);
+    ui.separator();
+    ui.add_space(5.);
+    ui.label(bold("Статьи из Chrome и Edge", 15.).color(c.ink));
+    ui.label(small("Нажатие значка расширения сразу сохранит статью. Для адреса страницы, браузера и заголовка действуют применённые настройки выше.").color(c.muted));
+    ui.add_space(4.);
+    if status == Status::OtherProfile {
+        ui.label(
+            small("Сейчас подключён другой профиль. При подключении его заменит текущий.")
+                .color(c.red),
+        );
+    }
+    let mut result = None;
+    ui.horizontal_wrapped(|ui| {
+        if status == Status::Connected {
+            ui.label(small("Stash Clipper подключён").color(c.accent));
+        } else {
+            let label = if status == Status::Incomplete {
+                "Восстановить подключение Stash Clipper"
+            } else {
+                "Подключить Stash Clipper"
+            };
+            if button(ui, label).clicked() {
+                result = Some(setup::connect(&app.location));
+            }
+        }
+        if matches!(status, Status::Connected | Status::Incomplete)
+            && compact_button(ui, "Отключить Stash Clipper").clicked()
+        {
+            result = Some(setup::disconnect(&app.location));
+        }
+    });
+    ui.label(
+        small("Подключение и отключение действуют сразу для текущего пользователя Windows.")
+            .color(c.muted),
+    );
+    if let Some(result) = result {
+        app.settings.clipper = None;
+        app.settings.error = result.err().map(|e| format!("Stash Clipper. {e:#}"));
+        ui.ctx().request_repaint();
+    }
 }
 
 fn saved_sources(ui: &mut Ui, app: &mut App, c: Palette) {
@@ -85,7 +141,10 @@ pub(super) fn actions(ui: &mut Ui, app: &mut App) -> bool {
             let apply = primary(ui, "Применить").clicked();
             let cancel = button(ui, "Отмена").clicked();
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                if compact_button(ui, "Отключить всё").clicked() {
+                if compact_button(ui, "Снять флажки")
+                    .on_hover_text("Снять все флажки сохранения источников")
+                    .clicked()
+                {
                     app.settings.source_prefs = Default::default();
                 }
             });

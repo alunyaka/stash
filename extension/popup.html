@@ -14,7 +14,10 @@
     <bdi id="host"></bdi>
   </header>
   <main>
-    <p id="status" role="status">Готовим статью…</p>
+    <div role="status">
+      <p id="status" data-state="sending">Сохраняем статью в Stash…</p>
+      <p id="detail" hidden></p>
+    </div>
     <section id="article" hidden>
       <h1 id="title" dir="auto"></h1>
       <p id="excerpt" dir="auto"></p>
@@ -23,12 +26,11 @@
         <span id="images"></span>
       </div>
       <p id="warning" hidden></p>
-      <a id="save">Сохранить статью</a>
-      <p id="guide" aria-live="polite">Перетащите скачанный файл <b>.stashpage</b> в Stash.</p>
     </section>
   </main>
-  <footer>
-    В файл попадут текст, иллюстрации и адрес страницы. В ссылках внутри статьи могут остаться личные данные и ключи доступа.
+  <footer id="fallback" hidden>
+    <a id="save">Скачать файл .stashpage</a>
+    <p>Для ручного импорта перетащите файл в Stash. В загрузках останется копия статьи с адресом страницы, ссылками и названием браузера.</p>
   </footer>
 </body>
 </html>

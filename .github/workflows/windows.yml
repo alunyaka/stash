@@ -59,12 +59,20 @@ jobs:
           node --check extension/article.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check extension/popup.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check extension/worker.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/clipper-test.cjs
 
       - name: Run Windows tests
         run: cargo +stable test --release --locked
 
       - name: Build Stash
         run: cargo +stable build --release --locked --bin stash
+
+      - name: Test one-click article saving with the Windows executable
+        shell: pwsh
+        run: python scripts/clipper-windows.py "target/$env:CARGO_BUILD_TARGET/release/stash.exe"
 
       - name: Package portable ZIP for release
         id: archive
@@ -119,8 +127,8 @@ jobs:
           unzip -p "$name.zip" README.md > "$RUNNER_TEMP/README.md"
           test -s "$RUNNER_TEMP/README.md"
           unzip -t Stash-Clipper.zip
-          unzip -p Stash-Clipper.zip manifest.json | jq -e '.manifest_version == 3 and (.permissions | sort) == ["activeTab","scripting"]'
-          for part in popup.html popup.js popup.css article.js icon16.png icon32.png icon48.png icon128.png; do
+          unzip -p Stash-Clipper.zip manifest.json | jq -e '.manifest_version == 3 and (.permissions | sort) == ["activeTab","nativeMessaging","scripting"] and .background.service_worker == "worker.js"'
+          for part in popup.html popup.js popup.css article.js worker.js icon16.png icon32.png icon48.png icon128.png; do
             unzip -p Stash-Clipper.zip "$part" > "$RUNNER_TEMP/$part"
             test -s "$RUNNER_TEMP/$part"
           done
@@ -149,5 +157,5 @@ jobs:
           fi
           gh release create "$tag" "$name.zip" "$name.exe" Stash-Clipper.zip SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" "${args[@]}" --title "Stash $VERSION" \
-            --notes "Windows x64. Скачайте **$name.zip**, распакуйте и запустите \`stash.exe\`. Инструкция внутри архива. Также можно скачать отдельный EXE. Сборка без цифровой подписи. Для сохранения статей из Chrome и Edge доступно отдельное расширение **Stash-Clipper.zip**." \
+            --notes "Windows x64. Скачайте **$name.zip**, распакуйте и запустите \`stash.exe\`. Инструкция внутри архива. Также можно скачать отдельный EXE. Сборка без цифровой подписи. Для сохранения статей в один клик установите **Stash-Clipper.zip** и в Stash выберите **Настройки → Источники → Подключить Stash Clipper**." \
             --generate-notes

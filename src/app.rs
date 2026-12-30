@@ -97,7 +97,7 @@ pub struct App {
     pub(crate) fragment: Option<ui::fragments::Dialog>,
     pub(crate) tabs: ui::tabs::Tabs,
     pub(crate) db: Arc<Mutex<Store>>,
-    location: Location,
+    pub(crate) location: Location,
     pub(crate) backups: backups::Backups,
     #[cfg(windows)]
     pub(crate) updates: crate::update::Updates,
@@ -154,6 +154,14 @@ pub struct App {
     pub notice: Option<(String, Instant)>,
     pub errors: Vec<String>,
     import: Option<(imports::Source, imports::ImportJob)>,
+    #[cfg(windows)]
+    clip: Option<(
+        imports::ImportJob,
+        crate::clipper::bridge::Reply,
+        SourcePrefs,
+    )>,
+    #[cfg(windows)]
+    clip_dirty: bool,
     pub quick: ui::Quick,
     pub quick_minutes: u32,
     pub(crate) source_prefs: SourcePrefs,
@@ -278,6 +286,10 @@ impl App {
             notice: None,
             errors: vec![],
             import: None,
+            #[cfg(windows)]
+            clip: None,
+            #[cfg(windows)]
+            clip_dirty: false,
             quick,
             quick_minutes,
             source_prefs,
@@ -920,7 +932,8 @@ impl App {
 
     #[cfg(windows)]
     pub(crate) fn update_blocked(&self) -> bool {
-        self.backups.running()
+        self.clip.is_some()
+            || self.backups.running()
             || self.any_draft()
             || self.moving()
             || self.applying_keys
@@ -1706,6 +1719,10 @@ impl App {
     #[cfg(windows)]
     fn shell_events(&mut self, ctx: &Context) {
         use crate::shell::Action;
+        self.poll_clip();
+        if self.clip.is_some() {
+            return;
+        }
         while let Some(action) = self.shell.as_ref().and_then(|s| s.rx.try_recv().ok()) {
             match action {
                 Action::Compose => {
@@ -1780,6 +1797,12 @@ impl App {
                             })
                     });
                     self.capture_result(result);
+                }
+                Action::Clip(request) => {
+                    self.import_clip(ctx, *request);
+                    if self.clip.is_some() {
+                        return;
+                    }
                 }
                 Action::Registered(active) => self.registered(active),
                 Action::Rebound(result) => self.finish_rebind(result),
@@ -1985,6 +2008,11 @@ impl App {
     }
 
     pub fn start_move(&mut self) {
+        #[cfg(windows)]
+        if self.clip.is_some() {
+            self.settings.error = Some("Дождитесь сохранения статьи.".into());
+            return;
+        }
         if self.moving() || self.editing() {
             return;
         }

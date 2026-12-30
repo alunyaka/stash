@@ -57,7 +57,7 @@ fn settings_apply_privacy_choices_only_after_confirmation() {
     assert_eq!(s.app.location.source_prefs(), prefs);
     assert!(s.app.quick.record_paths);
     sources_tab(&mut s);
-    click_label(&mut s, "Отключить всё");
+    click_label(&mut s, "Снять флажки");
     click_label(&mut s, "Применить");
     assert_eq!(s.app.source_prefs, SourcePrefs::default());
     assert!(!s.app.quick.record_paths);

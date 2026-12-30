@@ -16,7 +16,7 @@ use std::{
 use url::Url;
 
 const MIB: usize = 1024 * 1024;
-const MAX_PACKAGE: usize = 40 * MIB;
+pub(crate) const MAX_PACKAGE: usize = 40 * MIB;
 const MAX_IMAGES: usize = 32;
 const MAX_IMAGE: usize = 8 * MIB;
 const MAX_TOTAL: usize = 24 * MIB;
@@ -157,7 +157,7 @@ fn png(encoded: &str, left: &mut usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode(bytes: &[u8], cancel: &AtomicBool) -> Result<Article> {
+pub(crate) fn decode(bytes: &[u8], cancel: &AtomicBool) -> Result<Article> {
     let package: Package<'_> =
         serde_json::from_slice(bytes).context("Не удалось прочитать файл Stash Clipper")?;
     ensure!(

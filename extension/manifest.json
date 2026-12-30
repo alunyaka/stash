@@ -1,9 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Stash Clipper",
-  "description": "Сохраните текст, ссылки и иллюстрации открытой статьи в файл .stashpage для импорта в Stash.",
-  "version": "1.0.0",
-  "permissions": ["activeTab", "scripting"],
+  "description": "Сохраняйте статьи с текстом, ссылками и иллюстрациями прямо в Stash одним нажатием.",
+  "version": "1.1.0",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging"
+  ],
   "icons": {
     "16": "icon16.png",
     "32": "icon32.png",
@@ -13,9 +17,16 @@
   "action": {
     "default_popup": "popup.html",
     "default_title": "Сохранить статью в Stash",
-    "default_icon": { "16": "icon16.png", "32": "icon32.png" }
+    "default_icon": {
+      "16": "icon16.png",
+      "32": "icon32.png"
+    }
   },
   "content_security_policy": {
     "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; object-src 'none'"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAi0Bmk+oTHuLSfiiF4BtZ2pydVFTpnlK1ES1C0AQ6z3QtiDuvZZ1MpgBwgGWXkq6yS7a9KP2zGiYZckiry4rBXoONjQvLIIttLE31PZZ79QItSpS8y8p/3TZ7lTvSGlswpp8TOIBUS8InfXrQkb8Z7QpK1CqtXKGpb6lSWApQhvLknckWS4tKcsiivO5PQHAEj9fdizxlx+kumMS/K2SawUgCijwTxHdR69R/gPxcjBKshUVDtL21toNtr3hLuEOUFLeZZm2sCTSkqGPcnF76s8xpIGPV68J1UGFPzR2VPANxOpRt7Hy5lCCvFAXDeNS72J6A6wngSaAmTpGA6yNEiwIDAQAB",
+  "background": {
+    "service_worker": "worker.js"
   }
 }

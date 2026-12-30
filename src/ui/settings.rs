@@ -29,6 +29,8 @@ pub struct Settings {
     pub keys: Bindings,
     pub quick_minutes: u32,
     pub source_prefs: stash::location::SourcePrefs,
+    #[cfg(windows)]
+    pub(crate) clipper: Option<crate::clipper::setup::Status>,
     pub clear_sources: bool,
     pub cleared_sources: bool,
     pub themes: appearance::Browser,

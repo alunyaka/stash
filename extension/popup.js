@@ -19,51 +19,44 @@ function quantity(count, singular, few, many) {
   return count.toLocaleString("ru-RU") + " " + form;
 }
 
+function render({ ok, title, detail, preview, article }) {
+  element("status").dataset.state = ok ? "saved" : "error";
+  show("status", title);
+  if (detail) show("detail", detail);
+  if (preview) {
+    show("host", preview.host);
+    show("title", preview.title);
+    show("excerpt", preview.excerpt);
+    show("words", quantity(preview.words, "слово", "слова", "слов"));
+    show("images", quantity(preview.images, "иллюстрация", "иллюстрации", "иллюстраций"));
+    if (preview.skipped) {
+      show("warning", "Пропущено изображений — " + preview.skipped +
+        ". Сайт мог ограничить доступ или картинки ещё не загрузились.");
+    }
+    element("article").hidden = false;
+  }
+  if (!ok && article) {
+    const save = element("save");
+    save.download = fileName(article.title);
+    // The browser creates a file only on a deliberate click. This URL dies
+    // with the popup. No download permission or browser download API needed.
+    save.href = URL.createObjectURL(new Blob([JSON.stringify(article)], {
+      type: "application/octet-stream"
+    }));
+    element("fallback").hidden = false;
+  }
+}
+
 async function prepare() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id || !/^https?:\/\//i.test(tab.url || "")) {
-    show("status", "Откройте статью на сайте в обычной вкладке и снова нажмите значок Stash.");
+    render({ title: "Статья недоступна", detail: "Откройте сайт в обычной вкладке и нажмите значок Stash." });
     return;
   }
-  // The isolated script runs once, in the main frame of the chosen tab.
-  const [frame] = await chrome.scripting.executeScript({
-    target: { tabId: tab.id },
-    files: ["article.js"]
-  });
-  const result = frame?.result;
-  if (!result) throw new Error("Missing article");
-  if (result.error) {
-    show("status", result.error);
-    return;
-  }
-  const { article, words, excerpt, skipped } = result;
-  const edge = navigator.userAgentData?.brands.some(({ brand }) => brand === "Microsoft Edge")
-    || navigator.userAgent.includes("Edg/");
-  article.app = edge ? "Microsoft Edge" : "Google Chrome";
-  show("host", new URL(article.url).host);
-  show("title", article.title);
-  show("excerpt", excerpt);
-  show("words", quantity(words, "слово", "слова", "слов"));
-  show("images", quantity(article.images.length, "иллюстрация", "иллюстрации", "иллюстраций"));
-  if (skipped) {
-    show("warning", "Пропущено изображений — " + skipped +
-      ". Сайт мог ограничить доступ. Попробуйте прокрутить статью до конца и открыть Stash Clipper заново.");
-  }
-  // The Blob belongs to this popup and is released when the popup closes.
-  // A normal download link needs neither a downloads permission nor a worker.
-  const save = element("save");
-  save.download = fileName(article.title);
-  save.href = URL.createObjectURL(new Blob([JSON.stringify(article)], {
-    type: "application/octet-stream"
-  }));
-  save.addEventListener("click", () => {
-    save.textContent = "Скачать ещё раз";
-    show("guide", "После скачивания перетащите файл .stashpage из папки загрузок в Stash.");
-  });
-  element("status").hidden = true;
-  element("article").hidden = false;
+  const response = await chrome.runtime.sendMessage({ action: "save", tabId: tab.id });
+  render(response);
 }
 
 prepare().catch(() => {
-  show("status", "Не удалось прочитать страницу. Проверьте доступ расширения к вкладке и попробуйте снова после загрузки сайта.");
+  render({ title: "Нет подтверждения от Stash", detail: "Проверьте заметки перед повторной попыткой. Если ошибка повторяется, обновите расширение." });
 });

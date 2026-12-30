@@ -29,6 +29,7 @@ pub enum Action {
         data: Result<(crate::store::Draft, crate::store::CaptureSource), String>,
         paths: bool,
     },
+    Clip(Box<crate::clipper::bridge::Request>),
     Quit,
     Warning(String),
     Registered(Bindings),
@@ -59,7 +60,8 @@ const MENU: u32 = WM_APP + 2;
 const RESTART: u32 = WM_APP + 3;
 const BALLOON: u32 = WM_APP + 4;
 const SCHEDULE: u32 = WM_APP + 5;
-const CLASS: *const u16 = w!("Stash.Tray");
+pub(crate) const CLIP: u32 = WM_APP + 7;
+pub(crate) const CLASS: *const u16 = w!("Stash.Tray");
 
 // Opening the EXE again should bring back a hidden tray window.
 pub fn show_running_instance() -> bool {
@@ -109,7 +111,7 @@ pub fn start(
                     return;
                 }
             };
-            let send = |action| {
+            let send = move |action| {
                 let quit = matches!(action, Action::Quit);
                 if tx.send(action).is_ok() {
                     wake_main(&ctx, main_hwnd, quit);
@@ -315,7 +317,7 @@ fn run(
     hwnd: HWND,
     icon: egui::IconData,
     balloons: mpsc::Receiver<String>,
-    send: impl Fn(Action),
+    send: impl Fn(Action) + Clone + Send + 'static,
     location: Location,
     saved: Bindings,
     pending: Arc<Mutex<Option<Bindings>>>,
@@ -358,6 +360,9 @@ fn run(
     let mut msg: MSG = unsafe { zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
         match msg.message {
+            CLIP if msg.hwnd == hwnd => {
+                crate::clipper::bridge::receive(msg.wParam, msg.lParam, send.clone());
+            }
             REBIND if msg.hwnd == hwnd => {
                 let request = pending.lock().unwrap().take();
                 if let Some(next) = request {
