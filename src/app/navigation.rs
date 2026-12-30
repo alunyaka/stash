@@ -15,13 +15,20 @@ impl App {
         }
         let path = query.trim_start_matches('#');
         if stash::snippets::is_snippet(path)
+            || crate::store::tasks::builtin(path)
             || ctx.input(|i| i.modifiers.command || i.modifiers.ctrl)
         {
             self.toggle_tag(query);
-        } else if self.page == Page::Tag && self.query.to_lowercase() == query.to_lowercase() {
-            self.select_filter(Filter::Notes);
-        } else {
+        } else if ctx.input(|i| i.modifiers.alt) {
             self.show_tag(query, true);
+        } else {
+            let clear = matches!(self.page, Page::List | Page::Detail)
+                && self.filter == Filter::All
+                && self.query.to_lowercase() == query.to_lowercase();
+            self.filter = Filter::All;
+            self.query = if clear { String::new() } else { query };
+            self.include_nested = true;
+            self.filter_changed();
         }
     }
 
@@ -79,6 +86,9 @@ impl App {
         if matches!(self.page, Page::List | Page::Detail) {
             let row = self.rows.get(self.selected)?;
             let id = row.id;
+            if let Some(task) = self.primary_task(row) {
+                return Some(Target::Task(id, task.marker));
+            }
             let primary = if row.syntax.is_some() {
                 Target::Snippet(id)
             } else {
@@ -94,6 +104,8 @@ impl App {
                 (0, [task]) => Some(Target::Task(id, task.marker)),
                 _ => None,
             }
+        } else if self.page == Page::Tasks {
+            self.tasks.current_target()
         } else if self.page == Page::Files {
             self.file_browser.current_file()
         } else {
@@ -131,20 +143,28 @@ impl App {
         self.end_selection();
         match target {
             Target::Note(id) | Target::Snippet(id) => {
-                self.select_filter(if matches!(target, Target::Snippet(_)) {
-                    Filter::Snippets
-                } else {
-                    Filter::Notes
-                });
-                if self.select_by_id(id) {
-                    self.navigate(Page::Detail);
-                } else {
-                    self.say("Запись больше недоступна");
-                }
+                self.go_to_entry(id);
             }
             Target::Task(id, marker) => {
-                self.navigate(Page::Tasks);
-                self.tasks.show_target(id, marker);
+                // A standalone task has its own row. A checklist item
+                // needs a marker as well as the parent entry's ID.
+                if self
+                    .tasks
+                    .first_for_entry(id)
+                    .is_some_and(|task| task.marker == marker)
+                    && self.links.get(Target::Note(id)).is_none()
+                    && self.select_feed_entry(id)
+                    && self
+                        .rows
+                        .get(self.selected)
+                        .and_then(|e| self.primary_task(e))
+                        .is_some()
+                {
+                    self.navigate(Page::Detail);
+                } else {
+                    self.navigate(Page::Tasks);
+                    self.tasks.show_target(id, marker);
+                }
             }
             Target::File(id, index) => {
                 self.navigate(Page::Files);
@@ -154,6 +174,29 @@ impl App {
         self.focus = false;
         self.destination = Some(target);
         self.visit(target);
+    }
+
+    fn go_to_entry(&mut self, id: i64) {
+        if self.select_feed_entry(id) {
+            self.navigate(Page::Detail);
+        } else {
+            self.say("Запись больше недоступна");
+        }
+    }
+
+    pub(crate) fn select_feed_entry(&mut self, id: i64) -> bool {
+        // A tag, search or a page of older entries can stay in place if it
+        // already contains the destination, regardless of the entry type.
+        if matches!(self.page, Page::List | Page::Detail | Page::Tasks)
+            && !self.filter.hidden()
+            && self.rows.iter().any(|row| row.id == id)
+        {
+            return self.select_by_id(id);
+        }
+        if self.page != Page::Tasks || self.filter != Filter::All || !self.query.is_empty() {
+            self.select_filter(Filter::All);
+        }
+        self.select_by_id(id)
     }
 
     pub(crate) fn visit(&mut self, target: Target) {

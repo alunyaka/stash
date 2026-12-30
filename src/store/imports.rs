@@ -399,10 +399,25 @@ impl Plan {
         } else {
             None
         };
+        // Explicit editor and quick-entry tags also work before the first
+        // save. Preserve imported articles, raw captures, and merge sources.
+        let body = if self.capture.is_some()
+            || !self.sources.is_empty()
+            || matches!(self.destination, SaveTo::Append(_))
+            || original.is_some_and(|old| {
+                old.tags.iter().any(|s| tasks::builtin(s))
+                    && !tasks::primary(&old.body, &old.tags)
+                    && old.manual_tags() == draft.tags
+            }) {
+            // A pre-existing user #tasks label is not a conversion request.
+            std::borrow::Cow::Borrowed(draft.body.as_str())
+        } else {
+            tasks::prepared(&draft.body, &draft.tags)
+        };
         let prepared = if matches!(self.destination, SaveTo::Append(_)) {
             None
         } else {
-            let tags = TagIndex::new(&draft.body, &draft.tags);
+            let tags = TagIndex::new(&body, &draft.tags);
             let title = if tags.syntax.is_some() {
                 draft.snippet_title.trim()
             } else {
@@ -443,26 +458,26 @@ impl Plan {
                         versions::remember(
                             &tx,
                             id,
-                            &draft.body,
+                            &body,
                             Some(title),
                             &tags.labels,
                             tags.manual_count,
                         )?;
                     }
-                    links::move_tasks(&tx, id, &draft.body, tags.syntax.is_some())?;
+                    links::move_tasks(&tx, id, &body, &tags)?;
                     tx.execute(
                         "UPDATE entries SET starred=?,folder=?,manual_tag_count=?,syntax=? WHERE id=?",
                         params![draft.starred, folder, tags.manual_count, tags.syntax, id],
                     )?;
                     if tags.syntax.is_none() {
-                        reminders::transfer_claim(&tx, id, &draft.body)?;
+                        reminders::transfer_claim(&tx, id, &body)?;
                     }
                     let n = tx.execute(
                         "UPDATE content SET body=?,tags=?,tag_keys=?,snippet_title=?,
                          file_text=CASE WHEN NOT ?5 THEN ?6 WHEN ?6='' THEN file_text
                                         ELSE file_text||char(10)||?6 END WHERE rowid=?7",
                         params![
-                            draft.body,
+                            body.as_ref(),
                             tags.labels,
                             tags.keys,
                             title,
@@ -505,7 +520,7 @@ impl Plan {
                     let id = tx.last_insert_rowid();
                     tx.execute(
                         "INSERT INTO content(rowid,body,tags,file_text,tag_keys,snippet_title) VALUES (?,?,?,?,?,?)",
-                        params![id, draft.body, tags.labels, staged.text, tags.keys, title],
+                        params![id, body.as_ref(), tags.labels, staged.text, tags.keys, title],
                     )?;
                     id
                 }

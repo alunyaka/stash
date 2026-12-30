@@ -190,13 +190,13 @@ impl Catalog {
     fn plan(&self, index: usize, change: Change, mut to: String) -> Result<TagMove> {
         let (from, count) = &self.tags[index];
         ensure!(
-            !crate::snippets::builtin(from),
+            !crate::tags::builtin(from),
             "Встроенный тег нельзя изменять"
         );
         ensure!(
             crate::snippets::is_snippet(from) == crate::snippets::is_snippet(&to)
-                && (change == Change::Delete || !crate::snippets::builtin(&to)),
-            "Для смены языка назначьте записи тег #snippets с нужным языком"
+                && (change == Change::Delete || !crate::tags::builtin(&to)),
+            "Для смены типа назначьте записи тег #tasks или #snippets"
         );
         ensure!(
             !from.split('/').any(str::is_empty)
@@ -235,7 +235,7 @@ impl Catalog {
                     ensure!(!child.is_empty(), "В пути тега есть пустой уровень");
                     let target = join(&to, child);
                     ensure!(
-                        !crate::snippets::builtin(&target),
+                        !crate::tags::builtin(&target),
                         "Тег #{target} зарезервирован"
                     );
                     ensure!(

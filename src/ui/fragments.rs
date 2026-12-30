@@ -70,6 +70,8 @@ pub(super) fn begin(app: &App, ctx: &Context) {
                 let row = &edit.original;
                 let target = if row.syntax.is_some() {
                     Target::Snippet(row.id)
+                } else if let Some(task) = app.primary_task(row) {
+                    Target::Task(row.id, task.marker)
                 } else {
                     Target::Note(row.id)
                 };
@@ -78,10 +80,12 @@ pub(super) fn begin(app: &App, ctx: &Context) {
                     entry: Some(row.id),
                 }
             })),
-            Page::List | Page::Detail => app.rows.get(app.selected).map(|row| Source {
-                target: app.current_target(),
-                entry: Some(row.id),
-            }),
+            Page::List | Page::Detail | Page::Tasks => {
+                app.rows.get(app.selected).map(|row| Source {
+                    target: app.current_target(),
+                    entry: Some(row.id),
+                })
+            }
             Page::Files => app.file_browser.current_file().map(|t| Source {
                 target: Some(t),
                 entry: match t {

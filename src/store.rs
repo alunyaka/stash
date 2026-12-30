@@ -198,20 +198,29 @@ pub struct Store {
 fn register_sections(db: &Connection) -> Result<()> {
     use rusqlite::functions::FunctionFlags;
     global_search::register_sources(db)?;
-    db.create_scalar_function(
-        "stash_note",
-        1,
-        FunctionFlags::SQLITE_UTF8
-            | FunctionFlags::SQLITE_DETERMINISTIC
-            | FunctionFlags::SQLITE_INNOCUOUS,
-        |ctx| {
-            let text = ctx
-                .get_raw(0)
-                .as_str()
-                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
-            Ok(tasks::is_note(text))
-        },
-    )?;
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_INNOCUOUS;
+    let error = |e| rusqlite::Error::UserFunctionError(Box::new(e));
+    db.create_scalar_function("stash_note", 2, flags, move |ctx| {
+        Ok(tasks::note_with_labels(
+            ctx.get_raw(0).as_str().map_err(error)?,
+            ctx.get_raw(1).as_str().map_err(error)?,
+        ))
+    })?;
+    db.create_scalar_function("stash_tasks", 1, flags, move |ctx| {
+        Ok(tasks::contains_task(
+            ctx.get_raw(0).as_str().map_err(error)?,
+        ))
+    })?;
+    db.create_scalar_function("stash_untagged", 1, flags, move |ctx| {
+        Ok(ctx
+            .get_raw(0)
+            .as_str()
+            .map_err(error)?
+            .lines()
+            .all(crate::tags::builtin))
+    })?;
     Ok(())
 }
 
@@ -556,7 +565,7 @@ impl Store {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let (notes, snippets) = self.db.query_row(
-            "SELECT count(*) FILTER (WHERE e.syntax IS NULL AND stash_note(c.body)),
+            "SELECT count(*) FILTER (WHERE e.syntax IS NULL AND stash_note(c.body,c.tags)),
                     count(e.syntax) FROM entries e JOIN content c ON c.rowid=e.id
              WHERE e.id NOT IN (SELECT entry_id FROM shelves)",
             [],
@@ -590,13 +599,32 @@ impl Store {
         Ok(())
     }
 
-    /// Change only explicitly assigned tags, retaining all tags in the text.
+    /// Change explicitly assigned tags, retaining ordinary inline tags.
     pub fn set_tags(&self, id: i64, tags: &[String]) -> Result<()> {
+        self.replace_tags(id, tags, false)
+    }
+
+    /// The editor includes the implicit #tasks chip of old standalone tasks.
+    /// Removing it is an explicit request to convert the task back to prose.
+    pub fn set_editor_tags(&self, id: i64, tags: &[String]) -> Result<()> {
+        self.replace_tags(id, tags, true)
+    }
+
+    fn replace_tags(&self, id: i64, tags: &[String], editor: bool) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
-        let body: String = tx
-            .query_row("SELECT body FROM content WHERE rowid=?", [id], |r| r.get(0))
+        let (body, labels, count): (String, String, Option<usize>) = tx
+            .query_row(
+                "SELECT c.body,c.tags,e.manual_tag_count
+                 FROM content c JOIN entries e ON e.id=c.rowid WHERE c.rowid=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .context("Не удалось найти запись")?;
-        TagIndex::new(&body, tags).apply(&tx, id, &body)?;
+        let explicit = labels
+            .lines()
+            .take(count.unwrap_or(usize::MAX))
+            .any(tasks::builtin);
+        TagIndex::retag(&tx, id, &body, &labels, tags, editor || explicit)?;
         tag_icons::reconcile(&tx, None)?;
         tx.commit()?;
         Ok(())
@@ -622,7 +650,7 @@ impl Store {
             tags: tag_index::scan_tags(&tx, true)?.paths,
             ..Default::default()
         };
-        let target = if crate::snippets::builtin(path) {
+        let target = if crate::tags::builtin(path) {
             path.trim_start_matches('#')
         } else {
             let position = catalog.tag_position(path).ok().context("Тег не найден")?;
@@ -643,7 +671,9 @@ impl Store {
             let (body, labels, manual_count): (String, String, Option<usize>) = note
                 .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                 .context("Запись не найдена")?;
-            if labels.lines().any(|tag| tag.to_lowercase() == key) {
+            if labels.lines().any(|tag| tag.to_lowercase() == key)
+                && (!tasks::builtin(target) || tasks::primary_marker(&body, true).is_some())
+            {
                 continue;
             }
             let count = manual_count.unwrap_or_else(|| labels.lines().count());
@@ -651,14 +681,20 @@ impl Store {
             ensure!(manual.len() == count, "Повреждены данные тегов");
             if crate::snippets::is_snippet(target) {
                 crate::snippets::assign(&mut manual, target);
+            } else if tasks::builtin(target) {
+                tasks::assign(&mut manual);
             } else {
                 manual.push(target.to_owned());
             }
-            TagIndex::new(&body, &manual).apply(&tx, id, &body)?;
+            if tasks::builtin(target) || crate::snippets::is_snippet(target) {
+                TagIndex::retag(&tx, id, &body, &labels, &manual, false)?;
+            } else {
+                TagIndex::new(&body, &manual).apply(&tx, id, &body)?;
+            }
             changed += 1;
         }
         drop(note);
-        if changed != 0 && crate::snippets::is_snippet(target) {
+        if changed != 0 && (tasks::builtin(target) || crate::snippets::is_snippet(target)) {
             tag_icons::reconcile(&tx, None)?;
         }
         tx.commit()?;
@@ -724,21 +760,26 @@ fn append_search(
         Filter::Archive => sql.push_str(" AND s.archived=1 AND s.trashed_at IS NULL"),
         Filter::Trash => sql.push_str(" AND s.trashed_at IS NOT NULL"),
         Filter::All => {}
-        Filter::Notes => sql.push_str(" AND e.syntax IS NULL AND stash_note(c.body)"),
+        Filter::Notes => sql.push_str(" AND e.syntax IS NULL AND stash_note(c.body,c.tags)"),
         Filter::Snippets => sql.push_str(" AND e.syntax IS NOT NULL"),
         Filter::Starred => sql.push_str(" AND e.starred=1"),
-        Filter::Untagged => sql.push_str(" AND c.tags=''"),
+        Filter::Untagged => sql.push_str(" AND stash_untagged(c.tags)"),
     }
     for token in q.split_whitespace() {
         if let Some(tag) = token.strip_prefix('#').filter(|t| !t.is_empty()) {
             let tag = tag.to_lowercase();
             args.push(format!("\n{tag}\n").into());
-            if include_nested {
-                sql.push_str(" AND (instr(c.tag_keys, ?) > 0 OR instr(c.tag_keys, ?) > 0)");
+            sql.push_str(" AND (instr(c.tag_keys, ?) > 0");
+            if include_nested || tag == crate::snippets::ROOT {
+                sql.push_str(" OR instr(c.tag_keys, ?) > 0");
                 args.push(format!("\n{tag}/").into());
-            } else {
-                sql.push_str(" AND instr(c.tag_keys, ?) > 0");
             }
+            if tag == tasks::ROOT {
+                // Include legacy standalone tasks and Markdown checklists.
+                // Literal examples in snippets and code fences are excluded.
+                sql.push_str(" OR (e.syntax IS NULL AND stash_tasks(c.body))");
+            }
+            sql.push(')');
         } else {
             // Do not interpret snippets or user text as FTS5 expressions.
             words.push(format!("\"{}\"*", token.replace('"', "\"\"")));

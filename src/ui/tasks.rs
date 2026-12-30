@@ -5,7 +5,7 @@ use crate::{
     store::tasks::{Task, TaskDraft},
 };
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
-use stash::recurrence::Repeat;
+use stash::{recurrence::Repeat, store::links::Target};
 use std::{cell::RefCell, cmp::Reverse};
 use theme::mix;
 
@@ -65,8 +65,24 @@ struct SidebarCounts {
     by_scope: [usize; 5],
 }
 
+const ROW_HEIGHT: f32 = 81.;
+
+// Only the master task snapshot, a filter change, or midnight invalidates
+// the order. Hover and scrolling should do no parsing or sorting.
+struct Results {
+    date: NaiveDate,
+    scope: Scope,
+    priority: u8,
+    tag: String,
+    exact_tag: bool,
+    query: String,
+    indices: Vec<usize>,
+    groups: Vec<(&'static str, std::ops::Range<usize>)>,
+}
+
 #[derive(Default)]
 pub struct TaskView {
+    results: Option<Results>,
     items: Vec<Task>,
     open: usize,
     sidebar: RefCell<SidebarCounts>,
@@ -89,6 +105,7 @@ impl TaskView {
         self.open = items.iter().filter(|task| !task.done).count();
         *self.sidebar.get_mut() = SidebarCounts::default();
         self.items = items;
+        self.results = None;
     }
 
     pub(crate) fn next_time(
@@ -123,6 +140,19 @@ impl TaskView {
         &rest[..rest.partition_point(|t| t.entry_id == id)]
     }
 
+    pub(crate) fn first_for_entry(&self, id: i64) -> Option<&Task> {
+        self.entry_tasks(id).first()
+    }
+
+    pub(crate) fn current_target(&self) -> Option<Target> {
+        self.target.map(|(id, marker)| Target::Task(id, marker))
+    }
+
+    fn selected(&self) -> Option<&Task> {
+        let (id, marker) = self.target?;
+        self.entry_tasks(id).iter().find(|t| t.marker == marker)
+    }
+
     pub(crate) fn for_entry(&self, id: i64) -> Vec<&Task> {
         self.entry_tasks(id).iter().collect()
     }
@@ -139,6 +169,8 @@ impl TaskView {
     // Tabs inside the task list refine the existing search.
     pub(super) fn set_scope(&mut self, scope: Scope) {
         self.target = None;
+        self.results = None;
+        self.reveal = None;
         self.exact_tag = false;
         self.scope = scope;
         self.priority = 0;
@@ -185,14 +217,6 @@ impl TaskView {
         self.target = Some((id, marker));
     }
 
-    pub(crate) fn show_saved(&mut self, id: i64) {
-        self.reset_filters();
-        if self.entry_tasks(id).iter().all(|t| t.done) {
-            self.scope = Scope::Done;
-        }
-        self.reveal = Some(id);
-    }
-
     pub(crate) fn reset_filters(&mut self) {
         self.tag.clear();
         self.set_scope(Scope::Active);
@@ -227,6 +251,64 @@ impl TaskView {
             draft.tags.push(self.tag.clone());
         }
         self.form = Some(Form::new(ctx, None, draft));
+    }
+
+    fn prepare_results(&mut self, today: NaiveDate) -> bool {
+        if self.results.as_ref().is_some_and(|r| {
+            r.date == today
+                && r.scope == self.scope
+                && r.tag == self.tag
+                && r.priority == self.priority
+                && r.exact_tag == self.exact_tag
+                && r.query == self.query
+        }) {
+            return false;
+        }
+        let indices = self.filtered(today);
+        let mut groups = Vec::new();
+        let mut start = 0;
+        for items in indices
+            .chunk_by(|a, b| section(&self.items[*a], today) == section(&self.items[*b], today))
+        {
+            let end = start + items.len();
+            groups.push((section(&self.items[items[0]], today), start..end));
+            start = end;
+        }
+        self.results = Some(Results {
+            date: today,
+            scope: self.scope,
+            priority: self.priority,
+            tag: self.tag.clone(),
+            exact_tag: self.exact_tag,
+            query: self.query.clone(),
+            indices,
+            groups,
+        });
+        true
+    }
+
+    fn select_result(&mut self, today: NaiveDate) -> Option<usize> {
+        let refresh = self.prepare_results(today);
+        let results = self.results.as_ref().unwrap();
+        let reveal = self.reveal.take();
+        let key = |i: &usize| (self.items[*i].entry_id, self.items[*i].marker);
+        if !refresh && reveal.is_none() && self.target.is_some() && !self.reset_scroll {
+            return None;
+        }
+        let index = results
+            .indices
+            .iter()
+            .map(key)
+            .position(|pair| {
+                if let Some(id) = reveal {
+                    pair.0 == id && self.target.is_none_or(|v| v.0 != id || v == pair)
+                } else {
+                    Some(pair) == self.target
+                }
+            })
+            .unwrap_or(0);
+        self.target = results.indices.get(index).map(key);
+        reveal.map(|_| index)
     }
 
     fn filtered(&self, today: NaiveDate) -> Vec<usize> {
@@ -308,7 +390,7 @@ fn when(due: Option<NaiveDate>, time: Option<NaiveTime>, today: NaiveDate) -> St
 }
 
 enum Action {
-    Tag(String),
+    Select(usize),
     Toggle(usize),
     Edit(usize),
     Open(i64),
@@ -322,10 +404,11 @@ fn row(
     c: Palette,
     selected: bool,
 ) -> Option<Action> {
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 68.), Sense::hover());
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
     if !ui.is_rect_visible(area) {
         return None;
     }
+    let area = area.shrink2(vec2(10., 0.));
     let id = Id::new(("task", t.entry_id, t.marker));
     let body = ui
         .interact(area, id, Sense::click())
@@ -389,182 +472,137 @@ fn row(
     }
     let left = area.left() + 41.;
     let right = area.right() - 10.;
-    let day = visible_due(t, today);
-    let due = when(day, t.time, today);
-    let late = day.is_some_and(|d| {
-        d < today || (d == today && t.time.is_some_and(|v| v < Local::now().time()))
-    });
-    let date_color = if t.done {
-        c.muted
-    } else if late {
-        c.red
-    } else if day == Some(today) {
-        c.accent
-    } else {
-        c.muted
-    };
-    let date_rect = if day.is_some() {
-        p.text(
-            pos2(right, center.y),
-            Align2::RIGHT_CENTER,
-            format!("{}  {due}", icon::CALENDAR_BLANK),
-            FontId::proportional(13.),
-            date_color,
-        )
-    } else {
-        Rect::from_min_size(pos2(right, center.y), Vec2::ZERO)
-    };
-    let heading = Rect::from_min_max(
-        pos2(left, center.y - 11.),
-        pos2(date_rect.left() - 14., center.y + 11.),
-    );
+    if selected {
+        p.rect_filled(
+            Rect::from_min_size(
+                area.left_top() + vec2(0., 10.),
+                vec2(3., area.height() - 20.),
+            ),
+            2,
+            c.accent,
+        );
+    }
+    let heading = Rect::from_min_max(pos2(left, center.y - 11.), pos2(right, center.y + 11.));
     let title = if t.title.is_empty() {
         "Без названия"
     } else {
         &t.title
     };
-    let target = stash::store::links::Target::Task(t.entry_id, t.marker);
-    links::task_title(ui, heading, title, target, t.done, c);
-    let y = area.top() + 47.;
-    let width = p
-        .layout_no_wrap(t.note.clone(), FontId::proportional(12.5), c.muted)
-        .size()
-        .x;
-    let source_area = Rect::from_min_size(
-        pos2(left, y - 11.),
-        vec2((width + 22.).min(area.width() * 0.38), 22.),
+    links::task_title(
+        ui,
+        heading,
+        title,
+        Target::Task(t.entry_id, t.marker),
+        t.done,
+        c,
     );
+    let y = area.top() + 53.;
+    let day = visible_due(t, today);
+    let mut x = left;
+    if day.is_some() {
+        let color = if !t.done && day < Some(today) {
+            c.red
+        } else if !t.done && day == Some(today) {
+            c.accent
+        } else {
+            c.muted
+        };
+        let repeat = if t.repeat.is_some() { icon::REPEAT } else { "" };
+        let label = format!(
+            "{} {} {repeat}",
+            icon::CALENDAR_BLANK,
+            when(day, t.time, today)
+        );
+        let date = Rect::from_min_max(pos2(left, y - 11.), pos2(right, y + 11.));
+        let font = FontId::proportional(13.);
+        x += p
+            .layout_no_wrap(label.clone(), font.clone(), color)
+            .size()
+            .x
+            + 8.;
+        list::line(p, date, &label, font, color);
+    }
+    let source_area = Rect::from_min_max(pos2(x.min(right), y - 12.), pos2(right, y + 12.));
     let source = ui
         .interact(source_area, id.with("note"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!("Открыть запись «{}»", t.note));
-    list::line(
-        p,
-        source_area,
-        &format!("{}  {}", icon::NOTE, t.note),
-        FontId::proportional(12.5),
-        if source.hovered() { c.accent } else { c.muted },
-    );
-    if t.priority < 4 {
-        p.text(
-            pos2(right, y),
-            Align2::RIGHT_CENTER,
-            format!("{}  P{}", icon::FLAG, t.priority),
-            bold_font(12.),
-            ink,
-        );
-    }
-    let mut x = source_area.right() + 12.;
-    let mut end = right - if t.priority < 4 { 50. } else { 0. };
-    if let Some(rule) = t.repeat {
-        let rect = p.text(
-            pos2(end, y),
-            Align2::RIGHT_CENTER,
-            format!("{}  {}", icon::REPEAT, rule.label()),
+        .on_hover_text(format!("Показать в общей ленте · {}", t.note));
+    if source_area.width() > 20. {
+        list::line(
+            p,
+            source_area,
+            &format!("{}  {}", icon::NOTE, t.note),
             FontId::proportional(12.5),
-            c.muted,
+            if source.hovered() { c.accent } else { c.muted },
         );
-        end = rect.left() - 8.;
     }
-    let link_area = Rect::from_center_size(pos2(end - 12., y), Vec2::splat(22.));
-    let link = ui
-        .interact(link_area, id.with("links"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Ссылки и обратные ссылки");
-    p.text(
-        link_area.center(),
-        Align2::CENTER_CENTER,
-        icon::LINK,
-        FontId::proportional(16.),
-        if link.hovered() { c.accent } else { c.muted },
-    );
-    if link.clicked() {
-        links::show(ui.ctx(), target);
-        return None;
+    if !selected {
+        p.hline(left..=right, area.bottom(), Stroke::new(1_f32, c.line));
     }
-    end -= 31.;
-    let mut shown = std::collections::HashSet::new();
-    for tag in t
-        .tags
-        .iter()
-        .chain(&t.inherited_tags)
-        .filter(|s| shown.insert(s.to_lowercase()))
-        .take(4)
-    {
-        if x + 38. > end {
-            break;
-        }
-        let name = format!("#{tag}");
-        let font = FontId::proportional(12.);
-        let w = (p
-            .layout_no_wrap(name.clone(), font.clone(), c.accent)
-            .size()
-            .x
-            + 14.)
-            .min(end - x);
-        let rect = Rect::from_min_size(pos2(x, y - 10.), vec2(w, 20.));
-        p.rect_filled(rect, 7, c.tint);
-        list::line(p, rect.shrink2(vec2(7., 0.)), &name, font, c.accent);
-        let tag_hit = ui
-            .interact(rect, id.with(tag), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Показать всё с этим тегом");
-        if tag_hit.clicked() {
-            return Some(Action::Tag(name));
-        }
-        x += w + 5.;
-    }
-    p.hline(
-        left..=right,
-        area.bottom(),
-        Stroke::new(1_f32, mix(c.panel, c.ink, 9)),
-    );
     if circle.clicked() {
         Some(Action::Toggle(index))
     } else if source.clicked() {
         Some(Action::Open(t.entry_id))
-    } else if body.clicked() {
+    } else if body.double_clicked() {
         Some(Action::Edit(index))
+    } else if body.clicked() {
+        Some(Action::Select(index))
     } else {
         None
     }
 }
 
-fn filters(view: &mut TaskView, ui: &mut Ui, c: Palette, compact: bool) {
-    if compact {
-        ui.horizontal(|ui| {
-            search(view, ui, ui.available_width() - 154., c);
-            priority_filter(view, ui, c);
-        });
-    }
-    ui.add_space(6.);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.;
-        for (scope, title) in [
-            (Scope::Active, "Активные"),
-            (Scope::Today, "Сегодня"),
-            (Scope::Backlog, "Беклог"),
-            (Scope::Upcoming, "Предстоит"),
-            (Scope::Done, "Завершённые"),
-        ] {
-            let r = tab_button(ui, title, scope == view.scope);
-            let r = match scope {
-                Scope::Today => r.on_hover_text("На сегодня и просроченные"),
-                Scope::Backlog => r.on_hover_text("Активные задачи без срока"),
-                _ => r,
-            };
-            if r.clicked() {
+pub(super) const SCOPES: [(Scope, &str); 5] = [
+    (Scope::Active, "Задачи"),
+    (Scope::Today, "Сегодня"),
+    (Scope::Upcoming, "Предстоящие"),
+    (Scope::Backlog, "Без срока"),
+    (Scope::Done, "Выполненные"),
+];
+
+fn filters(view: &mut TaskView, ui: &mut Ui, c: Palette) {
+    let title = SCOPES.iter().find(|(s, _)| *s == view.scope).unwrap().1;
+    if list::results_header(ui, title, "Новая задача · Ctrl+N", |ui| {
+        for (scope, title) in SCOPES {
+            if ui.selectable_label(scope == view.scope, title).clicked() {
                 view.scope = scope;
                 view.reset_scroll = true;
             }
         }
-        if !compact {
-            priority_filter(view, ui, c);
+        ui.separator();
+        for (n, title) in [
+            "Все приоритеты",
+            "P1 · Срочный",
+            "P2 · Высокий",
+            "P3 · Средний",
+            "P4 · Обычный",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if ui
+                .selectable_value(&mut view.priority, n as u8, *title)
+                .changed()
+            {
+                view.reset_scroll = true;
+            }
         }
-    });
-    if !view.tag.is_empty() {
-        ui.horizontal(|ui| {
-            if compact_button(ui, format!("#{}    {}", view.tag, icon::X)).clicked() {
+    }) {
+        view.new_task(ui.ctx());
+    }
+    ui.add_space(7.);
+    search(view, ui, ui.available_width(), c);
+    if !view.tag.is_empty() || view.priority != 0 {
+        ui.horizontal_wrapped(|ui| {
+            if view.priority != 0
+                && compact_button(ui, format!("P{}  {}", view.priority, icon::X)).clicked()
+            {
+                view.priority = 0;
+                view.reset_scroll = true;
+            }
+            if !view.tag.is_empty()
+                && compact_button(ui, format!("#{}  {}", view.tag, icon::X)).clicked()
+            {
                 view.tag.clear();
                 view.reset_scroll = true;
             }
@@ -572,48 +610,11 @@ fn filters(view: &mut TaskView, ui: &mut Ui, c: Palette, compact: bool) {
     }
 }
 
-fn priority_filter(view: &mut TaskView, ui: &mut Ui, c: Palette) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let title = if view.priority == 0 {
-            "Приоритет".into()
-        } else {
-            format!("P{}", view.priority)
-        };
-        let color = priority_color(view.priority, &c);
-        ComboBox::from_id_salt("priorities")
-            .width(108.)
-            .selected_text(
-                RichText::new(format!("{}  {title}", icon::FLAG))
-                    .color(color)
-                    .size(13.),
-            )
-            .show_ui(ui, |ui| {
-                for (n, title) in [
-                    "Все",
-                    "P1 · Срочный",
-                    "P2 · Высокий",
-                    "P3 · Средний",
-                    "P4 · Обычный",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    if ui
-                        .selectable_value(&mut view.priority, n as u8, *title)
-                        .changed()
-                    {
-                        view.reset_scroll = true;
-                    }
-                }
-            });
-    });
-}
-
 fn search(view: &mut TaskView, ui: &mut Ui, width: f32, c: Palette) {
     Frame::new()
         .fill(c.pale)
         .corner_radius(10)
-        .inner_margin(Margin::symmetric(10, 4))
+        .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_width(width - 20.);
             ui.horizontal(|ui| {
@@ -631,7 +632,7 @@ fn search(view: &mut TaskView, ui: &mut Ui, width: f32, c: Palette) {
                             .desired_width(width - 83.)
                             .min_size(vec2(0., 26.))
                             .vertical_align(Align::Center)
-                            .hint_text("Поиск по задачам и #тегам"),
+                            .hint_text("Поиск по задачам"),
                     )
                     .changed()
                 {
@@ -647,64 +648,64 @@ fn search(view: &mut TaskView, ui: &mut Ui, width: f32, c: Palette) {
         });
 }
 
-pub(super) fn board(app: &mut App, ctx: &Context) {
+pub(super) fn edit_task(app: &mut App, ctx: &Context, task: Task) {
+    if app.editing() || app.moving() || app.edit_tags {
+        return;
+    }
+    let target = Target::Task(task.entry_id, task.marker);
+    let draft = TaskDraft::from(&task);
+    app.tasks.form = Some(Form::new(ctx, Some(task), draft));
+    app.visit(target);
+}
+
+// The task index addresses individual checkboxes. Only the selected source
+// needs a full entry body, even for a project with thousands of tasks.
+pub(super) fn results(app: &mut App, ctx: &Context) {
     let c = palette(ctx);
     let today = Local::now().date_naive();
+    let width = list::results_width(app, ctx);
     let mut action = None;
+    let editing = app.editing();
+    let locked = app.lock_editor_navigation() || app.edit_tags;
     let view = &mut app.tasks;
-    let margin = ((ctx.available_rect().width() - 880.) / 2.).clamp(22., 110.);
-    CentralPanel::default()
-        .frame(
-            Frame::new()
-                .fill(c.panel)
-                .inner_margin(Margin::symmetric(margin as i8, 18)),
-        )
+    SidePanel::left("results")
+        .exact_width(width)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(Frame::new().fill(c.list))
         .show(ctx, |ui| {
-            let width = ui.available_width();
-            let compact = width < 690.;
-            ui.horizontal(|ui| {
-                ui.label(bold("Задачи", 28.).color(c.ink));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary(ui, format!("{}  Добавить задачу", icon::PLUS)).clicked()
-                    {
-                        view.new_task(ctx);
-                    }
-                    if !compact {
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add_space((ui.available_width() - 280.).max(0.));
-                            search(view, ui, 272., c);
-                        });
-                    }
-                });
-            });
-            filters(view, ui, c, compact);
-            let reveal = view.reveal.take();
-            let indices = view.filtered(today);
-            if indices.is_empty() {
-                ui.add_space((ui.available_height() * 0.24).max(10.));
+            if locked {
+                ui.disable();
+            }
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 20,
+                    right: 20,
+                    top: 15,
+                    bottom: 6,
+                })
+                .show(ui, |ui| filters(view, ui, c));
+            let reveal = if editing {
+                view.prepare_results(today);
+                None
+            } else {
+                view.select_result(today)
+            };
+            if view.results.as_ref().unwrap().indices.is_empty() {
+                ui.add_space(20.);
                 ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(icon::LIST_CHECKS).size(48.).color(c.accent));
-                    if view.items.is_empty() {
-                        ui.label(bold("Пока нет задач", 20.));
-                        ui.label(small(
-                            "Добавьте задачу здесь или начните строку в заметке с «- [ ] ».",
-                        ));
+                    ui.label(small(if view.items.is_empty() {
+                        "Пока нет задач"
+                    } else if view.scope == Scope::Active && view.open_count() == 0 {
+                        "Все задачи выполнены"
                     } else {
-                        ui.label(bold(
-                            if view.scope == Scope::Active && view.open_count() == 0 {
-                                "Все задачи выполнены"
-                            } else {
-                                "Нет подходящих задач"
-                            },
-                            19.,
-                        ));
-                        if compact_button(ui, "Показать активные задачи").clicked()
-                        {
-                            view.reset_filters();
-                        }
+                        "Нет подходящих задач"
+                    }));
+                    if view.open_count() > 0 && compact_button(ui, "Показать активные").clicked()
+                    {
+                        view.reset_filters();
                     }
                 });
-                return;
             }
             let mut list = ScrollArea::vertical()
                 .id_salt("task-list")
@@ -714,54 +715,176 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
             }
             list.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                for group in indices.chunk_by(|a, b| {
-                    section(&view.items[*a], today) == section(&view.items[*b], today)
-                }) {
-                    let label = section(&view.items[group[0]], today);
-                    ui.add_space(20.);
-                    ui.horizontal(|ui| {
-                        let color = if label == "Просрочено" {
-                            c.red
-                        } else {
-                            c.ink
-                        };
-                        ui.label(bold(label, 16.).color(color));
-                        ui.label(small(group.len().to_string()).color(c.muted));
-                    });
-                    ui.add_space(6.);
-                    for i in group {
-                        let t = &view.items[*i];
+                let results = view.results.as_ref().unwrap();
+                for (label, range) in &results.groups {
+                    let label = *label;
+                    let group = &results.indices[range.clone()];
+                    if view.scope == Scope::Active
+                        || view.scope == Scope::Today
+                        || view.scope == Scope::Upcoming
+                    {
+                        ui.add_space(13.);
+                        ui.horizontal(|ui| {
+                            ui.add_space(18.);
+                            ui.label(bold(label, 14.).color(if label == "Просрочено" {
+                                c.red
+                            } else {
+                                c.muted
+                            }));
+                            ui.label(small(group.len().to_string()).color(c.muted));
+                        });
+                        ui.add_space(4.);
+                    }
+                    let start = ui.cursor().min;
+                    if let Some(index) = reveal.filter(|n| range.contains(n)) {
+                        let at = start + vec2(0., (index - range.start) as f32 * ROW_HEIGHT);
+                        ui.scroll_to_rect_animation(
+                            Rect::from_min_size(at, vec2(1., ROW_HEIGHT)),
+                            Some(Align::Center),
+                            style::ScrollAnimation::none(),
+                        );
+                    }
+                    let top = ui.clip_rect().top() - start.y;
+                    let bottom = ui.clip_rect().bottom() - start.y;
+                    let first = ((top / ROW_HEIGHT).floor() as usize).min(group.len());
+                    let last = ((bottom / ROW_HEIGHT).ceil() as usize)
+                        .min(group.len())
+                        .max(first);
+                    ui.add_space(first as f32 * ROW_HEIGHT);
+                    for &i in &group[first..last] {
+                        let t = &view.items[i];
                         let selected = view.target == Some((t.entry_id, t.marker));
-                        if Some(t.entry_id) == reveal && (view.target.is_none() || selected) {
-                            ui.scroll_to_cursor(Some(Align::Center));
-                        }
-                        if let Some(a) = row(ui, *i, t, today, c, selected) {
+                        if let Some(a) = row(ui, i, t, today, c, selected) {
                             action = Some(a);
                         }
-                        let target = stash::store::links::Target::Task(t.entry_id, t.marker);
-                        if app.links.has_links(target) || app.links.unresolved(target) {
-                            ui.indent(target, |ui| links::related(ui, &app.links, target, 2));
-                        }
                     }
+                    ui.add_space((group.len() - last) as f32 * ROW_HEIGHT);
                 }
             });
+            list::divider(ui, 1, c);
         });
+    if editing {
+        return;
+    }
     match action {
         Some(Action::Toggle(i)) => {
             let task = view.items[i].clone();
             app.toggle_task(&task);
+            ctx.request_repaint();
         }
-        Some(Action::Edit(i)) => {
-            let t = view.items[i].clone();
-            let draft = TaskDraft::from(&t);
-            let target = stash::store::links::Target::Task(t.entry_id, t.marker);
-            view.form = Some(Form::new(ctx, Some(t), draft));
+        Some(Action::Select(i)) => {
+            let task = &view.items[i];
+            view.target = Some((task.entry_id, task.marker));
+            let target = Target::Task(task.entry_id, task.marker);
             app.visit(target);
         }
+        Some(Action::Edit(i)) => {
+            let task = view.items[i].clone();
+            edit_task(app, ctx, task);
+        }
         Some(Action::Open(id)) => app.open_task_note(id),
-        Some(Action::Tag(query)) => app.tag_clicked(ctx, query),
         None => {}
     }
+    if app.page == Page::Tasks {
+        if let Some((id, _)) = app.tasks.target {
+            if app.rows.get(app.selected).is_none_or(|row| row.id != id)
+                && !app.select_feed_entry(id)
+            {
+                app.tasks.target = None;
+            }
+        }
+    }
+}
+
+pub(super) fn board(app: &mut App, ctx: &Context) {
+    let c = palette(ctx);
+    let Some(task) = app.tasks.selected().cloned() else {
+        CentralPanel::default()
+            .frame(Frame::new().fill(c.panel))
+            .show(ctx, |ui| {
+                ui.add_space(ui.available_height() * 0.34);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(icon::LIST_CHECKS).size(42.).color(c.muted));
+                    ui.label(bold("Задачи", 21.));
+                    ui.label(small("Начните строку с «- [ ] » или добавьте задачу."));
+                    if compact_button(ui, "Добавить задачу").clicked() {
+                        app.tasks.new_task(ctx);
+                    }
+                });
+            });
+        return;
+    };
+    if app
+        .rows
+        .get(app.selected)
+        .and_then(|e| app.primary_task(e))
+        .is_some_and(|t| (t.entry_id, t.marker) == (task.entry_id, task.marker))
+    {
+        editor::detail(app, ctx);
+        return;
+    }
+    // Inline tasks retain the identity of their source note. They can be
+    // completed and scheduled here without creating a second library entry.
+    let target = Target::Task(task.entry_id, task.marker);
+    let margin = (ctx.available_rect().width() * 0.085).clamp(22., 76.) as i8;
+    CentralPanel::default()
+        .frame(
+            Frame::new()
+                .fill(c.panel)
+                .inner_margin(Margin::symmetric(margin, 20)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(small("Пункт списка").color(c.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if tool(ui, icon::LINK, "Связать", c.muted).clicked() {
+                        links::show(ctx, target);
+                    }
+                    if tool(ui, icon::PENCIL_SIMPLE, "Изменить задачу", c.muted).clicked()
+                    {
+                        edit_task(app, ctx, task.clone());
+                    }
+                });
+            });
+            ScrollArea::vertical().id_salt(target).show(ui, |ui| {
+                ui.add_space(36.);
+                use editor::task_view::{heading, Action};
+                match heading(ui, &task, true) {
+                    Some(Action::Toggle) => app.toggle_task(&task),
+                    Some(Action::Edit) => edit_task(app, ctx, task.clone()),
+                    None => {}
+                }
+                if ui
+                    .add(
+                        Label::new(
+                            RichText::new(format!(
+                                "{}   {}   {}",
+                                icon::NOTE,
+                                task.note,
+                                icon::ARROW_UP_RIGHT
+                            ))
+                            .color(c.accent),
+                        )
+                        .wrap()
+                        .sense(Sense::click()),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Открыть исходную запись")
+                    .clicked()
+                {
+                    app.open_task_note(task.entry_id);
+                }
+                ui.add_space(14.);
+                ui.horizontal_wrapped(|ui| {
+                    for tag in task.tags.iter().chain(&task.inherited_tags) {
+                        if tag_chip(ui, &format!("#{tag}")).clicked() {
+                            app.tag_clicked(ctx, format!("#{tag}"));
+                        }
+                    }
+                });
+                links::related(ui, &app.links, target, 8);
+            });
+        });
 }
 
 struct Form {
@@ -1154,6 +1277,7 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
                     {
                         view.reset_filters();
                     }
+                    view.target = None;
                     view.reveal = Some(id);
                 }
                 ctx.request_repaint();
@@ -1270,7 +1394,8 @@ mod tests {
         let ctx = Context::default();
         crate::ui::setup(&ctx);
         let mut view = TaskView::default();
-        let width = 520.;
+        let width = 222.;
+        view.priority = 2;
         let out = ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 180.))),
@@ -1278,7 +1403,7 @@ mod tests {
             },
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    filters(&mut view, ui, palette(ctx), true);
+                    filters(&mut view, ui, palette(ctx));
                 });
             },
         );
@@ -1293,11 +1418,9 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert!(labels.iter().any(|s| s.contains("Приоритет")));
-        for title in ["Активные", "Сегодня", "Беклог", "Предстоит", "Завершённые"]
-        {
-            assert!(labels.contains(&title), "{title}");
-        }
+        assert!(labels.iter().any(|s| s.contains("P2")));
+        assert!(labels.contains(&"Задачи"));
+        assert!(ctx.read_response(Id::new("task-search")).is_some());
     }
 
     #[test]

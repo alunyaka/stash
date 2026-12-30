@@ -188,21 +188,48 @@ pub(super) fn related(ui: &mut Ui, index: &Links, source: Target, limit: usize) 
         outgoing.retain(|i| index.manual(source, i.target));
     }
     let c = palette(ui.ctx());
-    for (heading, items) in [("Обратные ссылки", incoming), ("Ссылки", outgoing)]
-    {
+    for (heading, items) in [
+        ("Обратные ссылки", incoming),
+        ("Связанные записи", outgoing),
+    ] {
         if items.is_empty() {
             continue;
         }
         ui.add_space(6.);
         ui.horizontal(|ui| {
-            ui.label(bold(heading, 13.).color(c.muted));
-            ui.label(small(items.len().to_string()).color(c.muted));
+            ui.label(bold(heading, 15.).color(c.muted));
+            if items.len() > 1 {
+                ui.label(small(items.len().to_string()).color(c.muted));
+            }
             if items.len() > limit && compact_button(ui, "Все").clicked() {
                 show(ui.ctx(), source);
             }
         });
         for item in items.into_iter().take(limit) {
-            if link_row(ui, item) {
+            let row = ui.horizontal(|ui| {
+                let (glyph, color) = match item.target {
+                    Target::Task(..) => (icon::CIRCLE, c.accent),
+                    Target::Snippet(_) => (icon::CODE, tasks::priority_color(3, &c)),
+                    other => (kind(other).0, c.muted),
+                };
+                ui.set_height(30.);
+                ui.label(RichText::new(glyph).size(19.).color(color));
+                let title = Label::new(RichText::new(&item.label).size(16.).color(c.ink))
+                    .selectable(false)
+                    .truncate();
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - 26.).max(1.));
+                    ui.add(title);
+                });
+                ui.label(RichText::new(icon::ARROW_UP_RIGHT).size(16.).color(c.muted));
+            });
+            if row
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(tooltip(item))
+                .clicked()
+            {
                 request(
                     ui.ctx(),
                     Request::Follow(
@@ -527,7 +554,12 @@ pub(super) fn task_summary(title: &str) -> String {
     text
 }
 
-pub(super) fn task_title(ui: &Ui, area: Rect, title: &str, source: Target, done: bool, c: Palette) {
+fn task_text(
+    title: &str,
+    font: FontId,
+    done: bool,
+    c: Palette,
+) -> (text::LayoutJob, Vec<Option<String>>) {
     let mut job = text::LayoutJob::default();
     let mut names = Vec::new();
     parts(title, |s, name| {
@@ -543,7 +575,7 @@ pub(super) fn task_title(ui: &Ui, area: Rect, title: &str, source: Target, done:
             s,
             0.,
             TextFormat {
-                font_id: FontId::proportional(16.),
+                font_id: font.clone(),
                 color,
                 underline: if name.is_some() {
                     Stroke::new(1_f32, c.accent)
@@ -559,12 +591,46 @@ pub(super) fn task_title(ui: &Ui, area: Rect, title: &str, source: Target, done:
             },
         );
     });
+    (job, names)
+}
+
+pub(super) fn task_heading(ui: &mut Ui, task: &crate::store::tasks::Task, c: Palette) -> bool {
+    let title = if task.title.is_empty() {
+        "Без названия"
+    } else {
+        &task.title
+    };
+    let (mut job, names) = task_text(title, fonts::note(ui.ctx(), 33., true), task.done, c);
+    job.wrap.max_width = ui.available_width().max(1.);
+    let galley = ui.painter().layout_job(job);
+    let (area, response) = ui.allocate_exact_size(galley.size(), Sense::click());
+    let target = Target::Task(task.entry_id, task.marker);
+    paint_task(ui, area, galley, &names, target, c);
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Изменить задачу")
+        .clicked()
+}
+
+pub(super) fn task_title(ui: &Ui, area: Rect, title: &str, source: Target, done: bool, c: Palette) {
+    let (mut job, names) = task_text(title, FontId::proportional(16.), done, c);
     job.wrap.max_width = area.width().max(1.);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(job);
+    paint_task(ui, area, galley, &names, source, c);
+}
+
+fn paint_task(
+    ui: &Ui,
+    area: Rect,
+    galley: Arc<Galley>,
+    names: &[Option<String>],
+    source: Target,
+    c: Palette,
+) {
     let pos = pos2(area.left(), area.center().y - galley.size().y / 2.);
-    if let Some(row) = galley.rows.first() {
+    for (line, row) in galley.rows.iter().enumerate() {
         for run in row
             .glyphs
             .chunk_by(|a, b| a.section_index == b.section_index)
@@ -573,10 +639,17 @@ pub(super) fn task_title(ui: &Ui, area: Rect, title: &str, source: Target, done:
             if let Some(Some(label)) = names.get(i) {
                 let rect = Rect::from_x_y_ranges(
                     (pos.x + run[0].pos.x)..=(pos.x + run.last().unwrap().max_x()),
-                    area.y_range(),
+                    if galley.rows.len() == 1 {
+                        area.y_range()
+                    } else {
+                        row.rect.translate(pos.to_vec2()).y_range()
+                    },
                 );
-                let response =
-                    ui.interact(rect, ui.id().with(("task-link", source, i)), Sense::click());
+                let response = ui.interact(
+                    rect,
+                    ui.id().with(("task-link", source, i, line)),
+                    Sense::click(),
+                );
                 inline_from(response, label, Some(source));
             }
         }

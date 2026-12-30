@@ -43,7 +43,7 @@ fn overview() -> (Session, i64, i64) {
     s.app.changed();
     finish_sidebar_animation(&mut s);
     let pos = tag_pos(&s, "проект");
-    click(&mut s, pos, egui::PointerButton::Primary);
+    click_with(&mut s, pos, egui::PointerButton::Primary, Modifiers::ALT);
     assert!(s.app.page == Page::Tag);
     (s, note, snippet)
 }

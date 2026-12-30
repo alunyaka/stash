@@ -411,7 +411,7 @@ fn first_page_does_not_classify_the_entire_library() -> Result<()> {
     let observed = calls.clone();
     db.db.create_scalar_function(
         "stash_note",
-        1,
+        2,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         move |_| {
             observed.fetch_add(1, Ordering::Relaxed);
@@ -424,5 +424,23 @@ fn first_page_does_not_classify_the_entire_library() -> Result<()> {
         [1, 30, 29, 28]
     );
     assert!(calls.load(Ordering::Relaxed) < 10);
+    Ok(())
+}
+
+#[test]
+fn virtual_task_hashtag_accepts_local_pins_and_reordering() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = Store::open(root.path())?;
+    let first = note(&mut db, "- [ ] Проверить журнал")?;
+    let next = note(&mut db, "Список\n- [ ] Вложенная")?;
+    let other = note(&mut db, "Обычный текст")?;
+    let scope = Some("tasks");
+    assert!(db.set_note_pin(other, scope, true).is_err());
+    db.set_note_pin(first, scope, true)?;
+    db.set_note_pin(next, scope, true)?;
+    assert_eq!(pinned(&db, "#tasks")?, [next, first]);
+    db.reorder_note_pin(first, next, scope, false)?;
+    assert_eq!(pinned(&db, "#tasks")?, [first, next]);
+    assert!(pinned(&db, "")?.is_empty());
     Ok(())
 }

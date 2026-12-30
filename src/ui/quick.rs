@@ -54,13 +54,14 @@ impl QuickDraft {
 
     fn prepare(&mut self, as_task: bool) -> Option<Draft> {
         let now = chrono::Local::now().naive_local();
-        let tags = parse_tags(&self.tags);
+        let mut tags = parse_tags(&self.tags);
         let body = if as_task {
             let source = task_markdown(self.draft.body.trim_start());
             if stash::snippets::language(&source, &tags).is_some() {
                 self.error = Some("Для задачи уберите тег #snippets или его вложенный тег.".into());
                 return None;
             }
+            tasks::assign(&mut tags);
             let body = task_input::prepare(&source, None, false, now);
             if tasks::parse(0, &body, &[])
                 .first()
@@ -73,7 +74,8 @@ impl QuickDraft {
         } else if stash::snippets::language(&self.draft.body, &tags).is_some() {
             self.draft.body.clone()
         } else {
-            task_input::prepare(&self.draft.body, None, !self.task_disabled, now)
+            let body = tasks::prepare_entry(&self.draft.body, &tags);
+            task_input::prepare(&body, None, !self.task_disabled, now)
         };
         Some(Draft {
             body,
@@ -1354,6 +1356,6 @@ rule sample { condition: true }
         quick.open();
         quick_frame(&ctx, &mut quick, &mut db, vec![]);
         assert_eq!(quick.destination.id(), None);
-        assert_eq!(db.quick_targets("", None, 10).unwrap().len(), 3);
+        assert_eq!(db.quick_targets("", None, 10).unwrap().len(), 4);
     }
 }

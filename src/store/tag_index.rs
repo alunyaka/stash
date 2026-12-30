@@ -23,13 +23,21 @@ impl TagIndex {
             .filter(|t| !t.is_empty() && seen.insert(t.to_lowercase()))
             .map(str::to_owned)
             .collect();
+        // Explicit types take precedence over literal hashtags in the body.
+        let mut syntax = crate::snippets::manual(&names);
+        if syntax.is_some() {
+            names.retain(|tag| !super::tasks::builtin(tag));
+        }
         let manual_count = names.len();
         // A snippet is literal. Source lines such as #include, YARA counts
         // and task-like strings are not additional tags or reminders.
-        let mut syntax = crate::snippets::manual(&names);
         if syntax.is_none() {
-            let inline = crate::tags::inline(body);
-            syntax = crate::snippets::manual(&inline);
+            let mut inline = crate::tags::inline(body);
+            if names.iter().any(|t| super::tasks::builtin(t)) {
+                inline.retain(|t| !crate::snippets::is_snippet(t));
+            } else {
+                syntax = crate::snippets::manual(&inline);
+            }
             names.extend(
                 inline
                     .into_iter()
@@ -47,6 +55,38 @@ impl TagIndex {
         }
     }
 
+    /// Retag in place so attachments, source information, pins, and IDs
+    /// survive a change of type. Ordinary label edits never reinterpret code.
+    pub(super) fn retag(
+        tx: &rusqlite::Transaction<'_>,
+        id: i64,
+        body: &str,
+        labels: &str,
+        tags: &[String],
+        remove_implicit: bool,
+    ) -> Result<()> {
+        use super::tasks;
+        use crate::snippets;
+        use std::borrow::Cow;
+
+        let to_snippet = tags.iter().any(|s| snippets::is_snippet(s));
+        let to_task = !to_snippet && tags.iter().any(|s| tasks::builtin(s));
+        let was_task = !labels.lines().any(snippets::is_snippet)
+            && tasks::primary_marker(body, labels.lines().any(tasks::builtin)).is_some();
+        let text = if to_task {
+            ensure!(!body.trim().is_empty(), "У записи нет текста для задачи");
+            tasks::prepared(body, tags)
+        } else if was_task && (to_snippet || remove_implicit) {
+            Cow::Owned(tasks::unassign(body, &mut Vec::new()))
+        } else {
+            Cow::Borrowed(body)
+        };
+        if to_snippet {
+            ensure!(!text.trim().is_empty(), "У записи нет текста для сниппета");
+        }
+        Self::new(&text, tags).apply(tx, id, &text)
+    }
+
     pub fn apply(&self, tx: &rusqlite::Transaction<'_>, id: i64, body: &str) -> Result<()> {
         super::versions::remember(
             tx,
@@ -56,7 +96,7 @@ impl TagIndex {
             &self.labels,
             self.manual_count,
         )?;
-        super::links::move_tasks(tx, id, body, self.syntax.is_some())?;
+        super::links::move_tasks(tx, id, body, self)?;
         let n = tx.execute(
             "UPDATE entries SET manual_tag_count=?,syntax=? WHERE id=?",
             params![self.manual_count, self.syntax, id],
@@ -139,9 +179,10 @@ pub(super) fn scan_tags(db: &Connection, active: bool) -> Result<Tagged> {
     let mut entries = 0;
     while let Some(row) = rows.next()? {
         // Count each tagged entry once, regardless of how many branches it uses.
-        entries += 1;
+        let labels = row.get_ref(1)?.as_str()?;
+        entries += usize::from(!labels.lines().all(crate::tags::builtin));
         let id = row.get(0)?;
-        for tag in row.get_ref(1)?.as_str()?.lines() {
+        for tag in labels.lines() {
             tree.add(id, tag);
         }
     }

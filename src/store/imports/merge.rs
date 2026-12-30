@@ -22,7 +22,7 @@ impl Source {
             .db
             .query_row(
                 "SELECT e.folder FROM entries e JOIN content c ON c.rowid=e.id
-             WHERE e.id=? AND e.starred=? AND e.syntax IS NULL AND c.tags='' AND c.body=?",
+             WHERE e.id=? AND e.starred=? AND e.syntax IS NULL AND stash_untagged(c.tags) AND c.body=?",
                 params![self.id, self.starred, original],
                 |r| r.get(0),
             )
@@ -102,7 +102,7 @@ impl Store {
         }
         let mut stmt = self.db.prepare(
             "SELECT c.body,e.folder,e.starred FROM entries e JOIN content c ON c.rowid=e.id
-             WHERE e.id=? AND e.syntax IS NULL AND c.tags=''
+             WHERE e.id=? AND e.syntax IS NULL AND stash_untagged(c.tags)
                AND e.id NOT IN (SELECT entry_id FROM shelves)",
         )?;
         for &id in ids {

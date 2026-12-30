@@ -260,14 +260,13 @@ impl App {
             };
             let (source, job) = self.import.take().unwrap();
             let section = entry_section(&job.draft.body, &job.draft.tags);
-            let file_only = job.draft.body.trim().is_empty();
             if result.is_err() && matches!(source, Source::Compose | Source::Edit) {
                 self.active_draft().files = job.files();
             }
             match source {
                 Source::Article => match result {
                     Ok(id) => {
-                        self.select_filter(Filter::Notes);
+                        self.select_filter(Filter::All);
                         self.changed();
                         if self.select_by_id(id) {
                             self.navigate(Page::Detail);
@@ -285,7 +284,7 @@ impl App {
                     }
                     Err(err) => self.error(err),
                 },
-                Source::Compose => self.saved_note(ctx, section, file_only, result),
+                Source::Compose => self.saved_note(ctx, section, result),
                 Source::Edit => self.saved_edit(ctx, section, result.map(|_| ())),
                 #[cfg(windows)]
                 Source::Capture => {

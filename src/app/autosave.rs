@@ -14,12 +14,11 @@ impl App {
         self.recover_text(0);
         let id = self.db.lock().unwrap().interrupted_edit();
         if let Ok(Some(id)) = id {
-            if let Some(item)=self.links.items().iter().find(|i|matches!(i.target,stash::store::links::Target::Note(n)|stash::store::links::Target::Snippet(n) if n==id)) {
-                let target=item.target;
-                self.open_target(target);
-                if self.rows.get(self.selected).is_some_and(|e|e.id==id) {
-                    self.edit_selected();
-                }
+            // The interrupted editor belongs to the entry regardless of
+            // its current type or which child checkboxes are indexed.
+            if self.select_feed_entry(id) {
+                self.navigate(Page::Detail);
+                self.edit_selected();
             }
         }
     }

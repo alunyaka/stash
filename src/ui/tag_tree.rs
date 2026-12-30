@@ -1,6 +1,6 @@
 //! Dropping a note adds one tag. Moving a tag branch requires confirmation.
 use super::*;
-use crate::store::TagMove;
+use crate::store::{tasks as task_tags, TagMove};
 use stash::snippets;
 use std::sync::Arc;
 
@@ -159,40 +159,8 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
     let assigning = dragging_notes(ui.ctx()).is_some()
         && (dragged_pin(app, ui.ctx()).is_none() || ui.rect_contains_pointer(ui.max_rect()));
     let mut target = None;
-    // Keep the immutable Snippets branch above the library links. Its
-    // languages have their own scroll area, leaving common tags in reach.
     let mut menu_shown = false;
-    let mut tag = rows(app, ui, colors, &mut target, Part::Root, &mut menu_shown);
-    if app.expanded_tags.contains(snippets::ROOT) {
-        let row = ui.spacing().interact_size.y + 1.;
-        let reserve = row * 5. + list::SECTION_HEIGHT + 14.;
-        let height = (((ui.available_height() - reserve) * 0.70 / row)
-            .floor()
-            .clamp(2., 16.))
-            * row;
-        let language = ScrollArea::vertical()
-            .id_salt("languages")
-            .max_height(height)
-            .min_scrolled_height(0.)
-            .show(ui, |ui| {
-                if moving_tag || assigning {
-                    scroll_at_edge(ui);
-                }
-                rows(
-                    app,
-                    ui,
-                    colors,
-                    &mut target,
-                    Part::Languages,
-                    &mut menu_shown,
-                )
-            })
-            .inner;
-        tag = language.or(tag);
-    }
-    list::library_links(app, ui, false);
-    search::pinned(app, ui, colors);
-    ui.add_space(8.);
+    let mut tag = None;
     // Unfold immediately for drops, including fast drags released on this frame.
     // Leave the user's choice intact when the operation ends.
     let openness = if moving_tag || assigning {
@@ -233,9 +201,12 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
     } else {
         list::tags_header(app, ui, colors)
     };
+    if ui.spacing().interact_size.y > 35. {
+        ui.add_space(3.);
+    }
     let height = ui.available_height() * openness;
     if height >= 1. {
-        let common = ScrollArea::vertical()
+        ScrollArea::vertical()
             .id_salt("tags")
             .min_scrolled_height(0.)
             .max_height(height)
@@ -245,10 +216,38 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
                 if moving_tag || assigning {
                     scroll_at_edge(ui);
                 }
-                rows(app, ui, colors, &mut target, Part::Shared, &mut menu_shown)
-            })
-            .inner;
-        tag = common.or(tag);
+                let mut section = |app: &mut App, ui: &mut Ui, group| {
+                    if let Some(path) = rows(app, ui, colors, &mut target, group, &mut menu_shown) {
+                        tag = Some(path);
+                    }
+                };
+                section(app, ui, Part::Tasks);
+                if app.expanded_tags.contains(task_tags::ROOT) {
+                    list::task_scopes(app, ui);
+                    section(app, ui, Part::TaskTags);
+                }
+                section(app, ui, Part::Snippets);
+                if app.expanded_tags.contains(snippets::ROOT) {
+                    section(app, ui, Part::Languages);
+                }
+                if app
+                    .tag_rows
+                    .last()
+                    .is_some_and(|row| row.part == Part::Shared)
+                {
+                    list::separator(
+                        ui,
+                        colors,
+                        if ui.spacing().interact_size.y > 35. {
+                            20.
+                        } else {
+                            10.
+                        },
+                    );
+                }
+                search::pinned(app, ui, colors);
+                section(app, ui, Part::Shared);
+            });
     }
     if !menu_shown {
         app.tag_menu.take();
@@ -272,18 +271,20 @@ pub(super) fn show(app: &mut App, ui: &mut Ui, colors: Palette) {
 }
 
 pub(crate) struct TagRow {
+    part: Part,
     index: usize,
     depth: usize,
     pinned: bool,
 }
 
 // Keep drop targets and the searchable catalog in their original order.
-// The display order is pins, Snippets (used languages first), other tags.
+// Build the visible order once per catalog refresh. The two permanent roots
+// precede user pins. Languages in use come before the optional empty ones.
 pub(crate) fn tag_rows(catalog: &crate::store::Catalog) -> Vec<TagRow> {
     let pins: std::collections::HashMap<_, _> = catalog
         .pinned_tags
         .iter()
-        .filter(|name| !snippets::builtin(name))
+        .filter(|name| !stash::tags::builtin(name))
         .enumerate()
         .map(|(i, name)| (name.as_str(), i))
         .collect();
@@ -306,30 +307,86 @@ pub(crate) fn tag_rows(catalog: &crate::store::Catalog) -> Vec<TagRow> {
             stack.last().copied().unwrap_or((normal, 0))
         };
         groups[group].push(TagRow {
+            part: part(name),
             index,
             depth: depth - base,
             pinned: pin.is_some(),
         });
         stack.push((group, base));
     }
-    groups.into_iter().flatten().collect()
+    let mut result: Vec<_> = groups.into_iter().flatten().collect();
+    result.sort_by_key(|row| row.part);
+    result
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Part {
-    Root,
+    Tasks,
+    TaskTags,
+    Snippets,
     Languages,
     Shared,
 }
 
 fn part(path: &str) -> Part {
-    if path.eq_ignore_ascii_case(snippets::ROOT) {
-        Part::Root
+    if task_tags::builtin(path) {
+        Part::Tasks
+    } else if path
+        .split_once('/')
+        .is_some_and(|(root, _)| task_tags::builtin(root))
+    {
+        Part::TaskTags
+    } else if path.eq_ignore_ascii_case(snippets::ROOT) {
+        Part::Snippets
     } else if snippets::is_snippet(path) {
         Part::Languages
     } else {
         Part::Shared
     }
+}
+
+/// Empty built-in languages remain available as drop targets and filters,
+/// but only when explicitly requested. Common tags stay within easy reach.
+fn languages_menu(ui: &mut Ui, c: Palette) -> bool {
+    let id = Id::new("all-languages");
+    let mut open = ui
+        .data(|data| data.get_temp::<bool>(id))
+        .unwrap_or_default();
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ui.spacing().interact_size.y));
+    let button = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if button.clicked() {
+        open = !open;
+        ui.data_mut(|data| data.insert_temp(id, open));
+    }
+    let hot = button.hovered() || button.has_focus();
+    list::rail_highlight(ui, id, rect, false, hot, c);
+    let label = if open {
+        "Скрыть пустые"
+    } else {
+        "Все языки"
+    };
+    button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    ui.painter().text(
+        rect.left_center() + vec2(45., 0.),
+        Align2::CENTER_CENTER,
+        if open {
+            icon::CARET_DOWN
+        } else {
+            icon::CARET_RIGHT
+        },
+        FontId::proportional(13.),
+        c.rail_muted,
+    );
+    list::line(
+        ui.painter(),
+        Rect::from_min_max(rect.min + vec2(64., 0.), rect.max),
+        label,
+        FontId::proportional(14.),
+        if hot { c.rail_title } else { c.rail_text },
+    );
+    open
 }
 
 fn rows(
@@ -344,6 +401,7 @@ fn rows(
     let mut action = None;
     let enabled = can_change(app);
     let mut hidden_under = None;
+    let mut show_unused = None;
     let mut in_target_branch = false;
     let reveal = if app
         .reveal_tag
@@ -360,37 +418,49 @@ fn rows(
     } else {
         None
     };
+    let start = app.tag_rows.partition_point(|row| row.part < group);
+    let end = app.tag_rows.partition_point(|row| row.part <= group);
+    let rows = &app.tag_rows[start..end];
     for (
         position,
         &TagRow {
             index,
             depth,
             pinned,
+            ..
         },
-    ) in app.tag_rows.iter().enumerate()
+    ) in rows.iter().enumerate()
     {
         let (name, count) = &app.catalog.tags[index];
-        if part(name) != group {
+        if group == Part::Languages
+            && *count == 0
+            && snippets::builtin(name)
+            && !*show_unused.get_or_insert_with(|| languages_menu(ui, colors))
+        {
             continue;
         }
         if hidden_under.is_some_and(|level| depth > level) {
             continue;
         }
         let path = name.to_lowercase();
-        let parent = app
-            .tag_rows
-            .get(position + 1)
-            .is_some_and(|next| next.depth > depth);
+        let parent = matches!(group, Part::Tasks | Part::Snippets)
+            || rows
+                .get(position + 1)
+                .is_some_and(|next| next.depth > depth);
         let expanded = app.expanded_tags.contains(&path);
         hidden_under = (parent && !expanded).then_some(depth);
-        let selected = if group == Part::Shared {
-            shared.as_ref() == Some(&path)
-        } else {
-            language.as_ref() == Some(&path)
-                || group == Part::Root && language.is_some() && !expanded
+        let selected = match group {
+            Part::Tasks => {
+                app.task_filter() && (!expanded || app.tasks.scope() == tasks::Scope::Active)
+            }
+            Part::Shared | Part::TaskTags => shared.as_ref() == Some(&path),
+            Part::Snippets | Part::Languages => {
+                language.as_ref() == Some(&path)
+                    || group == Part::Snippets && language.is_some() && !expanded
+            }
         };
-        let indent = depth.min(5) as f32 * 13.;
-        let height = ui.spacing().interact_size.y.min(33.);
+        let indent = depth.min(5) as f32 * 14.;
+        let height = ui.spacing().interact_size.y;
         let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         if reveal.as_ref() == Some(&path) {
             ui.scroll_to_rect(area, None);
@@ -405,8 +475,8 @@ fn rows(
         if !ui.is_rect_visible(area) {
             continue;
         }
-        let builtin = snippets::builtin(name);
-        let root = name.eq_ignore_ascii_case(snippets::ROOT);
+        let builtin = stash::tags::builtin(name);
+        let root = matches!(group, Part::Tasks | Part::Snippets);
         let over = ui.rect_contains_pointer(area);
         if over {
             in_target_branch = pinned;
@@ -421,7 +491,7 @@ fn rows(
         let mut glyph = if app.catalog.has_children(index) {
             icon::FOLDER_SIMPLE
         } else {
-            icon::TAG_SIMPLE
+            icon::HASH
         };
         if parent {
             label.min.x += indent + 19.;
@@ -513,7 +583,9 @@ fn rows(
                     } else if grip_hot {
                         ui.label("Перетащите за булавку, чтобы изменить порядок тегов");
                     } else {
-                        let hint = if root {
+                        let hint = if group == Part::Tasks {
+                            "Перетащите сюда запись, чтобы превратить её в задачу"
+                        } else if root {
                             "Перетащите сюда запись, чтобы определить язык автоматически"
                         } else if name.eq_ignore_ascii_case("snippets/text") {
                             "Перетащите сюда запись, чтобы сохранить её как текст без подсветки"
@@ -526,7 +598,7 @@ fn rows(
                         };
                         ui.label(format!("#{name}\n{hint}"));
                         if !builtin {
-                            ui.label("Щелчок — обзор тега. Ctrl+щелчок — фильтр в разделе");
+                            ui.label("Alt+щелчок — обзор тега. Ctrl+щелчок — фильтр в разделе");
                         }
                     }
                 });
@@ -534,14 +606,18 @@ fn rows(
         }
         let p = ui.painter();
         list::rail_highlight(ui, id, area, selected, hovered || menu_here, colors);
-        let icon_color = if selected || (root && hovered) {
+        let icon_color = if group == Part::Snippets {
+            if Rgba::from(colors.rail).intensity() < 0.5 {
+                Color32::from_rgb(152, 189, 217)
+            } else {
+                Color32::from_rgb(74, 109, 147)
+            }
+        } else if group == Part::Tasks || selected {
             colors.rail_accent
         } else if hovered {
             colors.rail_title
-        } else if root {
-            colors.rail_text
         } else {
-            colors.rail_muted
+            theme::mix(colors.rail_text, colors.rail_muted, 25)
         };
         if parent {
             let center = area.left_center() + vec2(indent + 9., 0.);
@@ -561,21 +637,23 @@ fn rows(
                     icon::CARET_RIGHT
                 },
                 FontId::proportional(12.),
-                icon_color,
+                colors.rail_muted,
             );
         }
         // Reserve the same gutter on every level, including leaves.
-        let x = indent + 27.;
-        let badge = if root {
-            tag_icons::Mark::Glyph(icon::CODE_BLOCK)
+        let x = indent + 32.;
+        let badge = if group == Part::Tasks {
+            tag_icons::Mark::Glyph(icon::CHECK_SQUARE)
+        } else if group == Part::Snippets {
+            tag_icons::Mark::Glyph(icon::CODE)
         } else if builtin {
             tag_icons::Mark::Glyph(icon::FILE_CODE)
         } else {
             tag_icons::get(ui.ctx(), name).unwrap_or(tag_icons::Mark::Glyph(glyph))
         };
-        badge.paint(ui, area.left_center() + vec2(x, 0.), 17., icon_color);
+        badge.paint(ui, area.left_center() + vec2(x, 0.), 20., icon_color);
         let leaf = if root {
-            "Сниппеты"
+            name.as_str()
         } else if builtin {
             let key = name.rsplit('/').next().unwrap_or(name);
             snippets::SYNTAXES
@@ -612,26 +690,36 @@ fn rows(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(name)
         };
-        let show_count = root || *count > 0;
+        let count = if group == Part::Tasks {
+            app.tasks.open_count()
+        } else {
+            *count
+        };
+        let size = if area.width() < 184. || depth > 0 {
+            14.5
+        } else {
+            16.
+        };
+        let show_count = root || count > 0;
         let gutter = if pinned {
-            46.
+            48.
         } else if show_count {
-            30.
+            36.
         } else {
             8.
         };
         list::line(
             p,
-            Rect::from_min_max(area.min + vec2(x + 17., 0.), area.max - vec2(gutter, 0.)),
+            Rect::from_min_max(area.min + vec2(x + 20., 0.), area.max - vec2(gutter, 0.)),
             leaf,
             if selected {
-                bold_font(14.5)
+                bold_font(size)
             } else {
-                FontId::proportional(14.5)
+                FontId::proportional(size)
             },
             if selected || hovered {
                 colors.rail_title
-            } else if *count == 0 && !root {
+            } else if count == 0 && !root {
                 colors.rail_muted
             } else {
                 colors.rail_text
@@ -641,11 +729,15 @@ fn rows(
             continue;
         }
         p.text(
-            area.right_center() - vec2(10., 0.),
+            area.right_center() - vec2(13., 0.),
             Align2::RIGHT_CENTER,
             count,
-            FontId::proportional(12.),
-            colors.rail_muted,
+            FontId::proportional(13.5),
+            if selected {
+                colors.rail_text
+            } else {
+                colors.rail_muted
+            },
         );
     }
     if let Some((choice, source)) = action {
@@ -655,17 +747,23 @@ fn rows(
 }
 
 pub(super) fn scroll_at_edge(ui: &Ui) {
-    let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else {
+    let Some(mut pos) = ui.input(|i| i.pointer.hover_pos()) else {
         return;
     };
     let view = ui.clip_rect();
+    // Dragging through the fixed footer should still reveal more tags.
+    if pos.y > view.bottom() && pos.y <= ui.ctx().screen_rect().bottom() {
+        pos.y = view.bottom();
+    }
     if !view.contains(pos) {
         return;
     }
-    let edge = 21_f32.min(view.height() / 3.);
+    // Stop before the centre of a fully visible target: moving from the
+    // footer back onto it must not scroll the next tag under the pointer.
+    let edge = 15_f32.min(view.height() / 3.);
     let speed = (edge - (pos.y - view.top())).max(0.) - (edge - (view.bottom() - pos.y)).max(0.);
     if speed != 0. {
-        let dy = speed * 18. * ui.input(|i| i.stable_dt.min(0.05));
+        let dy = speed * 18. * ui.input(|i| i.stable_dt.min(0.03));
         ui.scroll_with_delta_animation(vec2(0., dy), style::ScrollAnimation::none());
         ui.ctx().request_repaint();
     }
@@ -716,7 +814,9 @@ fn drag_notes(app: &mut App, ui: &Ui, ids: &[i64], target: Option<Target>, color
             text = format!("{}  Уже есть #{path}", icon::CHECK);
             colors.rail_muted
         } else {
-            text = if snippets::builtin(path) {
+            text = if task_tags::builtin(path) {
+                format!("{}  Превратить в задачу", icon::CHECK_SQUARE)
+            } else if snippets::builtin(path) {
                 format!("{}  Назначить #{path}", icon::CODE_BLOCK)
             } else {
                 format!("{}  Добавить #{path}", icon::PLUS)

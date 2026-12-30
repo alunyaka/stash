@@ -64,6 +64,9 @@ pub(crate) struct Edit {
     pub original: Entry,
     pub draft: Draft,
     pub tags: String,
+    // A checkbox typed midway through an autosave session is not an
+    // instruction to remove a task tag that was never in the tag field.
+    had_task_tag: bool,
 }
 
 impl Edit {
@@ -85,7 +88,7 @@ impl Edit {
         self.draft.body != self.original.body
             || self.draft.snippet_title != self.original.snippet_title
             || self.draft.starred != self.original.starred
-            || self.tags != self.original.manual_tags().join(" ")
+            || self.tags != App::editor_tags(&self.original)
             || self.files_changed()
     }
 }
@@ -267,7 +270,7 @@ impl App {
             selection: None,
             range_anchor: None,
             query: String::new(),
-            filter: Filter::Notes,
+            filter: Filter::All,
             include_nested: true,
             expanded_tags: HashSet::new(),
             reveal_tag: None,
@@ -389,8 +392,8 @@ impl App {
         match result {
             Ok((links, tasks, catalog)) => {
                 self.links = Arc::new(links);
-                self.sync_tabs();
                 self.tasks.replace(tasks);
+                self.sync_tabs();
                 self.next_reminder = self.tasks.next_time(None);
                 if catalog.icons != self.catalog.icons {
                     self.icons.invalidate();
@@ -516,7 +519,12 @@ impl App {
                 .map(|tag| format!("#{tag}"))
                 .unwrap_or_default();
             self.file_browser = ui::Files::default();
-            self.file_browser.set_query(tag);
+            if self.page == Page::Gallery {
+                self.file_browser.archive = self.gallery.archive;
+                self.file_browser.set_query(self.gallery.query.clone());
+            } else {
+                self.file_browser.set_query(tag);
+            }
             self.navigate(Page::Files);
         }
     }
@@ -554,6 +562,10 @@ impl App {
         if !self.editing() && !self.edit_tags && !self.moving() {
             self.end_selection();
             self.gallery = ui::Gallery::default();
+            if self.page == Page::Files {
+                self.gallery.query = self.file_browser.query.clone();
+                self.gallery.archive = self.file_browser.archive;
+            }
             self.navigate(Page::Gallery);
         }
     }
@@ -617,17 +629,24 @@ impl App {
         };
         query_tokens(query)
             .filter_map(|s| s.strip_prefix('#'))
-            .find(|s| !s.is_empty() && !stash::snippets::is_snippet(s))
+            .find(|s| {
+                !s.is_empty() && !stash::snippets::is_snippet(s) && !crate::store::tasks::builtin(s)
+            })
     }
 
     pub(crate) fn open_notes(&mut self) {
-        let switch = matches!(self.page, Page::Tasks | Page::Files | Page::Tag)
-            || self.filter == Filter::Snippets;
-        let shared = switch.then(|| self.shared_tag()).flatten();
-        self.query = shared.map(|tag| format!("#{tag}")).unwrap_or_default();
-        self.filter = Filter::Notes;
-        self.include_nested = true;
-        self.filter_changed();
+        self.select_filter(Filter::All);
+    }
+
+    pub(crate) fn open_tasks(&mut self) {
+        if self.editing() || self.edit_tags || self.tasks.editing() || self.moving() {
+            return;
+        }
+        let tag = self.shared_tag().unwrap_or_default().to_owned();
+        self.end_selection();
+        self.tasks.reset_filters();
+        self.tasks.tag = tag;
+        self.navigate(Page::Tasks);
     }
 
     pub fn toggle_tag(&mut self, query: String) {
@@ -635,24 +654,28 @@ impl App {
             return;
         }
         let path = query.trim_start_matches('#');
+        if crate::store::tasks::builtin(path) {
+            if self.page == Page::Tasks {
+                self.open_notes();
+            } else {
+                self.open_tasks();
+            }
+            return;
+        }
         if stash::snippets::is_snippet(path) {
             let shared = self.shared_tag().map(str::to_owned);
-            self.query = if matches!(self.page, Page::List | Page::Detail | Page::Compose)
+            let clear = matches!(self.page, Page::List | Page::Detail | Page::Compose)
                 && self
                     .snippet_scope()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(path))
-            {
-                String::new()
-            } else {
-                query
-            };
+                    .is_some_and(|s| s.eq_ignore_ascii_case(path));
+            self.query = if clear { String::new() } else { query };
             if let Some(tag) = shared {
                 if !self.query.is_empty() {
                     self.query.push(' ');
                 }
                 self.query.push_str(&format!("#{tag}"));
             }
-            self.filter = Filter::Snippets;
+            self.filter = if clear { Filter::All } else { Filter::Snippets };
         } else if self.page == Page::Tasks {
             self.tasks.toggle_tag(path);
             return;
@@ -689,7 +712,7 @@ impl App {
             } else {
                 self.query = query;
             }
-            self.filter = Filter::Notes;
+            self.filter = Filter::All;
         }
         self.include_nested = true;
         self.filter_changed();
@@ -699,7 +722,10 @@ impl App {
         self.filter != Filter::Untagged
             && query_tokens(&self.query)
                 .filter_map(|token| token.strip_prefix('#'))
-                .any(|path| self.catalog.is_parent(path))
+                .any(|path| {
+                    !path.eq_ignore_ascii_case(stash::snippets::ROOT)
+                        && self.catalog.is_parent(path)
+                })
     }
 
     pub fn filter_changed(&mut self) {
@@ -737,30 +763,30 @@ impl App {
     }
 
     pub(crate) fn snippet_scope(&self) -> Option<&str> {
-        if self.filter != Filter::Snippets {
+        if !matches!(self.filter, Filter::All | Filter::Snippets) {
             return None;
         }
-        Some(
-            query_tokens(&self.query)
-                .filter_map(|s| s.strip_prefix('#'))
-                .find(|s| stash::snippets::is_snippet(s))
-                .unwrap_or(stash::snippets::ROOT),
-        )
+        query_tokens(&self.query)
+            .filter_map(|s| s.strip_prefix('#'))
+            .find(|s| stash::snippets::is_snippet(s))
+            .or((self.filter == Filter::Snippets).then_some(stash::snippets::ROOT))
     }
 
     pub fn navigate(&mut self, page: Page) {
-        // Only a fresh draft inherits the selected snippet language. Going
+        // Only a fresh draft inherits the selected tags. Going
         // back without typing should not leave a new, invisible draft behind.
         if page == Page::Compose
             && matches!(self.page, Page::List | Page::Detail)
             && !self.editing()
             && !self.has_draft()
         {
-            if let Some(path) = self.snippet_scope() {
-                self.draft_tags = match self.shared_tag() {
-                    Some(tag) => format!("{path} {tag}"),
-                    None => path.to_owned(),
-                };
+            let inherited: Vec<_> = self
+                .snippet_scope()
+                .into_iter()
+                .chain(self.shared_tag())
+                .collect();
+            if !inherited.is_empty() {
+                self.draft_tags = inherited.join(" ");
                 self.preset_snippet = Some(self.draft_tags.clone());
             }
         }
@@ -814,6 +840,19 @@ impl App {
             self.queue_checkpoint();
             self.end_selection();
         }
+        if page == Page::Tasks && self.page != Page::Tasks && !self.live.from_tasks {
+            self.focus_mode = false;
+        }
+        if page == Page::Tasks && (self.filter != Filter::All || !self.query.is_empty()) {
+            // The task list uses its own filters. Its reader uses the same
+            // paged library as the feed, including for older source notes.
+            self.query.clear();
+            self.filter = Filter::All;
+            self.include_nested = true;
+            self.limit = PAGE_SIZE;
+            self.first_row = None;
+            self.refresh();
+        }
         self.page = page;
         self.focus = true;
         self.scroll = true;
@@ -826,8 +865,47 @@ impl App {
         self.live.locked()
     }
 
+    pub(crate) fn task_in_reader(&self) -> bool {
+        self.page == Page::Tasks
+            && self
+                .rows
+                .get(self.selected)
+                .and_then(|row| self.primary_task(row))
+                .is_some_and(|t| {
+                    self.tasks.current_target()
+                        == Some(stash::store::links::Target::Task(t.entry_id, t.marker))
+                })
+    }
+
+    pub(crate) fn task_filter(&self) -> bool {
+        self.page == Page::Tasks || self.live.from_tasks
+    }
+
     pub fn editing(&self) -> bool {
         self.edit.is_some()
+    }
+
+    pub(crate) fn primary_task(&self, row: &Entry) -> Option<&crate::store::tasks::Task> {
+        // The index is built from the full source. Standalone tasks have
+        // no second note identity, even when a list preview is truncated.
+        let task = self.tasks.first_for_entry(row.id)?;
+        (row.syntax.is_none()
+            && self
+                .links
+                .get(stash::store::links::Target::Note(row.id))
+                .is_none())
+        .then_some(task)
+    }
+
+    pub(crate) fn editor_tags(row: &Entry) -> String {
+        let mut tags = row.manual_tags().to_vec();
+        if row.syntax.is_none()
+            && crate::store::tasks::primary(&row.body, &row.tags)
+            && !tags.iter().any(|t| crate::store::tasks::builtin(t))
+        {
+            tags.push(crate::store::tasks::ROOT.to_owned());
+        }
+        tags.join(" ")
     }
 
     pub fn edit_selected(&mut self) {
@@ -869,11 +947,15 @@ impl App {
         let tags = if self.edit_tags {
             self.detail_tags.clone()
         } else {
-            original.manual_tags().join(" ")
+            Self::editor_tags(&original)
         };
+        let from_tasks = self.page == Page::Tasks;
         self.show_page(Page::Compose);
+        self.live.from_tasks = from_tasks;
         let slot = original.id;
         self.edit = Some(Edit {
+            had_task_tag: original.syntax.is_none()
+                && crate::store::tasks::primary(&original.body, &original.tags),
             original,
             draft,
             tags,
@@ -891,12 +973,19 @@ impl App {
     fn finish_edit(&mut self, ctx: &Context) {
         if self.live.saved() {
             if let Some(e) = &self.edit {
-                self.follow_conversion(entry_section(&e.original.body, &e.original.tags));
+                let section = entry_section(&e.original.body, &e.original.tags);
+                let tags = e.original.tags.clone();
+                self.follow_conversion(section, &tags);
             }
         }
         if self.live.from_new {
             self.disable_schedule = false;
         }
+        let task_origin = self
+            .live
+            .from_tasks
+            .then(|| self.edit.as_ref().map(|e| e.original.id))
+            .flatten();
         self.live = Default::default();
         if let Some(edit) = &self.edit {
             self.forget_draft(edit.original.id);
@@ -909,6 +998,13 @@ impl App {
             .retain(|err| !err.starts_with("Изменения не сохранены."));
         self.show_page(Page::Detail);
         self.changed();
+        if task_origin.is_some_and(|id| {
+            self.rows
+                .get(self.selected)
+                .is_some_and(|row| row.id == id && self.primary_task(row).is_some())
+        }) {
+            self.show_page(Page::Tasks);
+        }
     }
 
     fn blocked_replacement(&self) -> bool {
@@ -928,16 +1024,12 @@ impl App {
             return;
         };
         edit.draft.tags = parse_tags(&edit.tags);
-        let prepared = if stash::snippets::language(&edit.draft.body, &edit.draft.tags).is_some() {
-            edit.draft.body.clone()
-        } else {
-            ui::task_input::prepare(
-                &edit.draft.body,
-                Some(&edit.original.body),
-                self.live.from_new && !self.disable_schedule,
-                chrono::Local::now().naive_local(),
-            )
-        };
+        let prepared = prepared_body(
+            &edit.draft.body,
+            &mut edit.draft.tags,
+            Some((&edit.original, edit.had_task_tag)),
+            self.live.from_new && !self.disable_schedule,
+        );
         if edit.files_changed() && !edit.draft.files.is_empty() {
             let id = edit.original.id;
             self.import_draft(ctx, prepared, SaveTo::Edit(id));
@@ -958,7 +1050,10 @@ impl App {
         match result {
             Ok(()) => {
                 self.thumbnails.clear();
-                self.follow_conversion(section);
+                if let Some(edit) = &self.edit {
+                    let tags = edit.draft.tags.clone();
+                    self.follow_conversion(section, &tags);
+                }
                 self.finish_edit(ctx);
                 self.say("Изменения сохранены");
             }
@@ -1201,6 +1296,18 @@ impl App {
                     self.end_selection();
                 }
                 self.review.remember(&[path.to_owned()]);
+                if crate::store::tasks::builtin(path) || stash::snippets::is_snippet(path) {
+                    let section = if crate::store::tasks::builtin(path) {
+                        Filter::All
+                    } else {
+                        Filter::Snippets
+                    };
+                    let mut tags = vec![path.to_owned()];
+                    if let Some(tag) = self.shared_tag() {
+                        tags.push(tag.to_owned());
+                    }
+                    self.follow_conversion(section, &tags);
+                }
                 self.changed();
                 self.undo = point.map(|p| Undo::Triage(p, ids[0]));
                 if ids.len() == 1 {
@@ -1416,12 +1523,23 @@ impl App {
 
     // Follow the edited entry when a change adds or removes its reserved
     // snippet tag. Otherwise keep the active searches and shelf untouched.
-    fn follow_conversion(&mut self, section: Filter) {
-        if matches!(self.filter, Filter::Notes | Filter::Snippets) && self.filter != section {
-            self.filter = section;
-            self.first_row = None;
-            self.query.clear();
-            self.include_nested = true;
+    fn follow_conversion(&mut self, section: Filter, tags: &[String]) {
+        if let Some(scope) = self.snippet_scope() {
+            let scope = scope.to_lowercase();
+            if section != Filter::Snippets
+                || (scope != stash::snippets::ROOT
+                    && !tags.iter().any(|t| {
+                        t.to_lowercase() == scope
+                            || self.include_nested
+                                && t.to_lowercase().starts_with(&format!("{scope}/"))
+                    }))
+            {
+                self.new_entry_scope(section, tags);
+                self.end_selection();
+            }
+        } else if matches!(self.filter, Filter::Notes | Filter::Snippets) && self.filter != section
+        {
+            self.new_entry_scope(section, tags);
             self.end_selection();
         }
     }
@@ -1439,11 +1557,15 @@ impl App {
             .db
             .lock()
             .unwrap()
-            .reversible(|db| db.set_tags(id, &tags));
+            .reversible(|db| db.set_editor_tags(id, &tags));
         match result {
             Ok(((), point)) => {
                 self.edit_tags = false;
-                self.follow_conversion(section);
+                self.follow_conversion(section, &tags);
+                if self.page == Page::Tasks && !tags.iter().any(|t| crate::store::tasks::builtin(t))
+                {
+                    self.navigate(Page::Detail);
+                }
                 self.review.remember(&tags);
                 self.changed();
                 self.undo = point.map(|p| Undo::Triage(p, id));
@@ -1483,79 +1605,74 @@ impl App {
             return;
         }
         self.draft.tags = parse_tags(&self.draft_tags);
-        let prepared = if stash::snippets::language(&self.draft.body, &self.draft.tags).is_some() {
-            self.draft.body.clone()
-        } else {
-            ui::task_input::prepare(
-                &self.draft.body,
-                None,
-                !self.disable_schedule,
-                chrono::Local::now().naive_local(),
-            )
-        };
+        let prepared = prepared_body(
+            &self.draft.body,
+            &mut self.draft.tags,
+            None,
+            !self.disable_schedule,
+        );
         if !self.draft.files.is_empty() {
             self.import_draft(ctx, prepared, SaveTo::New);
             return;
         }
         let original = std::mem::replace(&mut self.draft.body, prepared);
         let section = entry_section(&self.draft.body, &self.draft.tags);
-        let file_only = self.draft.body.trim().is_empty();
         let result = self.db.lock().unwrap().insert(&self.draft);
         self.draft.body = original;
-        self.saved_note(ctx, section, file_only, result);
+        self.saved_note(ctx, section, result);
     }
 
-    fn keeps_snippet_filter(&self, tags: &[String]) -> bool {
-        self.snippet_scope().is_some_and(|scope| {
-            let scope = scope.to_lowercase();
-            tags.iter().any(|tag| {
-                tag.eq_ignore_ascii_case(&scope)
-                    || self.include_nested && tag.to_lowercase().starts_with(&format!("{scope}/"))
+    // Keep only the selected tags that still match the new entry. Search
+    // words and source filters can otherwise hide a successful autosave.
+    fn new_entry_scope(&mut self, section: Filter, tags: &[String]) {
+        let matches = |tag: &&str| {
+            let key = tag.to_lowercase();
+            tags.iter().any(|s| {
+                s.to_lowercase() == key
+                    || (self.include_nested || key == stash::snippets::ROOT)
+                        && s.to_lowercase().starts_with(&format!("{key}/"))
             })
-        })
+        };
+        let snippet = self
+            .snippet_scope()
+            .filter(|_| section == Filter::Snippets)
+            .filter(matches);
+        let shared = self.shared_tag().filter(matches);
+        let query = snippet
+            .into_iter()
+            .chain(shared)
+            .map(|s| format!("#{s}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.reveal_tag = snippet.map(str::to_lowercase);
+        if self.reveal_tag.is_none() {
+            self.filter = Filter::All;
+        }
+        self.query = query;
+        self.first_row = None;
+        self.limit = PAGE_SIZE;
     }
 
-    fn saved_note(
-        &mut self,
-        ctx: &Context,
-        section: Filter,
-        file_only: bool,
-        result: anyhow::Result<i64>,
-    ) {
+    fn reveal_created(&mut self, id: i64) {
+        if !self.select_by_id(id) && (!self.query.is_empty() || self.filter != Filter::All) {
+            self.filter = Filter::All;
+            self.query.clear();
+            self.include_nested = true;
+            self.first_row = None;
+            self.refresh();
+            self.select_by_id(id);
+        }
+    }
+
+    fn saved_note(&mut self, ctx: &Context, section: Filter, result: anyhow::Result<i64>) {
         match result {
             Ok(id) => {
-                let keep_scope = self.keeps_snippet_filter(&self.draft.tags);
+                let tags = std::mem::take(&mut self.draft.tags);
+                self.new_entry_scope(section, &tags);
                 self.reset_draft(ctx);
-                if keep_scope {
-                    // First use moves an empty language up the sidebar.
-                    self.reveal_tag = self.snippet_scope().map(str::to_lowercase);
-                } else {
-                    self.query.clear();
-                }
-                if section == Filter::All {
-                    // A pure task or file belongs to its own section. Going
-                    // back should still show the ordinary notes.
-                    self.filter = Filter::Notes;
-                    self.first_row = None;
-                    self.limit = PAGE_SIZE;
-                    self.navigate(Page::List);
-                    self.changed();
-                    if file_only {
-                        self.open_files();
-                        self.say("Вложения сохранены");
-                    } else {
-                        self.tasks.show_saved(id);
-                        self.navigate(Page::Tasks);
-                        self.say("Задачи сохранены");
-                    }
-                    return;
-                }
-                self.filter = section;
-                self.first_row = None;
-                self.limit = PAGE_SIZE;
                 self.navigate(Page::List);
                 self.changed();
-                self.select_by_id(id);
+                self.reveal_created(id);
                 ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("query")));
                 self.say("Запись сохранена");
             }
@@ -1629,7 +1746,7 @@ impl App {
         } else if self.page == Page::Search && self.library_search.dismiss_panel() {
             self.focus = true;
         } else if self.page == Page::Tag {
-            self.select_filter(Filter::Notes);
+            self.select_filter(Filter::All);
         } else if self.page == Page::Files && self.file_browser.preview.is_some() {
             if !self
                 .file_browser
@@ -1664,6 +1781,7 @@ impl App {
                 // Keep unrelated filters, the selected record and draft fields intact.
                 self.reload_catalog();
                 self.query = remap_query(&self.query, &plan, &self.catalog);
+                self.gallery.query = remap_query(&self.gallery.query, &plan, &self.catalog);
                 self.trail.clear();
                 self.future.clear();
                 self.destination = None;
@@ -1806,7 +1924,7 @@ impl App {
                         self.show(ctx, self.page);
                     } else {
                         self.show(ctx, Page::List);
-                        self.select_filter(Filter::Notes);
+                        self.select_filter(Filter::All);
                     }
                 }
                 Action::Capture {
@@ -2246,18 +2364,17 @@ impl App {
                 self.focus = true;
             }
         } else if self.page == Page::Tasks {
-            if ctrl(Key::N) {
+            if self.task_in_reader() && ctrl(Key::E) {
+                self.edit_selected();
+            } else if ctrl(Key::N) {
                 self.tasks.new_task(ctx);
             } else if ctrl(Key::F) {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::new("task-search")));
             }
         } else if self.page == Page::Tag {
             if ctrl(Key::N) {
-                if !self.has_draft() {
-                    self.draft_tags = self.query.trim_start_matches('#').to_owned();
-                    self.preset_snippet = Some(self.draft_tags.clone());
-                }
-                self.open_notes();
+                self.filter = Filter::All;
+                self.filter_changed();
                 self.navigate(Page::Compose);
             } else if ctrl(Key::F) {
                 self.focus = true;
@@ -2521,6 +2638,35 @@ impl eframe::App for App {
     }
 }
 
+/// Live, explicit and file-backed saves must publish identical task Markdown.
+/// Keep the editing buffer untouched so the caret and undo history stay valid.
+fn prepared_body(
+    body: &str,
+    tags: &mut Vec<String>,
+    previous: Option<(&Entry, bool)>,
+    auto: bool,
+) -> String {
+    use crate::store::tasks;
+    if previous.is_some_and(|(_, had)| had) && !tags.iter().any(|s| tasks::builtin(s)) {
+        return tasks::unassign(body, tags);
+    }
+    if stash::snippets::language(body, tags).is_some() {
+        return body.to_owned();
+    }
+    if previous.is_some_and(|(entry, had)| {
+        !had && entry.tags.iter().any(|s| tasks::builtin(s)) && entry.manual_tags() == tags
+    }) {
+        return body.to_owned();
+    }
+    let body = tasks::prepare_entry(body, tags);
+    ui::task_input::prepare(
+        &body,
+        previous.map(|(e, _)| e.body.as_str()),
+        auto,
+        chrono::Local::now().naive_local(),
+    )
+}
+
 fn entry_section(body: &str, tags: &[String]) -> Filter {
     if stash::snippets::language(body, tags).is_some() {
         Filter::Snippets
@@ -2608,11 +2754,29 @@ pub(crate) fn copy_entry(ctx: &Context, entry: &Entry) -> Result<&'static str, &
 }
 
 pub fn parse_tags(tags: &str) -> Vec<String> {
-    tags.split(|c: char| c.is_whitespace() || c == ',')
+    let mut parsed: Vec<_> = tags
+        .split(|c: char| c.is_whitespace() || c == ',')
         .map(|t| t.trim_start_matches('#'))
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .collect()
+        .collect();
+    // The last explicit type wins, including when pasted as plain text.
+    let is_task = |s: &String| crate::store::tasks::builtin(s);
+    if parsed.iter().any(is_task) && parsed.iter().any(|t| stash::snippets::is_snippet(t)) {
+        let task = parsed
+            .iter()
+            .rev()
+            .find(|s| is_task(s) || stash::snippets::is_snippet(s))
+            .is_some_and(is_task);
+        parsed.retain(|s| {
+            if task {
+                !stash::snippets::is_snippet(s)
+            } else {
+                !is_task(s)
+            }
+        });
+    }
+    parsed
 }
 
 #[cfg(test)]

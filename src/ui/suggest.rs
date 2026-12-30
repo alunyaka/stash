@@ -120,7 +120,7 @@ impl Menu {
         }
         // Enter after an exact #snippets/c or #snippets/js should not turn
         // that tag into #snippets/cpp or #snippets/json.
-        if snippets::builtin(&prefix)
+        if stash::tags::builtin(&prefix)
             && prefix.eq_ignore_ascii_case(fragment.trim_start_matches('#'))
         {
             return None;
@@ -130,7 +130,8 @@ impl Menu {
         let mut choices: Vec<_> = tags
             .iter()
             .filter(|(tag, _)| {
-                (!snippets::is_snippet(tag) || (!task && (languages || !tag.contains('/'))))
+                (!task || !crate::store::tasks::builtin(tag))
+                    && (!snippets::is_snippet(tag) || (!task && (languages || !tag.contains('/'))))
                     && (prefix.is_empty() || tag.to_lowercase().starts_with(&prefix))
             })
             .map(|(tag, _)| if hash { format!("#{tag}") } else { tag.clone() })
@@ -238,11 +239,16 @@ impl Menu {
         let replacement = self.choices.replacement(self.selected);
         let chosen = replacement.as_ref();
         text.delete_char_range(self.span.clone());
-        let previous = (self.source == Source::Manual && snippets::is_snippet(chosen))
+        let system = |t: &str| snippets::is_snippet(t) || crate::store::tasks::builtin(t);
+        let previous = (self.source == Source::Manual && system(chosen))
             .then(|| crate::app::parse_tags(text))
-            .filter(|tags| tags.iter().any(|t| snippets::is_snippet(t)));
+            .filter(|tags| tags.iter().any(|t| system(t)));
         let position = if let Some(mut tags) = previous {
-            snippets::assign(&mut tags, chosen);
+            if crate::store::tasks::builtin(chosen) {
+                crate::store::tasks::assign(&mut tags);
+            } else {
+                snippets::assign(&mut tags, chosen);
+            }
             *text = tags.join(" ");
             text.chars().count()
         } else {

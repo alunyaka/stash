@@ -187,7 +187,7 @@ impl Faces {
         } else if style.strong > 0 || style.heading.is_some() {
             format.font_id = self.bold.clone();
             format.font_id.size *= match style.heading {
-                Some(HeadingLevel::H1) => 1.5,
+                Some(HeadingLevel::H1) => 2.0625,
                 Some(HeadingLevel::H2) => 1.3,
                 Some(_) => 1.12,
                 None => 1.,

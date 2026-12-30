@@ -9,8 +9,13 @@ pub(crate) struct Review {
 
 impl Review {
     pub(super) fn remember(&mut self, tags: &[String]) {
-        if !tags.is_empty() && !tags.iter().any(|t| stash::snippets::is_snippet(t)) {
-            self.last = tags.to_vec();
+        let ordinary: Vec<_> = tags
+            .iter()
+            .filter(|s| !stash::tags::builtin(s))
+            .cloned()
+            .collect();
+        if !ordinary.is_empty() {
+            self.last = ordinary;
         }
     }
 }
@@ -203,8 +208,10 @@ impl App {
                 self.review.remember(&tags);
                 self.changed();
                 self.undo = point.map(|p| Undo::Triage(p, id));
-                // A task without tags stays in this filter by design.
-                if d.action == Task && self.rows.get(self.selected).is_some_and(|e| e.id == id) {
+                // Type tags do not remove an item from the untagged queue.
+                if matches!(d.action, Task | Snippet)
+                    && self.rows.get(self.selected).is_some_and(|e| e.id == id)
+                {
                     if self.selected + 1 == self.rows.len() && self.more {
                         self.load_more();
                     }

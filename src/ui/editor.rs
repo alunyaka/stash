@@ -1,6 +1,11 @@
+mod chrome;
+pub(crate) mod task_view;
 pub use super::thumbnails::Previews;
 use super::*;
 use crate::store::{Attachment, Filter, Incoming, ShelfAction, TRASH_LIFETIME};
+pub(super) use chrome::begin_tags;
+use chrome::header;
+use stash::store::{links::Target, tasks as task_model, Entry};
 
 pub use crate::store::is_image;
 
@@ -107,31 +112,9 @@ impl cache::ComputerMut<&str, Vec<String>> for InlineTags {
     }
 }
 
-fn live_tags(ui: &mut Ui, body: &str, manual: &str) {
-    if !body.contains('#') {
-        return;
-    }
-    type Cache = cache::FrameCache<Vec<String>, InlineTags>;
-    let mut tags = ui.memory_mut(|m| m.caches.cache::<Cache>().get(body));
-    let manual = crate::app::parse_tags(manual);
-    tags.retain(|t| !manual.iter().any(|m| m.to_lowercase() == t.to_lowercase()));
-    if !tags.is_empty() {
-        ScrollArea::horizontal()
-            .id_salt("inline-tags")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
-                    for tag in tags {
-                        tag_chip(ui, &format!("#{tag}")).on_hover_text("Тег из текста заметки");
-                    }
-                });
-            });
-    }
-}
-
 fn note_column(ui: &Ui, raw: bool) -> UiBuilder {
     let available = ui.available_width();
-    let margin = ((available - 345.) * 0.18).max(6.);
+    let margin = ((available - 360.) * 0.14).max(4.);
     let width = (available - 2. * margin).clamp(1., if raw { 960. } else { 710. });
     let mut column = ui.max_rect();
     column.min.x += (available - width) / 2.;
@@ -164,11 +147,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
     } else {
         TopBottomPanel::top("composer")
             .show_separator_line(false)
-            .frame(
-                Frame::new()
-                    .fill(colors.panel)
-                    .inner_margin(Margin::symmetric(16, 9)),
-            )
+            .frame(toolbar(colors))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.set_height(40.);
@@ -211,54 +190,8 @@ pub fn compose(app: &mut App, ctx: &Context) {
         app.edit.as_ref().unwrap().original.id
     };
 
-    TopBottomPanel::bottom("compose_actions")
-        .frame(toolbar(colors))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                #[cfg(windows)]
-                {
-                    if button(ui, format!("{}  Файлы", icon::PAPERCLIP)).clicked() {
-                        if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            app.receive_files(ctx, files.into_iter().map(Incoming::File).collect());
-                        }
-                    }
-                    if tool(
-                        ui,
-                        icon::CLIPBOARD,
-                        "Вставить из буфера обмена",
-                        colors.muted,
-                    )
-                    .clicked()
-                    {
-                        match crate::capture::paste_files_or_image() {
-                            Ok(files) if files.is_empty() => {
-                                app.focus = true;
-                                ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
-                            }
-                            Ok(files) => app.receive_files(ctx, files),
-                            Err(e) => app.error(e),
-                        }
-                    }
-                }
-                #[cfg(not(windows))]
-                ui.label(small("Перетащите файлы сюда"));
-                if snippet.is_none()
-                    && tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted).clicked()
-                {
-                    insert_task(ctx, body_id, &mut app.active_draft().body);
-                    changed = true;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        small(app.live.status()).color(if app.lock_editor_navigation() {
-                            colors.red
-                        } else {
-                            colors.muted
-                        }),
-                    );
-                });
-            });
-        });
+    changed |= chrome::compose_footer(app, ctx, snippet.is_some(), body_id);
+    let unlocked = !app.lock_editor_navigation();
     CentralPanel::default()
         .frame(
             Frame::new()
@@ -267,8 +200,29 @@ pub fn compose(app: &mut App, ctx: &Context) {
         )
         .show(ctx, |ui| {
             ui.scope_builder(note_column(ui, false), |ui| {
-                ui.add_space(5.);
+                ui.add_space(18.);
                 let height = ui.available_height();
+                // Ctrl+E opens the whole Markdown source. A click or paste in
+                // the description must never edit the title or its schedule.
+                let main = app.edit.as_ref().filter(|edit| {
+                    app.live.direct && snippet.is_none()
+                        && edit.original.syntax.is_none()
+                        && edit.draft.body.lines().next() == edit.original.body.lines().next()
+                        && task_model::primary(&edit.original.body, &edit.original.tags)
+                        && crate::app::parse_tags(&edit.tags).iter().any(|t| task_model::builtin(t))
+                }).and_then(|edit| app.tasks.first_for_entry(edit.original.id));
+                // A description-only undo item must never replace a whole
+                // note if a tag edit switches the type mid-session.
+                let session = body_id.with("description-editor");
+                let description = main.is_some();
+                let was_description = ctx.data_mut(|d| {
+                    let previous = d.get_temp::<bool>(session);
+                    d.insert_temp(session, description);
+                    previous
+                });
+                if was_description.is_some_and(|was| was != description) {
+                    task_view::reset_after_conversion(ctx, 0);
+                }
                 let (draft, tags, original_files, previous) = match &mut app.edit {
                     Some(edit) => (
                         &mut edit.draft,
@@ -289,7 +243,20 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 } else {
                     task_input::suggest(&draft.body, now)
                 };
-                let reserve = if snippet.is_some() {
+                let mut start = 0;
+                let reserve = if let Some(main) = main {
+                    start = task_view::description(&draft.body, main);
+                    let top = ui.cursor().top();
+                    task_view::heading(ui, main, unlocked);
+                    if draft.body[start..].starts_with(['\r','\n']) {
+                        ui.add_space(-20.);
+                    }
+                    // Flush on press before the title/metadata handles its click.
+                    if let Some(area) = &mut app.live.area {
+                        area.min.y = ui.cursor().top();
+                    }
+                    ui.cursor().top() - top
+                } else if snippet.is_some() {
                     let top = ui.cursor().top();
                     let title = note_syntax::title_field(
                         ui,
@@ -301,30 +268,37 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     changed |= title.changed();
                     app.focus |= app.article.is_none() && title.lost_focus()
                         && ui.input(|i| i.key_pressed(Key::Enter));
-                    ui.separator();
+                    ui.add_space(18.);
                     ui.cursor().top() - top
                 } else if suggestion.is_some() {
                     36.
                 } else {
                     0.
                 };
-                let text_height = (height - files_height - reserve - 92.).max(60.);
+                let text_height = (height - files_height - reserve - 12.).max(60.);
                 ScrollArea::vertical()
                     .id_salt(("text", scroll_key))
                     .max_height(text_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let response = if let Some(snippet) = snippet {
-                            note_syntax::editor(
-                                ui,
-                                body_id,
-                                &mut draft.body,
-                                snippet,
-                                text_height,
-                                &app.catalog.tags,
-                            )
+                            note_syntax::card(ui).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                if let Some(language) = note_syntax::tools(ui, &draft.body, snippet.language, true) {
+                                    *tags = with_language(tags, language);
+                                    changed = true;
+                                }
+                                note_syntax::editor(
+                                    ui,
+                                    body_id,
+                                    &mut draft.body,
+                                    snippet,
+                                    (text_height - 102.).max(48.),
+                                    &app.catalog.tags,
+                                )
+                            }).inner
                         } else {
-                            attachment::editor(
+                            task_view::edit(ui, draft, start, |ui, draft| attachment::editor(
                                 ui,
                                 body_id,
                                 draft,
@@ -334,11 +308,13 @@ pub fn compose(app: &mut App, ctx: &Context) {
                                 suggest::Body {
                                     height: text_height,
                                     font: fonts::note(ui.ctx(), 16., false),
-                                    hint: "Введите текст или вставьте файлы. Нажмите / для вставки блока…",
-                                    previous,
+                                    hint: if start > 0 { "Описание задачи…" } else { "Введите текст или вставьте файлы. Нажмите / для вставки блока…" },
+                                    previous: previous.map(|body| if let Some(main) = main {
+                                        &body[task_view::description(body,main)..]
+                                    } else { body }),
                                     auto: auto && !app.disable_schedule,
                                 },
-                            )
+                            ))
                         };
                         changed |= response.changed();
                         if response.changed() && draft.body.is_empty() && !editing {
@@ -359,23 +335,6 @@ pub fn compose(app: &mut App, ctx: &Context) {
                         ui, body_id, draft, original_files, &mut app.previews, files_height, snippet.is_some()
                     );
                 }
-                ui.separator();
-                if snippet.is_none() { live_tags(ui, &draft.body, tags); }
-                ui.horizontal(|ui| {
-                    if note_syntax::tag_menu(ui, tags) {
-                        changed = true;
-                        app.focus = true;
-                    }
-                    changed |= tag_field(
-                        ui,
-                        Id::new(if editing { "edit-tags" } else { "draft_tags" }),
-                        tags,
-                        ui.available_width() - 38.,
-                        colors,
-                        &app.catalog.tags,
-                        false,
-                    ).changed();
-                });
             });
         });
     if changed {
@@ -580,202 +539,10 @@ fn empty(app: &mut App, ctx: &Context) {
         });
 }
 
-fn header(app: &mut App, ctx: &Context) -> bool {
-    let idx = app.selected;
-    let Some(entry) = app.rows.get(idx) else {
-        return false;
-    };
-    use stash::store::links::Target;
-    let target = if entry.syntax.is_some() {
-        Target::Snippet(entry.id)
-    } else {
-        Target::Note(entry.id)
-    };
-    let colors = palette(ctx);
-    let starred = entry.starred;
-    let pinned = entry.pinned;
-    let mut pin = false;
-    let date = list::date(entry.created_at);
-    let mut toggle = false;
-    let mut history = false;
-    let mut transition = None;
-    let show_date = ctx.available_rect().width() > 532.;
-    let batch = app.selection.as_ref().map(|ids| ids.len());
-    // A save can remove the current row from the active filter. A release
-    // over another entry must never trigger the original toolbar press.
-    TopBottomPanel::top(Id::new(("reader_header", entry.id)))
-        .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(colors.panel)
-                .inner_margin(Margin::symmetric(16, 9)),
-        )
-        .show(ctx, |ui| {
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), 40.),
-                Layout::right_to_left(Align::Center),
-                |ui| {
-                    Frame::new()
-                        .fill(colors.panel)
-                        .stroke(Stroke::new(1_f32, colors.line))
-                        .corner_radius(20)
-                        .inner_margin(Margin::symmetric(5, 3))
-                        .shadow(epaint::Shadow {
-                            offset: [0, 2],
-                            blur: 9,
-                            spread: 0,
-                            color: Color32::from_black_alpha(if colors.dark { 40 } else { 12 }),
-                        })
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.;
-                            if app.lock_editor_navigation() {
-                                ui.disable();
-                            }
-                            let trash = app.filter == Filter::Trash;
-                            let (glyph, hint, action) = match app.filter {
-                                Filter::Trash => (
-                                    icon::ARROW_BEND_UP_LEFT,
-                                    "Восстановить на прежнем месте",
-                                    ShelfAction::Restore,
-                                ),
-                                Filter::Archive => (
-                                    icon::ARROW_BEND_UP_LEFT,
-                                    "Вернуть из архива",
-                                    ShelfAction::Unarchive,
-                                ),
-                                _ => (icon::ARCHIVE, "В архив", ShelfAction::Archive),
-                            };
-                            ui.add_enabled_ui(!app.edit_tags && batch != Some(0), |ui| {
-                                let hint_delete = if trash {
-                                    "Удалить навсегда"
-                                } else {
-                                    "В корзину"
-                                };
-                                if tool(ui, icon::TRASH, hint_delete, colors.muted).clicked() {
-                                    transition = Some(if trash {
-                                        ShelfAction::Purge
-                                    } else {
-                                        ShelfAction::Trash
-                                    });
-                                }
-                                if tool(ui, glyph, hint, colors.muted).clicked() {
-                                    transition = Some(action);
-                                }
-                            });
-                            if let Some(count) = batch {
-                                ui.label(small(format!("Выбрано {count}")));
-                                return;
-                            }
-                            let (separator, _) =
-                                ui.allocate_exact_size(vec2(5., 18.), Sense::hover());
-                            ui.painter().vline(
-                                separator.center().x,
-                                separator.y_range(),
-                                Stroke::new(1_f32, colors.line),
-                            );
-                            if tool(ui, icon::COPY, "Скопировать оригинал", colors.muted).clicked()
-                            {
-                                app.copy_selected(ctx);
-                            }
-                            if tool(
-                                ui,
-                                icon::CODE,
-                                if app.raw_view {
-                                    "Вернуть форматирование"
-                                } else {
-                                    "Показать исходный текст"
-                                },
-                                if app.raw_view {
-                                    colors.accent
-                                } else {
-                                    colors.muted
-                                },
-                            )
-                            .clicked()
-                            {
-                                app.raw_view = !app.raw_view;
-                            }
-                            if trash {
-                                return;
-                            }
-                            if tool(
-                                ui,
-                                icon::TAG,
-                                "Изменить теги",
-                                if app.edit_tags {
-                                    colors.accent
-                                } else {
-                                    colors.muted
-                                },
-                            )
-                            .clicked()
-                            {
-                                app.edit_tags = !app.edit_tags;
-                                app.detail_tags = app.rows[idx].manual_tags().join(" ");
-                                if app.edit_tags {
-                                    app.end_selection();
-                                    ctx.memory_mut(|m| {
-                                        m.request_focus(Id::new(("entry_tags", app.rows[idx].id)))
-                                    });
-                                }
-                            }
-                            if app.links.get(target).is_some()
-                                && tool(
-                                    ui,
-                                    icon::LINK,
-                                    "Связать · Ссылки и обратные ссылки",
-                                    colors.muted,
-                                )
-                                .clicked()
-                            {
-                                links::show(ctx, target);
-                            }
-                            if !app.edit_tags {
-                                history = tool(
-                                    ui,
-                                    icon::CLOCK_COUNTER_CLOCKWISE,
-                                    "История изменений",
-                                    colors.muted,
-                                )
-                                .clicked();
-                            }
-                            toggle = star(ui, starred).clicked();
-                            if crate::store::can_pin(&app.query, app.filter) {
-                                pin = tool(
-                                    ui,
-                                    if pinned {
-                                        icon::PUSH_PIN_SLASH
-                                    } else {
-                                        icon::PUSH_PIN
-                                    },
-                                    &list::pin_label(pinned, &app.query),
-                                    if pinned { colors.accent } else { colors.muted },
-                                )
-                                .clicked();
-                            }
-                        });
-                    if show_date {
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add_space(6.);
-                            ui.label(small(date).color(colors.muted));
-                        });
-                    }
-                },
-            );
-        });
-    if pin {
-        app.toggle_note_pin(idx);
-    } else if let Some(action) = transition {
-        app.shelf_action(action);
-    } else if history {
-        app.show_versions();
-    } else if toggle {
-        app.star(idx);
-    } else {
-        return false;
-    }
-    ctx.request_repaint();
-    true
+fn with_language(manual: &str, language: &str) -> String {
+    let mut tags = crate::app::parse_tags(manual);
+    stash::snippets::assign(&mut tags, &stash::snippets::path(language));
+    tags.join(" ")
 }
 
 pub fn detail(app: &mut App, ctx: &Context) {
@@ -787,36 +554,10 @@ pub fn detail(app: &mut App, ctx: &Context) {
     if header(app, ctx) {
         return;
     }
-    let show_date = ctx.available_rect().width() > 532.;
     let colors = palette(ctx);
-    if app.edit_tags {
-        TopBottomPanel::bottom("detail_tags")
-            .frame(toolbar(colors))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let id = Id::new(("entry_tags", app.rows[idx].id));
-                    if note_syntax::tag_menu(ui, &mut app.detail_tags) {
-                        ctx.memory_mut(|m| m.request_focus(id));
-                    }
-                    let response = tag_field(
-                        ui,
-                        id,
-                        &mut app.detail_tags,
-                        ui.available_width() - 148.,
-                        colors,
-                        &app.catalog.tags,
-                        false,
-                    );
-                    if button(ui, "Применить").clicked()
-                        || (!app.settings.open
-                            && app.article.is_none()
-                            && response.lost_focus()
-                            && ui.input(|i| i.key_pressed(Key::Enter)))
-                    {
-                        app.update_tags();
-                    }
-                });
-            });
+    let query = chrome::detail_footer(app, ctx);
+    if app.page == Page::Compose || app.selected != idx {
+        return;
     }
     #[cfg(windows)]
     if let Some(id) = app
@@ -833,7 +574,6 @@ pub fn detail(app: &mut App, ctx: &Context) {
         return;
     };
     let mut error = None;
-    let mut query = None;
     let mut toggle_task = None;
     let mut end_click = false;
     let show_source = !app.moving();
@@ -863,8 +603,13 @@ pub fn detail(app: &mut App, ctx: &Context) {
         .as_ref()
         .filter(|(id, _)| *id == entry.id)
         .map_or(&[][..], |(_, images)| images.as_slice());
-    let mut template_enabled = entry.template;
-    let mut apply_template = false;
+    let mut language_change = None;
+    let mut edit_title = false;
+    let mut edit_task = None;
+    let mut description = 0;
+    let target = chrome::target(app, entry);
+    let can_edit =
+        entry.trashed_at.is_none() && !app.edit_tags && app.selection.is_none() && !app.moving();
     let mut file_action = None;
     CentralPanel::default()
         .frame(
@@ -877,13 +622,10 @@ pub fn detail(app: &mut App, ctx: &Context) {
                 .auto_shrink([false, false])
                 .id_salt(("reader", entry.id, app.raw_view))
                 .show(ui, |ui| {
-                    ui.scope_builder(note_column(ui,app.raw_view), |ui| {
-                        ui.add_space(5.);
-                        if !show_date {
-                            ui.label(small(list::date(entry.created_at)).color(colors.muted));
-                        }
+                    ui.scope_builder(note_column(ui, app.raw_view), |ui| {
+                        ui.add_space(18.);
                         if show_source {
-                            app.sources.entry_button(ui,&app.db,entry);
+                            app.sources.entry_button(ui, &app.db, entry);
                         }
                         if let Some(deleted) = entry.trashed_at {
                             if let Some(date) = chrono::DateTime::from_timestamp(
@@ -901,9 +643,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                 ui.add_space(6.);
                             }
                         }
-                        if !app.raw_view {
-                            note_syntax::heading(ui, &entry.snippet_title);
-                        }
+
                         let mut illustrated = std::collections::HashSet::new();
                         let mut images = thumbnails::ReaderImages::new(
                             &mut app.reader_images,
@@ -916,7 +656,10 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             let mut ocr = |ui: &mut Ui| {
                                 if ocr_supported(&file.name) {
                                     if let Some(mode) = ocr_controls(
-                                        ui, app.recognition.result(entry.id, i), editable, inline,
+                                        ui,
+                                        app.recognition.result(entry.id, i),
+                                        editable,
+                                        inline,
                                     ) {
                                         retry = Some((entry.id, i, mode));
                                     }
@@ -925,9 +668,17 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             #[cfg(not(windows))]
                             let ocr = |_: &mut Ui| {};
                             let result = if inline && is_image(&file.name) {
-                                attachment::illustration(ui, file, &mut images, editable, colors, ocr)
+                                attachment::illustration(
+                                    ui,
+                                    file,
+                                    &mut images,
+                                    editable,
+                                    colors,
+                                    ocr,
+                                )
                             } else {
-                                let result = attachment::show(ui, file, &mut images, editable, colors);
+                                let result =
+                                    attachment::show(ui, file, &mut images, editable, colors);
                                 ocr(ui);
                                 result
                             };
@@ -948,22 +699,13 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                     None,
                                 );
                             } else if let Some(language) = entry.syntax.as_deref() {
-                                if entry.trashed_at.is_none() {
-                                    ui.horizontal(|ui| {
-                                        files::tools::buttons(
-                                            ui,
-                                            crate::store::links::Target::Snippet(entry.id),
-                                        )
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.checkbox(&mut template_enabled, "Шаблон")
-                                            .on_hover_text("Поля вида {{hostname}} заполняются при копировании и вставке. {{date}}, {{time}} и {{uuid}} подставляются автоматически.");
-                                        if template_enabled {
-                                            apply_template = compact_button(ui, "Заполнить и скопировать").clicked();
-                                        }
-                                    });
-                                }
-                                note_syntax::read(ui, &entry.body, language);
+                                edit_title = note_syntax::title(ui, &entry.snippet_title, can_edit);
+                                note_syntax::card(ui).show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    language_change =
+                                        note_syntax::tools(ui, &entry.body, language, can_edit);
+                                    note_syntax::code(ui, &entry.body, language, true);
+                                });
                             } else {
                                 let hidden;
                                 let tasks = if app.filter.hidden() {
@@ -976,8 +718,32 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                 } else {
                                     app.tasks.for_entry(entry.id)
                                 };
+                                if let Some(&main) = tasks
+                                    .first()
+                                    .filter(|_| task_model::primary(&entry.body, &entry.tags))
+                                {
+                                    description = task_view::description(&entry.body, main);
+                                    match task_view::heading(
+                                        ui,
+                                        main,
+                                        can_edit && !app.filter.hidden(),
+                                    ) {
+                                        Some(task_view::Action::Toggle) => {
+                                            toggle_task = Some(main.clone())
+                                        }
+                                        Some(task_view::Action::Edit) => {
+                                            edit_task = Some(main.clone())
+                                        }
+                                        None => {}
+                                    }
+                                }
                                 let (marker, used) = markdown::render_entry(
-                                    ui, entry, &tasks, app.filter.hidden(), bindings,
+                                    ui,
+                                    entry,
+                                    description,
+                                    &tasks,
+                                    app.filter.hidden(),
+                                    bindings,
                                     |ui, i| show_file(ui, i, true),
                                 );
                                 illustrated = used;
@@ -988,53 +754,58 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             }
                         }
                         if illustrated.len() < entry.files.len() && !entry.body.is_empty() {
-                            ui.add_space(12.);
+                            ui.add_space(28.);
                         }
                         for i in 0..entry.files.len() {
                             if !illustrated.contains(&i) {
                                 show_file(ui, i, false);
                             }
                         }
-                        ui.add_space(14.);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6., 6.);
-                            for tag in &entry.tags {
-                                let name = format!("#{tag}");
-                                if tag_chip(ui, &name).clicked() {
-                                    query = Some(name);
-                                }
-                            }
-                        });
-                        use stash::store::links::Target;
-                        let target = if entry.syntax.is_some() {
-                            Target::Snippet(entry.id)
-                        } else {
-                            Target::Note(entry.id)
-                        };
-                        if app.links.get(target).is_some() {
+                        if app.links.has_links(target) || app.links.unresolved(target) {
+                            ui.add_space((ui.available_height() - 108.).clamp(20., 90.));
                             links::related(ui, &app.links, target, 5);
                         }
-                        if entry.trashed_at.is_none() && !app.edit_tags && app.selection.is_none(){
-                            let space=vec2(ui.available_width(),ui.available_height().max(36.));
-                            end_click=ui.allocate_response(space,Sense::click()).on_hover_cursor(CursorIcon::Text).clicked();
+                        if entry.trashed_at.is_none() && !app.edit_tags && app.selection.is_none() {
+                            let space = vec2(
+                                ui.available_width(),
+                                (ui.available_height() - ui.spacing().item_spacing.y).max(36.),
+                            );
+                            end_click = ui
+                                .allocate_response(space, Sense::click())
+                                .on_hover_cursor(CursorIcon::Text)
+                                .clicked();
                         }
-                        ui.add_space(16.);
                     });
                 });
         });
-    if template_enabled != entry.template || apply_template {
-        templates::reader(app, ctx, template_enabled, apply_template);
+    if let Some(task) = edit_task {
+        tasks::edit_task(app, ctx, task);
         return;
     }
-    if !app.edit_tags && entry.trashed_at.is_none() && app.selection.is_none() && !app.modal_open()
-    {
-        let offset = if end_click {
-            Some(entry.body.chars().count())
-        } else {
-            fragments::clicked_offset(ctx, &entry.body)
-        };
-        if let Some(offset) = offset {
+    if let Some(language) = language_change {
+        app.detail_tags = with_language(&App::editor_tags(entry), language);
+        app.update_tags();
+        return;
+    }
+    if can_edit && !app.modal_open() {
+        if edit_title {
+            app.begin_at(ctx, 0);
+            app.focus = false;
+            ctx.memory_mut(|m| m.request_focus(Id::new("edit-title")));
+            return;
+        }
+        if end_click {
+            let raw = app.raw_view;
+            app.begin_at(ctx, entry.body.chars().count());
+            app.live.direct &= !raw;
+            return;
+        }
+        if let Some(offset) = fragments::clicked_offset(ctx, &entry.body[description..])
+            .map(|n| entry.body[..description].chars().count() + n)
+        {
+            let raw = app.raw_view;
             app.begin_at(ctx, offset);
+            app.live.direct &= !raw;
             return;
         }
     }
@@ -1151,6 +922,237 @@ mod tests {
         app.rows[0].body = "Без иллюстрации".into();
         frame(&mut app, vec![]);
         assert!(ctx.read_response(footer).is_some());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unified {
+    use super::*;
+    use crate::store::{Draft, Store};
+    use stash::location::Location;
+
+    fn reader(draft: Draft) -> anyhow::Result<(tempfile::TempDir, Context, App)> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        db.insert(&draft)?;
+        let ctx = Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let app = App::new(&cc, db, Location::new(dir.path())?);
+        Ok((dir, ctx, app))
+    }
+
+    fn frame(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 900.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                fragments::begin(app, ctx);
+                if app.editing() {
+                    compose(app, ctx);
+                } else {
+                    detail(app, ctx);
+                }
+                fragments::show(app, ctx);
+            },
+        )
+    }
+
+    fn click(ctx: &Context, app: &mut App, pos: Pos2) -> FullOutput {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(ctx, app, vec![Event::PointerMoved(pos), button(true)]);
+        frame(ctx, app, vec![button(false)])
+    }
+
+    fn label(out: &FullOutput, text: &str) -> Pos2 {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t)
+                    if t.galley.text() == text
+                        || (text.len() > 2 && t.galley.text().ends_with(text)) =>
+                {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing label {text}"))
+    }
+
+    #[test]
+    fn primary_task_and_children_keep_their_independent_markers() -> anyhow::Result<()> {
+        let body = "- [ ] Сверить отчёт @due(2028-01-03T16:30) @repeat(mo,tu,we,th,fr) @p2\r\n\r\nОписание\r\n\r\n## Что проверить\r\n- [x] Настройки\r\n- [ ] Выгрузка @p3";
+        let (_dir, ctx, mut app) = reader(Draft {
+            body: body.into(),
+            tags: vec!["tasks".into(), "работа".into()],
+            ..Default::default()
+        })?;
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Сверить отчёт").y < label(&out, "По будням").y);
+        assert!(label(&out, "Высокий приоритет").y < label(&out, "Описание").y);
+        assert!(label(&out, "1 из 2").y < label(&out, "Выгрузка").y);
+        assert!(label(&out, "#tasks").y > 795.);
+        let child = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.stroke.color == tasks::priority_color(3, &palette(&ctx))
+                        && r.rect.size() == Vec2::splat(16.) =>
+                {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            })
+            .expect("child checkbox");
+        click(&ctx, &mut app, child);
+        assert_eq!(
+            app.rows[0].body,
+            body.replace("[ ] Выгрузка", "[x] Выгрузка")
+        );
+        let out = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, label(&out, "По будням"));
+        assert!(app.tasks.editing());
+        Ok(())
+    }
+
+    #[test]
+    fn snippet_card_copies_exact_source_and_opens_its_title_separately() -> anyhow::Result<()> {
+        let body = "  # hello\nprint(123)\n\n";
+        let (_dir, ctx, mut app) = reader(Draft {
+            body: body.into(),
+            snippet_title: "Результат".into(),
+            tags: vec!["snippets/python".into()],
+            ..Default::default()
+        })?;
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!(label(&out, "Результат").y < label(&out, "Python").y);
+        assert!(label(&out, "1").y < label(&out, "2").y);
+        let copied = click(&ctx, &mut app, label(&out, "Копировать код"));
+        assert!(copied
+            .platform_output
+            .commands
+            .contains(&OutputCommand::CopyText(body.into())));
+        click(&ctx, &mut app, label(&out, "Результат"));
+        assert!(app.editing());
+        assert!(ctx.memory(|m| m.has_focus(Id::new("edit-title"))));
+        Ok(())
+    }
+
+    #[test]
+    fn click_inside_task_description_maps_cyrillic_to_the_full_source() -> anyhow::Result<()> {
+        let head = "- [ ] Провести созвон @due(2028-01-03T16:30) @p2";
+        let body = format!("{head}\r\n\r\nОписание встречи\r\n\r\n- [ ] Подготовка @p3");
+        let (_dir, ctx, mut app) = reader(Draft {
+            body: body.clone(),
+            tags: vec!["tasks".into()],
+            ..Default::default()
+        })?;
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Описание встречи" => {
+                    let x = t.galley.rows[0].glyphs[8].pos.x;
+                    Some(t.pos + vec2(x + 0.1, 10.))
+                }
+                _ => None,
+            })
+            .unwrap();
+        click(&ctx, &mut app, pos);
+        assert!(app.editing());
+        let edit = frame(&ctx, &mut app, vec![Event::Text("!".into())]);
+        assert_eq!(
+            label(&out, "Провести созвон"),
+            label(&edit, "Провести созвон")
+        );
+        let expected = body.replace("Описание", "Описание!");
+        assert_eq!(app.active_draft().body, expected);
+        app.leave_editor(&ctx);
+        assert!(!app.editing());
+        assert_eq!(app.rows[0].body, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn pasting_into_a_legacy_task_keeps_title_until_the_tag_is_removed() -> anyhow::Result<()> {
+        let head = "- [ ] Проверка @due(2028-01-03T16:30) @p3";
+        let (_dir, ctx, mut app) = reader(Draft {
+            body: head.into(),
+            ..Default::default()
+        })?;
+        app.append_at_end(&ctx);
+        frame(&ctx, &mut app, vec![Event::Paste("Готово".into())]);
+        assert_eq!(app.active_draft().body, format!("{head}\n\nГотово"));
+        app.leave_editor(&ctx);
+        assert_eq!(app.rows[0].body, format!("{head}\n\nГотово"));
+        assert!(app.primary_task(&app.rows[0]).is_some());
+        app.append_at_end(&ctx);
+        app.edit.as_mut().unwrap().tags.clear();
+        app.draft_changed();
+        app.leave_editor(&ctx);
+        assert_eq!(app.rows[0].body, "Проверка\n\nГотово");
+        assert!(app.primary_task(&app.rows[0]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn related_record_title_is_next_to_its_icon() -> anyhow::Result<()> {
+        let (_dir, ctx, mut app) = reader(Draft {
+            body: "Родительская заметка".into(),
+            ..Default::default()
+        })?;
+        let source = app.rows[0].id;
+        let target = app.db.lock().unwrap().insert(&Draft {
+            body: "print(42)".into(),
+            snippet_title: "Пример".into(),
+            tags: vec!["snippets/python".into()],
+            ..Default::default()
+        })?;
+        app.db
+            .lock()
+            .unwrap()
+            .set_link(Target::Note(source), Target::Snippet(target), true)?;
+        app.changed();
+        app.selected = app.rows.iter().position(|e| e.id == source).unwrap();
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        assert!((label(&out, "Пример").x - label(&out, icon::CODE).x).abs() < 110.);
+        Ok(())
+    }
+
+    #[test]
+    fn language_selector_retags_in_place_without_changing_text() -> anyhow::Result<()> {
+        let (_dir, ctx, mut app) = reader(Draft {
+            body: "print(123)".into(),
+            snippet_title: "Вывод".into(),
+            tags: vec!["snippets/python".into(), "работа".into()],
+            ..Default::default()
+        })?;
+        let before = app.rows[0].clone();
+        frame(&ctx, &mut app, vec![]);
+        let out = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, label(&out, "Python"));
+        let out = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, label(&out, "JavaScript"));
+        let after = &app.rows[0];
+        assert_eq!(after.id, before.id);
+        assert_eq!(after.syntax.as_deref(), Some("js"));
+        assert_eq!(after.snippet_title, before.snippet_title);
+        assert_eq!(after.body, before.body);
+        assert!(after.tags.iter().any(|tag| tag == "работа"));
         Ok(())
     }
 }

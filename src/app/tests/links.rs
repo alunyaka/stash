@@ -68,7 +68,7 @@ fn clickable_alias_and_backlinks_between_note_file_task_and_snippet() {
     assert!(s.app.page == Page::Detail);
     assert_eq!(s.app.rows[s.app.selected].id, source);
     hit_text(&mut s, "См. таблицу", "Код проверки", 515.);
-    assert_eq!(s.app.filter, Filter::Snippets);
+    assert_eq!(s.app.filter, Filter::All);
     assert_eq!(s.app.rows[s.app.selected].id, snippet);
     s.key(Modifiers::ALT, Key::ArrowLeft);
     s.frame(RawInput::default());
@@ -86,7 +86,7 @@ fn clickable_alias_and_backlinks_between_note_file_task_and_snippet() {
     assert!(!s.app.tasks.editing());
     assert_eq!(s.app.rows[s.app.selected].id, source);
     hit_text(&mut s, "#тест", "#тест", 515.);
-    assert!(s.app.page == Page::Tag);
+    assert!(s.app.page == Page::List);
     assert_eq!(s.app.query, "#тест");
     assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
 }

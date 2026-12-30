@@ -52,6 +52,7 @@ mod thumbnails;
 mod triage;
 use crate::app::{App, Confirm, Page};
 use controls::*;
+pub(crate) use editor::task_view::reset_after_conversion;
 pub use editor::Previews;
 use eframe::egui::*;
 use egui_phosphor::regular as icon;
@@ -247,6 +248,9 @@ pub fn render(app: &mut App, ctx: &Context) {
             });
     } else {
         list::show(app, ctx);
+        if app.task_filter() {
+            tasks::results(app, ctx);
+        }
         tabs::bar(app, ctx);
         links::trail(app, ctx);
         triage::bar(app, ctx);

@@ -18,426 +18,112 @@ pub fn date(ts: i64) -> String {
     }
 }
 
-fn sidebar_header(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
-    let c = palette(ui.ctx());
-    let size = Vec2::splat(28.);
-    let button = |ui: &Ui, center: Pos2, icon: &str, hint: &str| {
-        let rect = Rect::from_center_size(center, size);
-        let id = ui.make_persistent_id(("sidebar-tool", icon));
-        let response = ui.interact(rect, id, Sense::click());
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
-        let hot = response.hovered() || response.has_focus();
-        rail_highlight(ui, id, rect, false, hot, c);
-        ui.painter().text(
-            center,
-            Align2::CENTER_CENTER,
-            icon,
-            FontId::proportional(19.),
-            if hot { c.rail_title } else { c.rail_muted },
-        );
-        response
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(hint)
-            .clicked()
-    };
-    let (_, mut row) = ui.allocate_space(vec2(ui.available_width(), size.y));
-    if can_expand {
-        let center = if narrow {
-            row.center()
-        } else {
-            row.left_center() + vec2(14., 0.)
-        };
-        if button(
-            ui,
-            center,
-            icon::SIDEBAR,
-            if narrow {
-                "Развернуть панель"
-            } else {
-                "Свернуть панель"
-            },
-        ) {
-            app.collapsed = !app.collapsed;
-        }
-        if narrow {
-            row = ui.allocate_space(vec2(ui.available_width(), size.y)).1;
-        }
-    }
-    if !narrow
-        && row.width() > 120.
-        && button(
-            ui,
-            row.right_center() - vec2(48., 0.),
-            icon::COMMAND,
-            "Команды · Ctrl+K",
-        )
-    {
-        app.commands(ui.ctx());
-    }
-    let settings = if narrow {
-        row.center()
-    } else {
-        row.right_center() - vec2(14., 0.)
-    };
-    if button(ui, settings, icon::SLIDERS_HORIZONTAL, "Настройки") {
-        app.open_settings();
-    }
-}
+mod rows;
+pub(crate) use rows::RowLayout;
+use rows::{row, RowState};
+mod sidebar;
+use sidebar::sidebar;
+pub(super) use sidebar::{rail_highlight, separator, tags_header, task_scopes, SECTION_HEIGHT};
 
-pub(super) fn rail_highlight(
-    ui: &Ui,
-    id: Id,
-    rect: Rect,
-    selected: bool,
-    hovered: bool,
-    colors: Palette,
-) {
-    let t = hover_amount(ui, id, hovered);
-    if selected || t > 0. {
-        let fill = if selected {
-            mix(
-                colors.rail_active,
-                colors.rail_title,
-                (10. * t).round() as u32,
-            )
-        } else {
-            colors.rail_hover.gamma_multiply(t)
-        };
-        ui.painter().rect_filled(rect, 8, fill);
-    }
-}
-
-const NOTES: u8 = 1;
-const TAGS: u8 = 2;
-const TASKS: u8 = 4;
-pub(super) const SECTION_HEIGHT: f32 = 24.;
-
-fn disclosure(app: &mut App, ui: &Ui, mask: u8, response: Response, center: Pos2) -> f32 {
-    if response.clicked() {
-        app.toggle_section(mask);
-    }
-    let expanded = app.folded & mask == 0;
-    let openness = ui.ctx().animate_bool_with_time_and_easing(
-        response.id.with("open"),
-        expanded,
-        0.14,
-        emath::easing::quadratic_in_out,
-    );
-    let c = palette(ui.ctx());
-    let hot = response.hovered() || response.has_focus();
-    rail_highlight(ui, response.id, response.rect, false, hot, c);
-    let turn = emath::Rot2::from_angle(openness * std::f32::consts::FRAC_PI_2);
-    let points = [vec2(-2., -4.), vec2(2., 0.), vec2(-2., 4.)].map(|v| center + turn * v);
-    let color = if hot { c.rail_title } else { c.rail_muted };
-    ui.painter()
-        .add(Shape::line(points.to_vec(), Stroke::new(1.5_f32, color)));
-    let hint = match (mask, expanded) {
-        (NOTES, true) => "Свернуть раздел «Заметки»",
-        (NOTES, false) => "Развернуть раздел «Заметки»",
-        (TASKS, true) => "Свернуть раздел «Задачи»",
-        (TASKS, false) => "Развернуть раздел «Задачи»",
-        (_, true) => "Свернуть теги. Перетащите вложенный тег сюда, чтобы вернуть его в корень",
-        (_, false) => "Развернуть теги",
-    };
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
-    response
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(hint);
-    openness
-}
-
-pub(super) fn tags_header(app: &mut App, ui: &mut Ui, c: Palette) -> f32 {
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), SECTION_HEIGHT));
-    let response = ui.interact(rect, ui.make_persistent_id("fold-tags"), Sense::click());
-    let hot = response.hovered() || response.has_focus();
-    let openness = disclosure(app, ui, TAGS, response, rect.left_center() + vec2(9., 0.));
-    ui.painter().text(
-        rect.left_center() + vec2(21., 0.),
-        Align2::LEFT_CENTER,
-        "ТЕГИ",
-        bold_font(11.5),
-        if hot { c.rail_title } else { c.rail_muted },
-    );
-    openness
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Level {
-    Rail,
-    Section,
-    Main,
-    Child,
-}
-
-fn nav(
+/// The heading and menu are shared by the entry list and the task filter.
+pub(super) fn results_header(
     ui: &mut Ui,
-    glyph: &str,
     title: &str,
-    count: usize,
-    active: bool,
-    level: Level,
-) -> Response {
-    let colors = palette(ui.ctx());
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), ui.spacing().interact_size.y));
-    let id = ui.make_persistent_id(("navigation", title));
-    let mut hit = rect;
-    if level == Level::Section {
-        hit.min.x += 18.;
-    }
-    let response = ui
-        .interact(hit, id, Sense::click())
+    create_hint: &str,
+    menu: impl FnOnce(&mut Ui),
+) -> bool {
+    let c = palette(ui.ctx());
+    let (_, row) = ui.allocate_space(vec2(ui.available_width(), 32.));
+    let font = bold_font(if row.width() < 225. { 18. } else { 21.5 });
+    let title_width = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), font.clone(), c.ink)
+        .size()
+        .x;
+    let mut heading = row;
+    heading.max.x = (row.left() + title_width + 32.).min(row.right() - 38.);
+    let button = ui
+        .interact(heading, Id::new("list-heading"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| {
-        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, title)
-    });
-    let p = ui.painter();
-    let hovered = response.hovered() || response.has_focus();
-    rail_highlight(ui, id, rect, active, hovered, colors);
-    let center = match level {
-        Level::Rail => rect.center(),
-        Level::Child => rect.left_center() + vec2(44., 0.),
-        _ => rect.left_center() + vec2(27., 0.),
-    };
-    p.text(
-        center,
+    button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
+    let popup = button.id.with("menu");
+    if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    if button.hovered() || button.has_focus() || ui.memory(|m| m.is_popup_open(popup)) {
+        ui.painter().rect_filled(heading, 8, c.pale);
+    }
+    let label = Rect::from_min_max(heading.min + vec2(4., 0.), heading.max - vec2(24., 0.));
+    line(ui.painter(), label, title, font, c.ink);
+    ui.painter().text(
+        heading.right_center() - vec2(13., 0.),
         Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(if level == Level::Child { 16. } else { 18. }),
-        if active || hovered {
-            colors.rail_accent
-        } else {
-            colors.rail_text
-        },
+        icon::CARET_DOWN,
+        FontId::proportional(15.),
+        c.muted,
     );
-    if level == Level::Rail {
-        return response.on_hover_text(title);
-    }
-    let count = p.text(
-        rect.right_center() - vec2(9., 0.),
-        Align2::RIGHT_CENTER,
-        count,
-        FontId::proportional(12.),
-        if active {
-            colors.rail_text
-        } else {
-            colors.rail_muted
-        },
-    );
-    let mut label = rect;
-    label.min.x = center.x + 16.;
-    label.max.x = count.left() - 5.;
-    let size = if level == Level::Child { 14. } else { 14.5 };
-    let font = if active {
-        bold_font(size)
-    } else {
-        FontId::proportional(size)
+    popup_below_widget(ui, popup, &button, PopupCloseBehavior::CloseOnClick, |ui| {
+        ui.set_width(237.);
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.spacing_mut().interact_size.y = 31.;
+        menu(ui);
+    });
+    let action = Rect::from_center_size(row.right_center() - vec2(12., 0.), Vec2::splat(32.));
+    let mut tools = ui.new_child(UiBuilder::new().max_rect(action));
+    tool(&mut tools, icon::NOTE_PENCIL, create_hint, c.accent).clicked()
+}
+
+fn heading(app: &mut App, ui: &mut Ui, colors: Palette) {
+    let title = match app.filter {
+        Filter::All => "Все записи",
+        Filter::Notes => "Заметки",
+        Filter::Snippets => "Сниппеты",
+        Filter::Starred => "Важные",
+        Filter::Untagged => "Без тегов",
+        Filter::Archive => "Архив",
+        Filter::Trash => "Корзина",
     };
-    let text = if active || hovered {
-        colors.rail_title
+    let hint = if app.has_draft() {
+        "Продолжить черновик"
+    } else if app.snippet_scope().is_some() {
+        "Новый сниппет · Ctrl+N"
     } else {
-        colors.rail_text
+        "Новая запись · Ctrl+N"
     };
-    line(p, label, title, font, text);
-    response
-}
-
-fn note_filters(app: &mut App, ui: &mut Ui, level: Level) {
-    let notes = !matches!(
-        app.page,
-        Page::Tasks | Page::Gallery | Page::Files | Page::Tag | Page::Search
-    );
-    for (filter, glyph, title, count) in [
-        (Filter::Starred, icon::STAR, "Важные", app.catalog.starred),
-        (
-            Filter::Untagged,
-            icon::TRAY,
-            "Без тегов",
-            app.catalog.untagged,
-        ),
-    ] {
-        let active = notes
-            && app.filter == filter
-            && (filter == Filter::Untagged || !app.query.starts_with('#'));
-        if nav(ui, glyph, title, count, active, level).clicked() {
-            app.select_filter(filter);
-        }
-    }
-}
-
-fn task_scope(app: &mut App, scope: tasks::Scope) {
-    if app.editing() || app.edit_tags || app.tasks.editing() {
-        return;
-    }
-    app.end_selection();
-    app.tasks.tag = app.shared_tag().unwrap_or_default().to_owned();
-    app.tasks.set_scope(scope);
-    app.navigate(Page::Tasks);
-}
-
-fn children(app: &mut App, ui: &mut Ui, row: Rect, mask: u8, id: &'static str) {
-    let arrow = Rect::from_min_max(row.min - vec2(18., 0.), row.left_bottom());
-    let response = ui.interact(arrow, Id::new(id), Sense::click());
-    let openness = disclosure(app, ui, mask, response, arrow.center());
-    if openness <= 0. {
-        return;
-    }
-    let h = ui.spacing().interact_size.y - 2.;
-    let height = 2. * h + ui.spacing().item_spacing.y;
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height * openness));
-    let mut body = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
-    body.spacing_mut().interact_size.y = h;
-    body.shrink_clip_rect(rect);
-    body.multiply_opacity(openness);
-    if mask == NOTES {
-        note_filters(app, &mut body, Level::Child);
-    } else {
-        for (scope, glyph, title) in [
-            (tasks::Scope::Today, icon::CALENDAR_BLANK, "Сегодня"),
-            (tasks::Scope::Backlog, icon::STACK, "Беклог"),
-        ] {
-            if app.page != Page::Tasks && app.shared_tag().unwrap_or_default() != app.tasks.tag {
-                app.tasks.tag = app.shared_tag().unwrap_or_default().to_owned();
-            }
-            let active = app.page == Page::Tasks && app.tasks.scope() == scope;
-            if nav(
-                &mut body,
-                glyph,
-                title,
-                app.tasks
-                    .scope_count(scope, app.shared_tag().unwrap_or_default()),
-                active,
-                Level::Child,
-            )
-            .clicked()
-            {
-                task_scope(app, scope);
-            }
-        }
-    }
-}
-
-fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
-    ui.spacing_mut().item_spacing.y = 1.;
-    ui.spacing_mut().interact_size.y = if narrow && ui.available_height() >= 455. {
-        34.
-    } else if !narrow && ui.available_height() < 490. {
-        23.
-    } else {
-        27.
-    };
-    sidebar_header(app, ui, narrow, can_expand);
-    ui.add_space(4.);
-    let level = if narrow { Level::Rail } else { Level::Section };
-    let list_page = !matches!(
-        app.page,
-        Page::Tasks | Page::Gallery | Page::Files | Page::Tag | Page::Search
-    );
-    let notes = nav(
-        ui,
-        icon::NOTE,
-        "Заметки",
-        app.catalog.notes,
-        list_page && app.filter == Filter::Notes,
-        level,
-    );
-    if notes.clicked() && !app.edit_tags {
-        app.open_notes();
-    }
-    if narrow {
-        note_filters(app, ui, Level::Rail);
-    } else {
-        children(app, ui, notes.rect, NOTES, "fold-notes");
-    }
-    let active = app.page == Page::Tasks
-        && (narrow
-            || app.folded & TASKS != 0
-            || !matches!(
-                app.tasks.scope(),
-                tasks::Scope::Today | tasks::Scope::Backlog
-            ));
-    let tasks = nav(
-        ui,
-        icon::CHECK_SQUARE,
-        "Задачи",
-        app.tasks.open_count(),
-        active,
-        level,
-    );
-    if tasks.clicked() {
-        task_scope(app, tasks::Scope::Active);
-    }
-    if narrow {
-        if nav(
-            ui,
-            icon::CODE_BLOCK,
-            "Сниппеты",
-            app.catalog.snippets,
-            list_page && app.snippet_scope().is_some(),
-            Level::Rail,
-        )
-        .clicked()
+    let create = results_header(ui, title, hint, |ui| {
+        if !app.rows.is_empty()
+            && !app.edit_tags
+            && menu_button(ui, icon::CHECK_SQUARE_OFFSET, "Выбрать", colors.ink)
         {
-            app.toggle_tag(format!("#{}", snippets::ROOT));
+            if app.page == Page::Compose {
+                app.navigate(Page::List);
+            }
+            app.selection = Some(Default::default());
+            ui.memory_mut(|m| m.surrender_focus(Id::new("query")));
         }
-        library_links(app, ui, true);
-        app.tag_menu.take();
-    } else {
-        children(app, ui, tasks.rect, TASKS, "fold-tasks");
-        tag_tree::show(app, ui, palette(ui.ctx()));
-    }
-}
-
-pub(super) fn library_links(app: &mut App, ui: &mut Ui, narrow: bool) {
-    let level = if narrow { Level::Rail } else { Level::Main };
-    if nav(
-        ui,
-        icon::FILES,
-        "Файлы",
-        app.catalog.files,
-        app.page == Page::Files,
-        level,
-    )
-    .clicked()
-    {
-        app.open_files();
-    }
-    if nav(
-        ui,
-        icon::IMAGES,
-        "Галерея",
-        app.catalog.images,
-        app.page == Page::Gallery,
-        level,
-    )
-    .clicked()
-    {
-        app.open_gallery();
-    }
-    for (filter, glyph, title, count) in [
-        (
-            Filter::Archive,
-            icon::ARCHIVE,
-            "Архив",
-            app.catalog.archived,
-        ),
-        (Filter::Trash, icon::TRASH, "Корзина", app.catalog.trashed),
-    ] {
-        let active = !matches!(
-            app.page,
-            Page::Tasks | Page::Gallery | Page::Files | Page::Tag | Page::Search
-        ) && app.filter == filter;
-        if nav(ui, glyph, title, count, active, level).clicked() {
-            app.select_filter(filter);
+        if menu_button(
+            ui,
+            icon::MAGNIFYING_GLASS,
+            "Поиск по библиотеке",
+            colors.ink,
+        ) {
+            app.open_search(String::new());
         }
+        if menu_button(ui, icon::COMMAND, "Команды · Ctrl+K", colors.ink) {
+            app.commands(ui.ctx());
+        }
+    });
+    if create {
+        app.navigate(Page::Compose);
     }
 }
 
 fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
     let id = Id::new("query");
-    let focused = ui.memory(|m| m.has_focus(id));
-    let width = ui.available_width() - ui.spacing().item_spacing.x - 32.;
+    let focused = !app.query.is_empty() && ui.memory(|m| m.has_focus(id));
+    let width = ui.available_width();
     let (rect, background) = ui.allocate_exact_size(
-        vec2(width, 34.),
+        vec2(width, 40.),
         Sense::click() - Sense::focusable_noninteractive(),
     );
     let hovered = background.contains_pointer() && ui.is_enabled();
@@ -452,17 +138,26 @@ fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
         p.rect_stroke(rect, 11, Stroke::new(1_f32, border), StrokeKind::Inside);
     }
     p.text(
-        rect.left_center() + vec2(17., 0.),
+        rect.left_center() + vec2(19., 0.),
         Align2::CENTER_CENTER,
         icon::MAGNIFYING_GLASS,
-        FontId::proportional(17.),
+        FontId::proportional(19.),
         if focused { colors.accent } else { colors.muted },
     );
+    if app.query.is_empty() && width > 180. {
+        p.text(
+            rect.right_center() - vec2(14., 0.),
+            Align2::RIGHT_CENTER,
+            "Ctrl+F",
+            FontId::proportional(12.5),
+            colors.muted,
+        );
+    }
     let mut field = ui.new_child(
         UiBuilder::new()
             .max_rect(
                 rect - Margin {
-                    left: 31,
+                    left: 37,
                     right: 6,
                     top: 4,
                     bottom: 4,
@@ -478,19 +173,8 @@ fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
             .frame(false)
             .margin(Margin::ZERO)
             .vertical_align(Align::Center)
-            .hint_text(
-                RichText::new(match app.filter {
-                    Filter::All => "Поиск по всем записям",
-                    Filter::Notes => "Поиск в заметках",
-                    Filter::Snippets => "Поиск в сниппетах",
-                    Filter::Archive => "Поиск в архиве",
-                    Filter::Trash => "Поиск в корзине",
-                    _ => "Поиск",
-                })
-                .size(14.)
-                .color(colors.muted),
-            )
-            .font(FontId::proportional(14.)),
+            .hint_text(RichText::new("Поиск").size(15.).color(colors.muted))
+            .font(FontId::proportional(15.)),
     );
     let clear = !app.query.is_empty()
         && small_tool(&mut field, icon::X, "Очистить поиск", colors.muted).clicked();
@@ -509,15 +193,6 @@ fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
     }
 
     response.on_hover_text("Ctrl+Shift+F открывает поиск по всей библиотеке");
-
-    let hint = if app.has_draft() {
-        "Продолжить черновик"
-    } else {
-        "Новая запись · Ctrl+N"
-    };
-    if tool(ui, icon::NOTE_PENCIL, hint, colors.accent).clicked() {
-        app.navigate(Page::Compose);
-    }
 }
 
 pub(super) fn note_count(count: usize) -> String {
@@ -574,23 +249,9 @@ fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
         return;
     }
     let total = app.rows.len();
-    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
-    let selecting = app.selection.is_some();
-    let label = if selecting {
-        "Готово"
-    } else {
-        "Выбрать"
-    };
-    let label_width = ui
-        .painter()
-        .layout_no_wrap(label.into(), bold_font(13.5), colors.accent)
-        .size()
-        .x;
-    let action_width = if selecting {
-        (label_width + 16.).max(72.)
-    } else {
-        (label_width + 40.).max(100.)
-    };
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
+    let label = "Готово";
+    let action_width = 72.;
     let action = Rect::from_min_max(bar.right_top() - vec2(action_width, 0.), bar.max);
     let button = ui.interact(action, Id::new("select-notes"), Sense::click());
     button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
@@ -598,15 +259,6 @@ fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
     let hover = hover_amount(ui, button.id, button.hovered() || button.has_focus());
     if hover > 0. {
         p.rect_filled(action, 7, colors.tint.gamma_multiply(hover));
-    }
-    if !selecting {
-        p.text(
-            action.left_center() + vec2(15., 0.),
-            Align2::CENTER_CENTER,
-            icon::CHECK_SQUARE_OFFSET,
-            FontId::proportional(17.),
-            colors.accent,
-        );
     }
     p.text(
         action.right_center() - vec2(8., 0.),
@@ -662,52 +314,13 @@ fn selection_bar(app: &mut App, ui: &mut Ui, colors: Palette) {
     } else {
         note_count(total)
     };
-    if !selecting && app.review_available() {
-        let toggle = ui.interact(area, Id::new("review-untagged"), Sense::click());
-        let label = if app.reviewing() {
-            "Завершить"
-        } else {
-            "Разобрать"
-        };
-        if toggle.hovered() || app.reviewing() {
-            p.rect_filled(area, 7, colors.tint);
-        }
-        line(
-            p,
-            area.shrink2(vec2(6., 0.)),
-            label,
-            bold_font(13.5),
-            colors.accent,
-        );
-        toggle.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-        if toggle
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Режим разбора · Ctrl+R")
-            .clicked()
-        {
-            app.toggle_review(ui.ctx());
-        }
-    } else {
-        line(p, area, &caption, FontId::proportional(13.), colors.muted);
-    }
-    let hint = if selecting {
-        "Завершить выбор · Esc"
-    } else {
-        "Ctrl + щелчок — отметить запись\nShift + щелчок — выделить диапазон"
-    };
+    line(p, area, &caption, FontId::proportional(13.), colors.muted);
     if button
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(hint)
+        .on_hover_text("Завершить выбор · Esc")
         .clicked()
     {
-        if selecting {
-            app.end_selection();
-        } else {
-            if app.page == Page::Compose {
-                app.navigate(Page::List);
-            }
-            app.selection = Some(Default::default());
-        }
+        app.end_selection();
         ui.memory_mut(|m| m.surrender_focus(Id::new("query")));
     }
 }
@@ -778,7 +391,7 @@ fn panel_width(
     })
 }
 
-fn divider(ui: &mut Ui, index: usize, colors: Palette) {
+pub(super) fn divider(ui: &mut Ui, index: usize, colors: Palette) {
     let bounds = ui.clip_rect();
     let x = bounds.right();
     let hit = Rect::from_x_y_ranges((x - 4.)..=(x + 4.), bounds.y_range());
@@ -802,18 +415,31 @@ fn divider(ui: &mut Ui, index: usize, colors: Palette) {
         .on_hover_text("Потяните для изменения ширины. Двойной щелчок вернёт исходную ширину");
 }
 
+const MIN_READER: f32 = 354.;
+const MIN_LIST: f32 = 222.;
+
+pub(super) fn results_width(app: &mut App, ctx: &Context) -> f32 {
+    let remaining = ctx.available_rect().width();
+    panel_width(
+        app,
+        ctx,
+        1,
+        (remaining * 0.32).round().clamp(260., 387.),
+        MIN_LIST,
+        (remaining - MIN_READER).min(600.),
+    )
+}
+
 pub fn show(app: &mut App, ctx: &Context) {
     let colors = palette(ctx);
     let bounds = ctx.available_rect();
     let width = bounds.width();
     let narrow = width < 910. || app.collapsed;
-    const MIN_READER: f32 = 354.;
-    const MIN_LIST: f32 = 222.;
     let full_rail = panel_width(
         app,
         ctx,
         0,
-        195.,
+        (width * 0.161).round().clamp(195., 232.),
         176.,
         (width - MIN_LIST - MIN_READER).min(390.),
     );
@@ -834,10 +460,12 @@ pub fn show(app: &mut App, ctx: &Context) {
                 divider(ui, 0, colors);
             }
         });
-    if matches!(
-        app.page,
-        Page::Tasks | Page::Gallery | Page::Files | Page::Tag | Page::Search
-    ) {
+    if app.task_filter()
+        || matches!(
+            app.page,
+            Page::Gallery | Page::Files | Page::Tag | Page::Search
+        )
+    {
         return;
     }
     if narrow && tag_tree::peek_sidebar(app, ctx, rail) {
@@ -859,15 +487,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                     });
             });
     }
-    let remaining = ctx.available_rect().width();
-    let width = panel_width(
-        app,
-        ctx,
-        1,
-        (remaining * 0.345).clamp(238., 336.),
-        MIN_LIST,
-        (remaining - MIN_READER).min(600.),
-    );
+    let width = results_width(app, ctx);
     SidePanel::left("results")
         .exact_width(width)
         .resizable(false)
@@ -879,13 +499,20 @@ pub fn show(app: &mut App, ctx: &Context) {
             }
             Frame::new()
                 .inner_margin(Margin {
-                    left: 13,
-                    right: 12,
-                    top: 12,
-                    bottom: 4,
+                    left: 20,
+                    right: 20,
+                    top: 15,
+                    bottom: 6,
                 })
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| search(app, ui, colors));
+                    // Never shift the list under a Ctrl/Shift click.
+                    if app.selection.is_some() {
+                        selection_bar(app, ui, colors);
+                    } else {
+                        heading(app, ui, colors);
+                    }
+                    ui.add_space(7.);
+                    search(app, ui, colors);
                     if app.filtering_parent() {
                         let widgets = &mut ui.visuals_mut().widgets;
                         widgets.hovered.bg_fill = mix(colors.panel, colors.accent, 18);
@@ -905,19 +532,25 @@ pub fn show(app: &mut App, ctx: &Context) {
                     {
                         app.navigate(Page::Compose);
                     }
-                    ui.add_enabled_ui(!app.edit_tags && !app.rows.is_empty(), |ui| {
-                        selection_bar(app, ui, colors);
-                        if app.selection.is_some()
-                            && app.review_available()
-                            && !app.reviewing()
-                            && compact_button(ui, "Разобрать выбранные").clicked()
+                    if app.review_available() && !app.rows.is_empty() {
+                        let label = if app.reviewing() {
+                            "Завершить разбор"
+                        } else if app.selection.is_some() {
+                            "Разобрать выбранные"
+                        } else {
+                            "Разобрать"
+                        };
+                        if compact_button(ui, label)
+                            .on_hover_text("Режим разбора · Ctrl+R")
+                            .clicked()
                         {
                             app.toggle_review(ui.ctx());
                         }
-                    });
+                    }
                 });
             let modifiers = selection_modifiers(ctx);
             let mut star_index = None;
+            let mut complete = None;
             let mut tab = None;
             let mut pin_index = None;
             let mut shelf = None;
@@ -994,7 +627,12 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 .is_some_and(|ids| ids.binary_search(&item.id).is_ok()),
                             divider: selected != Some(i + 1) || app.selection.is_some(),
                         };
-                        let (response, star, check) = row(ui, item, state, &mut app.thumbnails);
+                        let (response, star, check, toggle) = row(ui, app, i, state);
+                        let item = &app.rows[i];
+                        if let Some(task) = toggle {
+                            complete = Some(task);
+                            continue;
+                        }
                         if let Some(from) = source.filter(|&from| from != i && item.pinned) {
                             // Include the small gap between cards in the drop area.
                             let rect = response.rect.expand2(vec2(0., 2.));
@@ -1024,6 +662,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 &response,
                                 &mut app.note_menu,
                             );
+                            let marker = app.primary_task(item).map(|task| task.marker);
                             app.note_menu.show(&response, |ui| {
                                 // The open entry can be different from the clicked row. Act on
                                 // a batch only when the clicked entry belongs to that batch.
@@ -1038,6 +677,7 @@ pub fn show(app: &mut App, ctx: &Context) {
                                     pinnable.then_some(app.query.as_str()),
                                     batch.map(|ids| ids.len()),
                                     &app.links,
+                                    marker,
                                 ) {
                                     Some(NoteAction::Star) => star_index = Some(i),
                                     Some(NoteAction::Pin) => pin_index = Some(i),
@@ -1082,7 +722,9 @@ pub fn show(app: &mut App, ctx: &Context) {
             if !menu_shown {
                 app.note_menu.take();
             }
-            if let Some((batch, id, action)) = shelf {
+            if let Some(task) = complete {
+                app.toggle_task(&task);
+            } else if let Some((batch, id, action)) = shelf {
                 let ids = if batch { app.target_ids() } else { vec![id] };
                 app.shelf_targets(ids, action);
             } else if let Some(id) = tab {
@@ -1159,6 +801,7 @@ fn note_actions(
     pin_query: Option<&str>,
     batch: Option<usize>,
     links: &stash::store::links::Links,
+    task_marker: Option<usize>,
 ) -> Option<NoteAction> {
     use stash::store::links::Target;
     let colors = palette(ui.ctx());
@@ -1188,6 +831,8 @@ fn note_actions(
         }
         let target = if item.syntax.is_some() {
             Target::Snippet(item.id)
+        } else if let Some(marker) = task_marker {
+            Target::Task(item.id, marker)
         } else {
             Target::Note(item.id)
         };
@@ -1246,276 +891,6 @@ pub(super) fn pin_label(pinned: bool, query: &str) -> String {
     if let Some(tag) = crate::store::pin_scope(query) {
         format!("{action} в #{tag}")
     } else {
-        format!("{action} в «Заметках»")
+        format!("{action} в общем списке")
     }
-}
-
-fn summary(p: &Painter, item: &Entry, area: Rect, colors: Palette) {
-    let (mut title, mut preview) = markdown::cached_summary(p.ctx(), item);
-    let heading = Rect::from_min_size(area.min, vec2(area.width() - 23., 22.));
-    let font = bold_font(15.5);
-    if title.is_empty() {
-        title = item
-            .files
-            .first()
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| "Запись".to_owned());
-    } else if preview.is_empty() && area.height() > heading.height() {
-        // A single long paragraph has no heading. Let its first line act as one.
-        let wrapped = p.layout(title.clone(), font.clone(), colors.ink, heading.width());
-        if wrapped.rows.len() > 1 {
-            title = wrapped.rows[0].text();
-            preview = wrapped.rows[1..].iter().map(|row| row.text()).collect();
-        }
-    }
-    line(p, heading, &title, font, colors.ink);
-    if !preview.is_empty() && area.height() > heading.height() {
-        let mut job = text::LayoutJob::simple(
-            preview,
-            FontId::proportional(14.),
-            colors.muted,
-            area.width(),
-        );
-        job.wrap.max_rows = 2;
-        job.sections[0].format.line_height = Some(19.);
-        p.galley(area.min + vec2(0., 24.), p.layout_job(job), colors.muted);
-    }
-}
-
-struct RowState {
-    dense: bool,
-    current: bool,
-    checked: Option<bool>,
-    dragging: bool,
-    divider: bool,
-}
-
-/// Heights vary with images, density and text wrapping. Rebuild offsets only
-/// when results or geometry change. Offscreen rows need no egui widgets.
-#[derive(Default)]
-pub(crate) struct RowLayout {
-    width: f32,
-    dense: bool,
-    offsets: Vec<f32>,
-}
-
-impl RowLayout {
-    fn visible(
-        &mut self,
-        ui: &mut Ui,
-        items: &[Entry],
-        dense: bool,
-        reveal: Option<usize>,
-    ) -> (std::ops::Range<usize>, f32) {
-        let width = ui.available_width();
-        if self.width != width || self.dense != dense || self.offsets.len() != items.len() + 1 {
-            self.width = width;
-            self.dense = dense;
-            self.offsets.clear();
-            let mut y = 0.;
-            self.offsets.push(y);
-            for item in items {
-                let (_, text, image) = metrics(item, width, dense);
-                y += 46. + text + image;
-                self.offsets.push(y);
-            }
-        }
-        let top = ui.cursor().top();
-        let clip = ui.clip_rect();
-        let ys = &self.offsets;
-        if let Some(i) = reveal.filter(|i| *i < items.len()) {
-            ui.scroll_to_rect(
-                Rect::from_min_size(
-                    pos2(ui.cursor().left(), top + ys[i] + 2.),
-                    vec2(width, ys[i + 1] - ys[i] - 4.),
-                ),
-                None,
-            );
-        }
-        // Keep a spare row at either edge for drag targets and rounding.
-        let start = ys
-            .partition_point(|y| top + y < clip.top())
-            .saturating_sub(2);
-        let end = (ys.partition_point(|y| top + y < clip.bottom()) + 1).min(items.len());
-        ui.add_space(ys[start]);
-        (start..end, ys[items.len()] - ys[end])
-    }
-}
-
-fn metrics(item: &Entry, width: f32, dense: bool) -> (Option<&crate::store::Attachment>, f32, f32) {
-    let photo = item.files.iter().find(|f| is_image(&f.name));
-    let body = item.preview_body().trim();
-    // Size rows without parsing offscreen Markdown or waiting for thumbnail decoding.
-    let compact = dense
-        || body.is_empty()
-        || (item.snippet_title.is_empty()
-            && body.chars().nth(((width - 66.) / 8.) as usize).is_none()
-            && !body.contains('\n'));
-    let text_height = if compact { 22. } else { 62. };
-    let image_height = if photo.is_none() {
-        0.
-    } else if dense {
-        44.
-    } else if body.is_empty() {
-        96.
-    } else {
-        70.
-    };
-    (photo, text_height, image_height)
-}
-
-fn row(
-    ui: &mut Ui,
-    item: &Entry,
-    state: RowState,
-    cache: &mut Thumbnails,
-) -> (Response, Response, Option<Response>) {
-    let width = ui.available_width();
-    let (photo, text_height, image_height) = metrics(item, width, state.dense);
-    let (_, rect) = ui.allocate_space(vec2(width, 46. + text_height + image_height));
-    let card = rect.shrink2(vec2(9., 2.));
-    let star_area = Rect::from_center_size(card.right_top() + vec2(-19., 20.), Vec2::splat(28.));
-    let row = ui
-        .interact(card, Id::new(("open", item.id)), Sense::click_and_drag())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    let star = ui
-        .interact(
-            star_area,
-            Id::new(("star", item.id)),
-            if item.trashed_at.is_some() {
-                Sense::hover()
-            } else {
-                Sense::click_and_drag()
-            },
-        )
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(if item.trashed_at.is_some() {
-            "Восстановите запись, чтобы изменить её"
-        } else if item.starred {
-            "Убрать из важных"
-        } else {
-            "Отметить важной"
-        });
-    if !ui.is_rect_visible(rect) {
-        return (row, star, None);
-    }
-    let colors = palette(ui.ctx());
-    let p = ui.painter();
-    let star_hot = star.hovered() || star.has_focus() || star.is_pointer_button_down_on();
-    let hovered = row.hovered() || row.has_focus() || star_hot;
-    let selected = state.checked.unwrap_or(state.current);
-    let left = card.left() + if state.checked.is_some() { 40. } else { 13. };
-    let right = card.right() - 13.;
-    let hover = hover_amount(ui, row.id, hovered);
-    if selected || hover > 0. {
-        let fill = if selected {
-            mix(colors.selected, colors.ink, (5. * hover).round() as u32)
-        } else {
-            colors.hover.gamma_multiply(hover)
-        };
-        p.rect_filled(card, 8, fill);
-        if selected && state.checked.is_none() {
-            let strip = Rect::from_min_size(card.min, vec2(4., card.height()));
-            p.with_clip_rect(p.clip_rect().intersect(strip))
-                .rect_filled(card, 8, colors.accent);
-        }
-    } else if state.divider {
-        p.hline(
-            left..=right,
-            rect.bottom() - 0.5,
-            Stroke::new(1_f32, colors.line),
-        );
-    }
-
-    let check = state.checked.map(|checked| {
-        checkmark(
-            ui,
-            Rect::from_center_size(card.left_top() + vec2(21., 20.), Vec2::splat(28.)),
-            Id::new(("check-note", item.id)),
-            checked,
-            false,
-            if checked {
-                "Снять отметку"
-            } else {
-                "Выбрать запись"
-            },
-        )
-    });
-    if state.dragging {
-        p.rect_stroke(
-            card,
-            8,
-            Stroke::new(1.5_f32, colors.accent),
-            StrokeKind::Inside,
-        );
-    }
-
-    let text_area =
-        Rect::from_min_size(pos2(left, card.top() + 9.), vec2(right - left, text_height));
-    summary(p, item, text_area, colors);
-    if let Some(file) = photo {
-        let max_width = if item.preview_body().trim().is_empty() {
-            204.
-        } else {
-            180.
-        };
-        let area = Rect::from_min_size(
-            text_area.left_bottom() + vec2(0., 5.),
-            vec2(text_area.width().min(max_width), image_height - 8.),
-        );
-        thumbnail(ui, area, cache.texture(ui.ctx(), &file.path), colors);
-    }
-    let mut meta = date(item.created_at);
-    let mut meta_left = left;
-    if item.pinned {
-        p.text(
-            pos2(left + 6., card.bottom() - 18.),
-            Align2::CENTER_CENTER,
-            icon::PUSH_PIN,
-            FontId::proportional(14.),
-            colors.accent,
-        );
-        meta_left += 18.;
-    }
-    if !item.files.is_empty() {
-        meta += &format!("    {} {}", icon::PAPERCLIP, item.files.len());
-    }
-    // Keep the snippet path visible even on cards with many other tags.
-    let snippet = item.tags.iter().rfind(|tag| snippets::is_snippet(tag));
-    let others = item.tags.iter().filter(|tag| Some(*tag) != snippet);
-    for tag in snippet.into_iter().chain(others).take(5) {
-        meta += &format!("    #{tag}");
-    }
-    line(
-        p,
-        Rect::from_min_max(
-            pos2(meta_left, card.bottom() - 28.),
-            pos2(right, card.bottom() - 8.),
-        ),
-        &meta,
-        FontId::proportional(12.),
-        colors.muted,
-    );
-    if item.trashed_at.is_none() && (item.starred || hover > 0.) {
-        if star_hot {
-            let strength = if star.is_pointer_button_down_on() {
-                36
-            } else {
-                21
-            };
-            p.rect_filled(star_area, 8, mix(colors.panel, colors.gold, strength));
-        }
-        p.text(
-            star_area.center(),
-            Align2::CENTER_CENTER,
-            if item.starred { "★" } else { icon::STAR },
-            FontId::proportional(17.5),
-            if item.starred || star_hot {
-                colors.gold
-            } else {
-                colors.muted.gamma_multiply(hover)
-            },
-        );
-    }
-    (row, star, check)
 }

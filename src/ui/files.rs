@@ -186,11 +186,13 @@ impl Files {
         Ok(())
     }
 
-    fn header(&mut self, ui: &mut Ui, focus: &mut bool, c: Palette) -> bool {
+    fn header(&mut self, ui: &mut Ui, focus: &mut bool, c: Palette) -> (bool, bool) {
+        let mut gallery = false;
         let mut reset = std::mem::take(&mut self.reset_query)
             || *focus && self.items.is_empty() && self.reveal.is_none();
         ui.horizontal(|ui| {
             ui.label(bold("Файлы", 24.).color(c.ink));
+            gallery = tool(ui, icon::IMAGES, "Галерея изображений", c.muted).clicked();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (title, archive) in [("Архив", true), ("Записи", false)] {
                     let current = self.archive == archive;
@@ -239,7 +241,7 @@ impl Files {
                     }
                 });
             });
-        reset
+        (reset, gallery)
     }
 
     fn filters(&mut self, ui: &mut Ui) -> bool {
@@ -584,7 +586,11 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                 return;
             }
             let files = &mut app.file_browser;
-            let mut reset = files.header(ui, &mut app.focus, c);
+            let (mut reset, gallery) = files.header(ui, &mut app.focus, c);
+            if gallery {
+                app.open_gallery();
+                return;
+            }
             let dirty = std::mem::take(&mut files.dirty);
             if dirty {
                 let result = files.refresh_formats(&app.db.lock().unwrap());

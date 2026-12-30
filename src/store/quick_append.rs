@@ -9,7 +9,10 @@ fn notes(fields: &str, query: &str) -> (String, Vec<Value>) {
          LEFT JOIN shelves s ON s.entry_id=e.id WHERE 1"
     );
     let mut args = Vec::new();
-    append_search(&mut sql, &mut args, query, Filter::Notes, true);
+    // A quick capture can also extend a task description. Exclude bare
+    // attachments and snippets, which must remain literal.
+    sql.push_str(" AND e.syntax IS NULL AND (stash_note(c.body,c.tags) OR stash_tasks(c.body))");
+    append_search(&mut sql, &mut args, query, Filter::All, true);
     (sql, args)
 }
 
@@ -40,11 +43,18 @@ impl Store {
                 .trim_start_matches('#')
                 .trim();
             let title = if first.is_empty() {
-                "Без названия"
+                "Без названия".to_owned()
+            } else if tasks::primary(first, &[]) {
+                tasks::parse(0, first, &[])
+                    .into_iter()
+                    .next()
+                    .map(|task| task.title)
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| first.to_owned())
             } else {
-                first
+                first.to_owned()
             };
-            Ok((row.get(0)?, title.to_owned(), row.get(2)?))
+            Ok((row.get(0)?, title, row.get(2)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -64,16 +74,26 @@ pub(super) fn append_text(tx: &Transaction<'_>, id: i64, addition: &Draft) -> Re
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .context("Эта заметка больше недоступна. Выберите другую или создайте новую.")?;
+    ensure!(
+        crate::snippets::language(&addition.body, &addition.tags).is_none(),
+        "Сниппет нужно сохранить отдельно"
+    );
+    let mut manual = tasks::manual_tags(&labels, count)?;
+    // Legacy quick tasks infer their type from the only line. Persist the
+    // implicit label before adding a second line, even from another window.
+    if tasks::primary_marker(&body, labels.lines().any(tasks::builtin)).is_some()
+        && !manual.iter().any(|s| tasks::builtin(s))
+    {
+        tasks::assign(&mut manual);
+    }
     if !addition.body.is_empty() {
         if !body.is_empty() && !body.ends_with('\n') {
             body.push('\n');
         }
-        body.push_str(&addition.body);
+        body.push_str(&tasks::prepared(&addition.body, &addition.tags));
     }
-    let count = count.unwrap_or_else(|| labels.lines().count());
-    let mut manual: Vec<_> = labels.lines().take(count).map(str::to_owned).collect();
-    ensure!(manual.len() == count, "Повреждены данные тегов");
-    manual.extend(addition.tags.iter().cloned());
+    // An appended checkbox is a child, not a type change for its parent.
+    manual.extend(addition.tags.iter().filter(|t| !tasks::builtin(t)).cloned());
     let index = TagIndex::new(&body, &manual);
     ensure!(index.syntax.is_none(), "Сниппет нужно сохранить отдельно");
     index.apply(tx, id, &body)?;
@@ -95,7 +115,7 @@ mod tests {
     }
 
     #[test]
-    fn picker_and_append_accept_only_active_notes() -> Result<()> {
+    fn picker_and_append_accept_only_active_notes_and_tasks() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut store = Store::open(dir.path())?;
         let id = store.insert(&note("# Дневник\nСписок #проект/июнь\n- [ ] Перезвонить"))?;
@@ -105,12 +125,13 @@ mod tests {
         store.change_shelf(&[archived], ShelfAction::Archive, 1)?;
         let trashed = store.insert(&note("Удалённый проект"))?;
         store.change_shelf(&[trashed], ShelfAction::Trash, 2)?;
-        assert_eq!(store.quick_targets("", None, 10)?.len(), 1);
+        assert_eq!(store.quick_targets("", None, 10)?.len(), 2);
+        assert_eq!(store.quick_targets("", Some(task), 1)?[0].1, "Купить хлеб");
         let targets = store.quick_targets("спис #проект", None, 10)?;
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].0, id);
         assert_eq!(targets[0].1, "Дневник");
-        for blocked in [task, snippet, archived, trashed, 123456] {
+        for blocked in [snippet, archived, trashed, 123456] {
             assert!(store.append_quick(blocked, &note("Новый текст")).is_err());
         }
         assert!(store.append_quick(id, &note("#snippets")).is_err());
@@ -127,6 +148,54 @@ mod tests {
         );
         other.change_shelf(&[id], ShelfAction::Archive, 3)?;
         assert!(store.append_quick(id, &note("Отказ")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn append_to_old_single_checkbox_keeps_one_task_and_ignores_literal_tags() -> Result<()> {
+        use crate::store::links::Target;
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let first = "- [x] Купить хлеб @due(2028-02-01T10:15) @p2";
+        let id = store.insert(&note(first))?;
+        let src = Target::Note(store.insert(&note("Источник"))?);
+        let task = Target::Task(id, 2);
+        store.set_link(src, task, true)?;
+        let file = dir.path().join("#tasks.log");
+        fs::write(&file, "#tasks #snippets/python\n- [ ] Текст файла")?;
+        let extra = "Комментарий `#tasks`\n~~~python\n#tasks #snippets\n- [ ] пример\n~~~";
+        store.append_quick(
+            id,
+            &Draft {
+                files: vec![Incoming::File(file.clone())],
+                ..note(extra)
+            },
+        )?;
+        store.append_quick(id, &note("Ещё"))?;
+        let saved = store.editor_entry(id)?;
+        assert_eq!(saved.body, format!("{first}\n{extra}\nЕщё"));
+        assert_eq!(saved.tags, ["tasks"]);
+        assert_eq!(saved.files.len(), 1);
+        let rows = store.tasks()?;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].done);
+        assert_eq!(rows[0].priority, 2);
+        assert!(rows[0].time.is_some());
+        assert!(store.links()?.manual(src, task));
+        assert!(store.links()?.get(Target::Note(id)).is_none());
+        assert_eq!(store.quick_targets("", Some(id), 1)?[0].1, "Купить хлеб");
+
+        let plain = store.insert(&note("Справочник"))?;
+        store.append_quick(
+            plain,
+            &Draft {
+                files: vec![Incoming::File(file)],
+                ..note(extra)
+            },
+        )?;
+        assert!(store.editor_entry(plain)?.tags.is_empty());
+        assert_eq!(store.search("#tasks", false, 10)?.len(), 1);
+        assert!(store.links()?.get(Target::Note(plain)).is_some());
         Ok(())
     }
 

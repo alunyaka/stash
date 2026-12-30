@@ -48,9 +48,10 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let active: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM content WHERE rowid=?
-             AND rowid NOT IN (SELECT entry_id FROM shelves)
-             AND (?='' OR instr(tag_keys,?)>0 OR instr(tag_keys,?)>0))",
+            "SELECT EXISTS(SELECT 1 FROM content c JOIN entries e ON e.id=c.rowid
+             WHERE c.rowid=?1 AND c.rowid NOT IN (SELECT entry_id FROM shelves)
+             AND (?2='' OR instr(c.tag_keys,?3)>0 OR instr(c.tag_keys,?4)>0
+                  OR (?2='tasks' AND e.syntax IS NULL AND stash_tasks(c.body))))",
             params![id, key, format!("\n{key}\n"), format!("\n{key}/")],
             |r| r.get(0),
         )?;
@@ -72,7 +73,7 @@ impl Store {
 
     pub fn set_tag_pin(&mut self, path: &str, on: bool) -> Result<()> {
         ensure!(
-            !on || !crate::snippets::builtin(path),
+            !on || !crate::tags::builtin(path),
             "У встроенного тега постоянное место"
         );
         ensure!(valid_path(path), "Неверный путь тега");
@@ -119,8 +120,10 @@ impl Store {
             .prepare(
                 "SELECT entry_id,rank FROM note_pins WHERE scope=?1
                  AND entry_id NOT IN (SELECT entry_id FROM shelves)
-                 AND EXISTS(SELECT 1 FROM content WHERE rowid=entry_id
-                    AND (?1='' OR instr(tag_keys,?2)>0 OR instr(tag_keys,?3)>0))
+                 AND EXISTS(SELECT 1 FROM content c JOIN entries e ON e.id=c.rowid
+                    WHERE c.rowid=entry_id
+                    AND (?1='' OR instr(c.tag_keys,?2)>0 OR instr(c.tag_keys,?3)>0
+                         OR (?1='tasks' AND e.syntax IS NULL AND stash_tasks(c.body))))
                  ORDER BY rank DESC",
             )?
             .query_map(

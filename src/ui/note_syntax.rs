@@ -12,7 +12,7 @@ pub(super) fn label(syntax: &str) -> &'static str {
 
 #[derive(Clone, Copy)]
 pub(super) struct Snippet {
-    language: &'static str,
+    pub(super) language: &'static str,
     inline: bool,
 }
 
@@ -38,7 +38,7 @@ pub(super) fn title_field(
     let font = if compact {
         bold_font(17.)
     } else {
-        fonts::note(ui.ctx(), 20., true)
+        fonts::note(ui.ctx(), 33., true)
     };
     let response = ui.add(
         TextEdit::singleline(title)
@@ -61,14 +61,30 @@ pub(super) fn title_field(
 
 pub(super) fn heading(ui: &mut Ui, title: &str) {
     if !title.is_empty() {
-        let font = fonts::note(ui.ctx(), 22., true);
-        ui.add(
-            Label::new(RichText::new(title).font(font))
-                .selectable(false)
-                .wrap(),
-        );
+        ui.label(RichText::new(title).font(fonts::note(ui.ctx(), 22., true)));
         ui.add_space(4.);
     }
+}
+
+pub(super) fn title(ui: &mut Ui, title: &str, editable: bool) -> bool {
+    if title.is_empty() && !editable {
+        return false;
+    }
+    let title = if title.is_empty() {
+        RichText::new("Название сниппета").color(palette(ui.ctx()).muted)
+    } else {
+        RichText::new(title)
+    };
+    let label = Label::new(title.font(fonts::note(ui.ctx(), 33., true)))
+        .selectable(false)
+        .wrap();
+    let response = ui.add(if editable {
+        label.sense(Sense::click())
+    } else {
+        label
+    });
+    ui.add_space(24.);
+    editable && response.on_hover_cursor(CursorIcon::Text).clicked()
 }
 
 // A shortcut for editing the tag field. It never changes the note body, and
@@ -148,6 +164,9 @@ pub(super) fn tag_menu(ui: &mut Ui, buffer: &mut String) -> bool {
                             .on_hover_text(title)
                             .clicked()
                         {
+                            if !path.is_empty() {
+                                tags.retain(|t| !crate::store::tasks::builtin(t));
+                            }
                             snippets::assign(&mut tags, &path);
                             *buffer = tags.join(" ");
                             changed = true;
@@ -187,6 +206,8 @@ pub(super) fn editor(
     height: f32,
     tags: &[(String, usize)],
 ) -> Response {
+    let numbered =
+        snippet.language != "text" && (id == Id::new("edit-body") || id == Id::new("draft"));
     let draw = |ui: &mut Ui, body: &mut String| {
         let colors = palette(ui.ctx());
         let editor = TextEdit::multiline(body)
@@ -205,15 +226,29 @@ pub(super) fn editor(
         let font = fonts::code(ui.ctx(), 14.);
         let mut layouter = |ui: &Ui, text: &str, width: f32| {
             let mut job = highlight(ui.ctx(), text, snippet.language, &colors, font.clone());
+            if numbered {
+                leading(&mut job, &font);
+            }
             job.wrap.max_width = width;
             ui.fonts(|f| f.layout_job(job))
         };
-        editor
+        let mut editor = editor
             .code_editor()
             .font(font.clone())
             .layouter(&mut layouter)
-            .hint_text(RichText::new("Вставьте код без разметки…").color(colors.muted))
-            .show(ui)
+            .hint_text(RichText::new("Вставьте код без разметки…").color(colors.muted));
+        if !numbered {
+            return editor.show(ui);
+        }
+        let mut rect = ui.available_rect_before_wrap();
+        rect.min.x += 50.;
+        editor = editor.min_size(vec2(rect.width().max(1.), height));
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            let output = editor.show(ui);
+            gutter(ui, &output.galley, output.galley_pos, &colors, true);
+            output
+        })
+        .inner
     };
     if snippet.inline {
         // Keep completing #snippets/… after typing the root has already
@@ -224,7 +259,135 @@ pub(super) fn editor(
     }
 }
 
+fn leading(job: &mut text::LayoutJob, font: &FontId) {
+    for part in &mut job.sections {
+        part.format.line_height = Some(font.size * 1.85);
+        part.format.valign = Align::Center;
+    }
+}
+
+fn gutter(ui: &Ui, galley: &Galley, origin: Pos2, c: &Palette, wrapped: bool) {
+    let clip = ui.clip_rect().translate(-origin.to_vec2());
+    let first = galley.rows.partition_point(|row| row.max_y() < clip.top());
+    let mut line = if wrapped {
+        galley.rows[..first]
+            .iter()
+            .filter(|r| r.ends_with_newline)
+            .count()
+    } else {
+        first
+    };
+    ui.painter().vline(
+        origin.x - 15.,
+        origin.y..=origin.y + galley.size().y,
+        Stroke::new(1_f32, theme::mix(c.panel, c.ink, 12)),
+    );
+    for (i, row) in galley.rows.iter().enumerate().skip(first) {
+        if row.min_y() > clip.bottom() {
+            break;
+        }
+        if i == 0 || galley.rows[i - 1].ends_with_newline {
+            ui.painter().text(
+                pos2(origin.x - 28., origin.y + row.rect.center().y),
+                Align2::RIGHT_CENTER,
+                (line + 1).to_string(),
+                fonts::code(ui.ctx(), 12.),
+                c.muted,
+            );
+        }
+        line += usize::from(row.ends_with_newline);
+    }
+}
+
+pub(super) fn card(ui: &Ui) -> Frame {
+    let c = palette(ui.ctx());
+    Frame::new()
+        .fill(theme::mix(c.panel, c.ink, 3))
+        .stroke(Stroke::new(1_f32, theme::mix(c.panel, c.ink, 9)))
+        .corner_radius(12)
+        .inner_margin(Margin::symmetric(18, 14))
+}
+
+/// The language changes only the tag. Keep both the title and the gutter out
+/// of the clipboard even for a template or a snippet that also owns files.
+pub(super) fn tools(ui: &mut Ui, text: &str, syntax: &str, editable: bool) -> Option<&'static str> {
+    let c = palette(ui.ctx());
+    let mut change = None;
+    ui.horizontal(|ui| {
+        ui.set_height(30.);
+        let title = if syntax == "auto" {
+            markdown::syntax::label("", text)
+        } else {
+            label(syntax)
+        };
+        if ui.available_width() > 275. {
+            ui.label(
+                RichText::new(icon::CODE)
+                    .size(21.)
+                    .color(tasks::priority_color(3, &c)),
+            );
+        }
+        if editable {
+            ComboBox::from_id_salt("snippet-language")
+                .selected_text(bold(title, 15.))
+                .width(110.)
+                .height((ui.ctx().screen_rect().height() * 0.56).min(540.))
+                .show_ui(ui, |ui| {
+                    for &(lang, name) in SYNTAXES {
+                        if ui.selectable_label(syntax == lang, name).clicked() && lang != syntax {
+                            change = Some(lang);
+                        }
+                    }
+                });
+        } else {
+            ui.label(bold(title, 15.).color(c.muted));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let caption = if syntax == "text" {
+                "Копировать текст"
+            } else {
+                "Копировать код"
+            };
+            let clicked = if ui.available_width() >= 185. {
+                ui.add(
+                    Button::new(
+                        RichText::new(format!("{}   {caption}", icon::COPY))
+                            .size(15.)
+                            .color(c.muted),
+                    )
+                    .frame(false),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            } else {
+                tool(ui, icon::COPY, caption, c.muted).clicked()
+            };
+            if clicked {
+                ui.ctx().copy_text(text.to_owned());
+            }
+        });
+    });
+    ui.add_space(6.);
+    ui.separator();
+    ui.add_space(10.);
+    change
+}
+
 pub(super) fn read(ui: &mut Ui, text: &str, syntax: &str) {
+    card(ui).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let title = if syntax == "auto" {
+            markdown::syntax::label("", text)
+        } else {
+            label(syntax)
+        };
+        ui.label(bold(title, 13.).color(palette(ui.ctx()).muted));
+        ui.add_space(4.);
+        code(ui, text, syntax, false);
+    });
+}
+
+pub(super) fn code(ui: &mut Ui, text: &str, syntax: &str, full: bool) {
     let c = palette(ui.ctx());
     if syntax == "text" {
         fragments::label(
@@ -234,47 +397,21 @@ pub(super) fn read(ui: &mut Ui, text: &str, syntax: &str) {
         );
         return;
     }
-    let job = highlight(ui.ctx(), text, syntax, &c, fonts::code(ui.ctx(), 14.));
-    Frame::new()
-        .fill(c.pale)
-        .stroke(Stroke::new(1_f32, c.line))
-        .corner_radius(10)
-        .inner_margin(12)
+    let font = fonts::code(ui.ctx(), 14.);
+    let mut job = highlight(ui.ctx(), text, syntax, &c, font.clone());
+    if full {
+        leading(&mut job, &font);
+    }
+    ScrollArea::horizontal()
+        .id_salt("whole-note")
+        .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            let title = if syntax == "auto" {
-                markdown::syntax::label("", text)
-            } else {
-                label(syntax)
-            };
-            ui.label(bold(title, 13.).color(c.muted));
-            ui.add_space(4.);
-            ScrollArea::horizontal()
-                .id_salt("whole-note")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    let galley = ui.painter().layout_job(job);
-                    let width = galley.rows.len().to_string().len().max(2) as f32 * 8. + 12.;
-                    let mut rect = ui.available_rect_before_wrap();
-                    rect.min.x += width;
-                    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-                        let origin = ui.next_widget_position().to_vec2();
-                        let clip = ui.clip_rect().translate(-origin);
-                        let first = galley.rows.partition_point(|row| row.max_y() < clip.top());
-                        for (i, row) in galley.rows.iter().enumerate().skip(first) {
-                            if row.min_y() > clip.bottom() {
-                                break;
-                            }
-                            ui.painter().text(
-                                pos2(origin.x - 10., origin.y + row.rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                (i + 1).to_string(),
-                                FontId::monospace(12.),
-                                c.muted,
-                            );
-                        }
-                        fragments::label(ui, Label::new(galley).extend(), None);
-                    });
-                });
+            let galley = ui.painter().layout_job(job);
+            let mut rect = ui.available_rect_before_wrap();
+            rect.min.x += (galley.rows.len().to_string().len() as f32 * 8. + 32.).max(50.);
+            ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                gutter(ui, &galley, ui.next_widget_position(), &c, false);
+                fragments::label(ui, Label::new(galley).extend(), None);
+            });
         });
 }

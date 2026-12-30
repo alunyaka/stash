@@ -38,6 +38,9 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
         .show(ctx, |ui| {
             let mut reset = app.focus && app.gallery.items.is_empty();
             ui.horizontal(|ui| {
+                if tool(ui, icon::ARROW_LEFT, "К списку файлов", c.muted).clicked() {
+                    app.open_files();
+                }
                 ui.label(bold("Галерея", 24.).color(c.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     for (title, archive) in [("Архив", true), ("Записи", false)] {
@@ -49,6 +52,9 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                     }
                 });
             });
+            if app.page != Page::Gallery {
+                return;
+            }
             ui.add_space(10.);
             Frame::new()
                 .fill(c.pale)

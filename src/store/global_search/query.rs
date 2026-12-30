@@ -153,7 +153,7 @@ impl Query {
 
     pub fn matches_kind(&self, target: Target, name: Option<&str>) -> bool {
         if self.ext.is_some() && !matches!(target, Target::File(..))
-            || self.pinned && !matches!(target, Target::Note(_) | Target::Snippet(_))
+            || self.pinned && matches!(target, Target::File(..))
             || self.lang.is_some() && !matches!(target, Target::Snippet(_))
             || (self.overdue || self.backlog || self.done.is_some() || self.due.is_some())
                 && !matches!(target, Target::Task(..))
@@ -198,16 +198,17 @@ impl Query {
                     }))
     }
 
-    pub fn matches_tags(&self, tags: &[String]) -> bool {
-        (!self.untagged || tags.is_empty())
+    pub fn matches_tags(&self, tags: &[String], task: bool) -> bool {
+        (!self.untagged || tags.iter().all(|s| crate::tags::builtin(s)))
             && self.tags.iter().all(|wanted| {
-                tags.iter().any(|tag| {
-                    let tag = tag.to_lowercase();
-                    tag == *wanted
-                        || tag
-                            .strip_prefix(wanted)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                })
+                (task && crate::store::tasks::builtin(wanted))
+                    || tags.iter().any(|tag| {
+                        let tag = tag.to_lowercase();
+                        tag == *wanted
+                            || tag
+                                .strip_prefix(wanted)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })
             })
     }
 }

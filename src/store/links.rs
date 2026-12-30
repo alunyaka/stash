@@ -119,7 +119,7 @@ impl Links {
             && label.chars().count() <= 128
             && !crate::tags::inline(label)
                 .iter()
-                .any(|tag| crate::snippets::is_snippet(tag))
+                .any(|tag| crate::snippets::is_snippet(tag) || tasks::builtin(tag))
             && !label.contains(['\n', '\r', '[', ']', '|'])
             && heading(&format!("# {label}")) == label
             && !self.reserved.contains(&key(label))

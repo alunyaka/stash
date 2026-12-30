@@ -211,7 +211,7 @@ pub fn run(
             .lines()
             .map(str::to_owned)
             .collect();
-        let matching_tags = q.matches_tags(&tags);
+        let matching_tags = q.matches_tags(&tags, false);
         let syntax: Option<String> = row.get(4)?;
         let body = row.get_ref(6)?.as_str()?;
         let accepts = |target, name: &str| {
@@ -234,22 +234,31 @@ pub fn run(
                 .get::<_, Option<usize>>(5)?
                 .unwrap_or(tags.len())
                 .min(tags.len());
+            let main = tasks::primary_marker(body, tags.iter().any(|s| tasks::builtin(s)));
             for task in tasks::parse(id, body, &tags[..manual]) {
                 let target = Target::Task(id, task.marker);
-                if !accepts(target, "") || !q.matches_task(&task, now) {
+                let parent = main == Some(task.marker);
+                if (q.pinned && !parent) || !accepts(target, "") || !q.matches_task(&task, now) {
                     continue;
                 }
                 let mut labels = task.tags;
                 labels.extend(task.inherited_tags);
-                if !q.matches_tags(&labels) {
+                if !q.matches_tags(&labels, true) {
                     continue;
                 }
                 let mut missing = terms(&labels);
                 consume(&task.title, &mut missing);
+                let at = if parent {
+                    consume(body, &mut missing)
+                } else {
+                    None
+                };
                 if missing.is_empty() {
                     hits.push(Hit {
                         target,
-                        detail: source.map_or_else(String::new, sources::Matched::detail),
+                        detail: at.map(|i| excerpt(body, i)).unwrap_or_else(|| {
+                            source.map_or_else(String::new, sources::Matched::detail)
+                        }),
                         line: None,
                     });
                 }

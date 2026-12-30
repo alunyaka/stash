@@ -19,19 +19,33 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for &id in ids {
-            let body: String = tx
+            let (body, labels, count): (String, String, Option<usize>) = tx
                 .query_row(
-                    "SELECT body FROM content WHERE rowid=? AND tags=''
-                AND rowid NOT IN (SELECT entry_id FROM shelves)",
+                    "SELECT c.body,c.tags,e.manual_tag_count FROM content c JOIN entries e ON e.id=c.rowid
+                     WHERE e.id=? AND stash_untagged(c.tags)
+                     AND e.id NOT IN (SELECT entry_id FROM shelves)",
                     [id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
                 )
                 .context("Запись больше не в разделе «Без тегов»")?;
-            let index = TagIndex::new(&body, tags);
-            if index.syntax.is_some() {
-                ensure!(!body.trim().is_empty(), "У записи нет текста для сниппета");
+            let mut manual = tasks::manual_tags(&labels, count)?;
+            for tag in tags {
+                if tasks::builtin(tag) {
+                    tasks::assign(&mut manual);
+                } else if crate::snippets::is_snippet(tag) {
+                    crate::snippets::assign(&mut manual, tag);
+                } else {
+                    manual.push(tag.clone());
+                }
             }
-            index.apply(&tx, id, &body)?;
+            if tags
+                .iter()
+                .any(|s| tasks::builtin(s) || crate::snippets::is_snippet(s))
+            {
+                TagIndex::retag(&tx, id, &body, &labels, &manual, false)?;
+            } else {
+                TagIndex::new(&body, &manual).apply(&tx, id, &body)?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -49,13 +63,19 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         ensure!(
             tx.prepare(
-                "SELECT 1 FROM content WHERE rowid=? AND body=? AND tags=''
+                "SELECT 1 FROM content WHERE rowid=? AND body=? AND stash_untagged(tags)
             AND rowid NOT IN (SELECT entry_id FROM shelves)"
             )?
             .exists(params![id, original])?,
             "Исходная запись изменилась"
         );
-        let index = TagIndex::new(task, tags);
+        let mut manual = tags.to_vec();
+        ensure!(
+            !manual.iter().any(|s| crate::snippets::is_snippet(s)),
+            "Для задачи выберите обычный тег"
+        );
+        tasks::assign(&mut manual);
+        let index = TagIndex::new(task, &manual);
         ensure!(
             index.syntax.is_none() && !tasks::parse(id, task, tags).is_empty(),
             "Введите название задачи без тега snippets"

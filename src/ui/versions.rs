@@ -36,7 +36,7 @@ pub(super) fn show(app: &mut App, ctx: &Context) {
     let Some(mut history) = app.history.take() else {
         return;
     };
-    if !matches!(app.page, Page::List | Page::Detail)
+    if !matches!(app.page, Page::List | Page::Detail) && !app.task_in_reader()
         || app.rows.get(app.selected).map(|r| r.id) != Some(history.entry)
         || app.moving()
     {

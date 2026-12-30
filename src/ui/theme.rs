@@ -75,22 +75,22 @@ const fn colors(dark: bool, bg: u32, text: u32, secondary: u32, highlight: u32) 
 }
 
 const CLASSIC: Palette = Palette {
-    rail: rgb(0x2e3134),
+    rail: rgb(0x2c3034),
     rail_text: rgb(0xd4d6d9),
     rail_muted: rgb(0xa5a9ad),
     rail_title: Color32::WHITE,
-    rail_active: rgb(0x494d51),
+    rail_active: rgb(0x464a4e),
     rail_hover: rgb(0x404448),
     rail_accent: rgb(0xff7776),
-    list: rgb(0xffffff),
+    list: rgb(0xfbfbfd),
     hover: rgb(0xf5f6f8),
     line: rgb(0xe7e8eb),
     pale: rgb(0xf5f6f8),
     tint: rgb(0xfdeeed),
-    selected: rgb(0xeff0f3),
+    selected: rgb(0xfcece9),
     gold: rgb(0xcc8008),
     fill: rgb(0xd54644),
-    ..colors(false, 0xffffff, 0x35363a, 0x71737b, 0xd43f45)
+    ..colors(false, 0xffffff, 0x292d34, 0x697180, 0xd43f45)
 };
 const LIGHT: Palette = Palette {
     line: rgb(0xdce5e2),

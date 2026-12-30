@@ -205,11 +205,12 @@ impl Kind {
     fn gap(self, previous: Option<Self>) -> f32 {
         match (previous, self) {
             (None, _) => 0.,
-            (_, Self::Heading) => 15.,
-            (Some(Self::Heading), _) => 5.,
-            (Some(Self::List), Self::List) | (Some(Self::Quote), Self::Quote) => 4.,
+            (_, Self::Heading) => 28.,
+            (Some(Self::Heading), _) => 16.,
+            (Some(Self::List), Self::List) => 12.,
+            (Some(Self::Quote), Self::Quote) => 4.,
             (_, Self::Quote | Self::Code) | (Some(Self::Quote | Self::Code), _) => 12.,
-            _ => 9.,
+            _ => 18.,
         }
     }
 }
@@ -228,6 +229,7 @@ struct Block<'a> {
     marker: Option<Marker<'a>>,
     clicked: Option<usize>,
     heading: Option<HeadingLevel>,
+    progress: Option<(usize, usize)>,
     section: Option<fold::Heading>,
     language: Option<String>,
     cache_code: bool,
@@ -263,12 +265,12 @@ impl Block<'_> {
             return;
         }
         let (size, line) = match self.heading {
-            Some(HeadingLevel::H1) => (29., 37.),
+            Some(HeadingLevel::H1) => (33., 42.),
             Some(HeadingLevel::H2) => (22., 29.),
             Some(HeadingLevel::H3) => (19., 26.),
             Some(_) => (17., 24.),
-            None if self.marker.is_some() => (16., 22.),
-            None => (16., 24.),
+            None if self.marker.is_some() => (16., 26.),
+            None => (16., 28.),
         };
         let link = self.link.is_some();
         let done = matches!(self.marker, Some(Marker::Task(true, _)));
@@ -342,12 +344,13 @@ impl Block<'_> {
         };
         ui.add_space(kind.gap(block.previous));
         self.previous = Some(kind);
-        let indent = (depth * 25 + quotes * 17).min(118) as i8;
+        let indent = (depth * 29 + quotes * 17).min(118) as i8;
         let mut margin = Margin {
             left: indent,
             ..Default::default()
         };
-        if block.section.as_ref().is_some_and(|s| s.foldable) {
+        let gutter = (ui.available_rect_before_wrap().left() - ui.clip_rect().left()) >= 24.;
+        if !gutter && block.section.as_ref().is_some_and(|s| s.foldable) {
             margin.left += 24;
         }
         let mut frame = Frame::new();
@@ -388,9 +391,28 @@ impl Block<'_> {
             .response
             .rect;
         if let Some(section) = block.section {
-            section.control(ui, rect, first_line, colors);
+            let mut area = rect;
+            if gutter {
+                area.min.x -= 24.;
+            }
+            section.control(ui, area, first_line, colors);
         }
         let p = ui.painter();
+        if let Some((done, count)) = block.progress {
+            let origin = rect.right_top() + vec2(14., first_line / 2. + 1.);
+            let status = p.layout_no_wrap(
+                format!("{done} из {count}"),
+                FontId::proportional(14.),
+                colors.muted,
+            );
+            if origin.x + status.size().x < ui.max_rect().right() {
+                p.galley(
+                    origin - vec2(0., status.size().y / 2.),
+                    status,
+                    colors.muted,
+                );
+            }
+        }
         if quotes > 0 {
             p.rect_filled(
                 Rect::from_min_size(rect.min, vec2(3., rect.height())),
@@ -400,7 +422,7 @@ impl Block<'_> {
         }
         let center = rect.left_top()
             + vec2(
-                indent as f32 - 16.,
+                indent as f32 - 19.,
                 margin.top as f32 + first_line * 0.5 - 0.5,
             );
         match block.marker {
@@ -474,9 +496,7 @@ fn checkbox(ui: &Ui, center: Pos2, task: &Task, colors: &Palette) -> bool {
         )
     });
     let hot = response.hovered() || response.has_focus();
-    let color = if task.done {
-        colors.muted
-    } else if hot && task.priority == 4 {
+    let color = if task.done || (hot && task.priority == 4) {
         colors.accent
     } else {
         super::tasks::priority_color(task.priority, colors)
@@ -654,6 +674,7 @@ fn paragraph(
 pub(super) fn render_entry(
     ui: &mut Ui,
     entry: &crate::store::Entry,
+    start: usize,
     tasks: &[&Task],
     read_only: bool,
     bindings: &[(usize, String)],
@@ -663,7 +684,8 @@ pub(super) fn render_entry(
     let marker = render_document(
         ui,
         (!read_only).then_some(entry.id),
-        &entry.body,
+        &entry.body[start..],
+        start,
         tasks,
         Some(&mut images),
     );
@@ -672,20 +694,21 @@ pub(super) fn render_entry(
 
 #[cfg(test)]
 fn render(ui: &mut Ui, note: i64, body: &str, tasks: &[&Task]) -> Option<usize> {
-    render_document(ui, Some(note), body, tasks, None)
+    render_document(ui, Some(note), body, 0, tasks, None)
 }
 
 fn render_document(
     ui: &mut Ui,
     note: Option<i64>,
     body: &str,
+    start: usize,
     tasks: &[&Task],
     images: Option<&mut article::Images<'_>>,
 ) -> Option<usize> {
     ui.push_id(("note-reader", note), |ui| {
         ui.spacing_mut().item_spacing.y = 0.;
         let mut sections = note.map(|id| fold::Sections::new(ui.ctx(), body, id));
-        let marker = render_blocks(ui, body, tasks, sections.as_mut(), images);
+        let marker = render_blocks(ui, body, start, tasks, sections.as_mut(), images);
         if note.is_some() {
             ui.ctx()
                 .data_mut(|d| d.remove::<String>(Id::new("jump-heading")));
@@ -696,12 +719,13 @@ fn render_document(
 }
 
 pub(super) fn read_only(ui: &mut Ui, body: &str, tasks: &[&Task]) {
-    let _ = render_document(ui, None, body, tasks, None);
+    let _ = render_document(ui, None, body, 0, tasks, None);
 }
 
 fn render_blocks(
     ui: &mut Ui,
     body: &str,
+    start: usize,
     tasks: &[&Task],
     mut sections: Option<&mut fold::Sections>,
     mut images: Option<&mut article::Images<'_>>,
@@ -806,13 +830,16 @@ fn render_blocks(
                 // Pulldown may include list indentation before the three-byte marker.
                 let marker = span.end - 3;
                 let task = tasks
-                    .binary_search_by_key(&marker, |task| task.marker)
+                    .binary_search_by_key(&(start + marker), |task| task.marker)
                     .ok()
                     .map(|index| tasks[index])
                     .filter(|task| {
                         body[marker..].split(['\r', '\n']).next() == Some(task.source.as_str())
                     });
-                hidden = task.and_then(Task::metadata_range).unwrap_or_default();
+                hidden = task
+                    .and_then(Task::metadata_range)
+                    .map(|range| range.start - start..range.end - start)
+                    .unwrap_or_default();
                 block.marker = Some(Marker::Task(done, task));
             }
             Event::Start(Tag::BlockQuote(_)) => {
@@ -963,6 +990,19 @@ fn render_blocks(
                 block.flush(ui, depth, quotes, &colors);
                 ui.add(Separator::default().spacing(24.));
                 block.previous = None;
+            }
+            Event::End(TagEnd::Heading(_)) if start > 0 => {
+                // Progress belongs only to the checklist immediately following
+                // this heading. It is painted separately, never copied as text.
+                if let Some((Event::Start(Tag::List(_)), range)) = events.peek() {
+                    let first = tasks.partition_point(|t| t.marker < start + range.start);
+                    let end = tasks.partition_point(|t| t.marker < start + range.end);
+                    if end > first {
+                        let done = tasks[first..end].iter().filter(|t| t.done).count();
+                        block.progress = Some((done, end - first));
+                    }
+                }
+                block.flush(ui, depth, quotes, &colors);
             }
             Event::End(
                 TagEnd::Paragraph
@@ -1282,7 +1322,7 @@ mod tests {
             });
         });
         let section = |text, index: usize| &galley(&output, text).job.sections[index].format;
-        assert_eq!(section("Тема", 0).font_id, fonts::note(&ctx, 29., true));
+        assert_eq!(section("Тема", 0).font_id, fonts::note(&ctx, 33., true));
         let note = fonts::note(&ctx, 16., false);
         let code = fonts::code(&ctx, 14.);
         assert_eq!(note.size, 21.);

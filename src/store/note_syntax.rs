@@ -82,7 +82,7 @@ pub(super) fn migrate(db: &mut Connection) -> Result<()> {
 }
 
 impl Catalog {
-    /// Virtual destinations are available even before the first snippet.
+    /// Virtual destinations are available even before the first task or snippet.
     /// Keep them out of the persisted tag index and the untagged count.
     pub fn with_snippets(mut self) -> Self {
         let root = match self.tag_position(snippets::ROOT) {
@@ -101,7 +101,10 @@ impl Catalog {
                 self.tags.insert(i, (path, 0));
             }
         }
-        self.pinned_tags.retain(|tag| !snippets::builtin(tag));
+        if let Err(i) = self.tag_position(tasks::ROOT) {
+            self.tags.insert(i, (tasks::ROOT.to_owned(), 0));
+        }
+        self.pinned_tags.retain(|tag| !crate::tags::builtin(tag));
         self
     }
 }
@@ -156,11 +159,14 @@ mod tests {
         assert!(db.set_task_done(&task, true).is_err());
         assert!(db.search("#молоко", false, 1)?.is_empty());
         assert_eq!(db.search("#магазин", false, 1)?.len(), 1);
+        // The standalone checkbox and its schedule are not code. Switching
+        // back yields an ordinary note unless the task tag is chosen again.
+        assert_eq!(db.editor_entry(id)?.body, "купить #молоко\n");
         db.set_tags(id, &["магазин".into()])?;
-        assert_eq!(db.tasks()?.len(), 1);
+        assert!(db.tasks()?.is_empty());
         let restored = db.search("#молоко", false, 1)?.remove(0);
         assert_eq!(restored.syntax, None);
-        assert_eq!(restored.body, body);
+        assert_eq!(restored.body, "купить #молоко\n");
         assert_eq!(restored.files[0].path, original.files[0].path);
         db.change_shelf(&[id], ShelfAction::Trash, 1)?;
         assert!(db.add_tag(id, "snippets/python").is_err());
@@ -210,7 +216,7 @@ mod tests {
         assert_eq!(db.add_tag_to_entries(&[id, id], "snippets/python")?, 1);
         assert_eq!(db.add_tag_to_entries(&[id], "snippets/python")?, 0);
         let catalog = db.catalog()?.with_snippets();
-        assert_eq!(catalog.untagged, 0);
+        assert_eq!(catalog.untagged, 1);
         assert!(catalog.tags.contains(&("snippets".into(), 1)));
         assert!(db.set_tag_pin("snippets", true).is_err());
         assert!(db.set_tag_icon("Snippets/python", None).is_err());

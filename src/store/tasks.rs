@@ -1,5 +1,9 @@
 //! Markdown is the single source of truth. The date, recurrence, priority and
 //! tags travel with their checkbox when a note is rearranged in the text editor.
+mod primary;
+pub use primary::{assign, builtin, prepare_entry, primary, unassign, ROOT};
+pub(super) use primary::{prepared, primary_marker};
+
 use super::{tag_icons, Draft, Store, TagIndex};
 use crate::{recurrence::Repeat, tags};
 use anyhow::{ensure, Context, Result};
@@ -170,24 +174,19 @@ fn distinct(names: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
-/// Attachment-only entries live in Files. A single task or a list made
-/// entirely of tasks lives in Tasks. Retain any surrounding prose in Notes.
+/// A checklist remains a note. Without an explicit #tasks label only a
+/// single, standalone checkbox is displayed as its own entry.
 pub fn is_note(body: &str) -> bool {
-    let text = body.trim();
-    if text.is_empty() {
-        return false;
-    }
-    if !text.starts_with(['-', '*', '+']) || !text.contains('[') {
-        return true;
-    }
-    let mut end = 0;
-    for (range, _) in lines(body) {
-        if !matches!(body[end..range.start].trim(), "-" | "*" | "+") {
-            return true;
-        }
-        end = range.end;
-    }
-    !body[end..].trim().is_empty()
+    !body.trim().is_empty() && primary_marker(body, false).is_none()
+}
+
+pub(super) fn note_with_labels(body: &str, labels: &str) -> bool {
+    !body.trim().is_empty() && primary_marker(body, labels.lines().any(builtin)).is_none()
+}
+
+pub(super) fn contains_task(body: &str) -> bool {
+    (body.contains("[ ]") || body.contains("[x]") || body.contains("[X]"))
+        && lines(body).next().is_some()
 }
 
 /// Extract tasks in source order. Keep note-level tags separate from a
@@ -241,7 +240,7 @@ pub fn parse(entry_id: i64, body: &str, manual: &[String]) -> Vec<Task> {
             source: source.to_owned(),
             note: note.clone(),
             title: title.trim().to_owned(),
-            tags: distinct(own),
+            tags: distinct(own.into_iter().filter(|tag| !builtin(tag))),
             inherited_tags: Vec::new(),
             done,
             due: suffix.due,
@@ -251,7 +250,7 @@ pub fn parse(entry_id: i64, body: &str, manual: &[String]) -> Vec<Task> {
         });
     }
     common.extend(spans.map(|s| body[s].to_owned()));
-    let inherited = distinct(common);
+    let inherited = distinct(common.into_iter().filter(|tag| !builtin(tag)));
     for task in &mut tasks {
         task.inherited_tags = inherited.clone();
     }
@@ -389,6 +388,7 @@ impl Store {
         );
         self.insert(&Draft {
             body,
+            tags: vec![ROOT.into()],
             ..Draft::default()
         })
     }
@@ -446,14 +446,22 @@ impl Store {
             "SELECT c.body,c.tags,e.manual_tag_count FROM content c JOIN entries e ON e.id=c.rowid WHERE e.id=? AND e.syntax IS NULL",
             [task.entry_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         ).context("Запись не найдена")?;
-        let manual = manual_tags(&labels, count)?;
+        let mut manual = manual_tags(&labels, count)?;
         let current = parse(task.entry_id, &body, &manual)
             .into_iter()
             .find(|t| t.marker == task.marker && t.source == task.source)
             .context("Задача была изменена или удалена. Откройте её заново.")?;
         let line = edit(&current)?;
         if line != current.source {
+            // The task dialog edits user labels. A typed system hashtag
+            // belongs to the card, even if a title rewrite removes its span.
+            let typed = labels.lines().any(builtin)
+                && !manual.iter().any(|s| builtin(s))
+                && primary_marker(&body, true) == Some(current.marker);
             body.replace_range(current.marker..current.marker + current.source.len(), &line);
+            if typed && !tags::inline(&body).iter().any(|s| builtin(s)) {
+                assign(&mut manual);
+            }
             let index = TagIndex::new(&body, &manual);
             ensure!(
                 index.syntax.is_none(),

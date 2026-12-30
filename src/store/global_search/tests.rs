@@ -380,3 +380,30 @@ fn paths_match_one_file_and_its_parent_without_scanning_siblings() -> Result<()>
     assert_eq!(search(&db, "type:file маркером")?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn task_filter_sees_embedded_tasks_and_the_parent_description_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::open(dir.path())?;
+    let id = db.insert(&Draft {
+        body: "Релиз\nОтправить уведомление\n- [ ] Подзадача".into(),
+        tags: vec!["tasks".into()],
+        ..Default::default()
+    })?;
+    db.set_note_pin(id, None, true)?;
+    assert_eq!(search(&db, "is:pinned")?.len(), 1);
+    assert_eq!(search(&db, "#tasks no:tags")?.len(), 2);
+    assert_eq!(
+        search(&db, "#tasks уведомление")?[0].target,
+        Target::Task(id, 2)
+    );
+    assert_eq!(search(&db, "уведомление")?.len(), 1);
+    assert!(search(&db, "type:note уведомление")?.is_empty());
+    db.insert(&Draft {
+        tags: vec!["snippets/python".into()],
+        body: "print('hi')".into(),
+        ..Default::default()
+    })?;
+    assert_eq!(search(&db, "no:tags #snippets")?.len(), 1);
+    Ok(())
+}

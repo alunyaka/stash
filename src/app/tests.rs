@@ -742,7 +742,7 @@ fn quoted_source_terms_never_retag_a_query_or_select_snippets() {
     let title = r#"source:"Окно #блог/макеты #snippets/python и #работа""#;
     s.app.query = format!("{title}  #работа");
     s.app.filter_changed();
-    assert_eq!(s.app.filter, Filter::Notes);
+    assert_eq!(s.app.filter, Filter::All);
     assert_eq!(s.app.shared_tag(), Some("работа"));
     assert!(!s.app.expanded_tags.contains("блог"));
     let rename = s.app.catalog.tag_rename("работа", "Планы").unwrap();
@@ -868,7 +868,7 @@ fn note_drop_in_notes_keeps_open_note_and_respects_inline_tags() {
     assert_eq!(s.app.rows[0].tags, ["работа", "блог", "блог/макеты"]);
     assert_eq!(s.app.rows[0].body, body);
     assert_eq!(s.app.rows[s.app.selected].id, selected);
-    assert!(s.app.page == Page::Detail && s.app.filter == Filter::Notes);
+    assert!(s.app.page == Page::Detail && s.app.filter == Filter::All);
     assert!(s.app.errors.is_empty());
 }
 
@@ -956,17 +956,17 @@ fn sidebar_folded_tags_open_only_for_the_duration_of_a_note_drag() {
 }
 
 #[test]
-fn sidebar_gallery_hides_results_and_reselecting_the_same_tag_opens_overview() {
+fn file_gallery_hides_results_and_clicking_a_tag_shows_matching_entries() {
     let mut s = tag_session();
     click_label(&mut s, "работа");
     assert_eq!(s.app.query, "#работа");
-    click_label(&mut s, "Галерея");
+    click_label(&mut s, "Файлы");
+    click_label(&mut s, egui_phosphor::regular::IMAGES);
     s.frame(RawInput::default());
     assert!(s.app.page == Page::Gallery);
     assert!(s.ctx.read_response(egui::Id::new("query")).is_none());
     click_label(&mut s, "работа");
-    assert!(s.app.page == Page::Tag);
-    click_label(&mut s, "Заметки");
+    assert!(s.app.page == Page::List);
     assert!(s.app.page == Page::List);
     assert_eq!(s.app.query, "#работа");
     assert_eq!(s.app.rows.len(), 1);
@@ -1040,26 +1040,33 @@ fn sidebar_disclosure_only_folds_nested_filters_and_notes_remains_selectable() {
     for label in ["Важные", "Без тегов"] {
         assert!(!in_sidebar(&output, label));
     }
-    for label in ["Задачи", "Сегодня", "Беклог"] {
+    for label in ["tasks", "snippets"] {
         assert!(in_sidebar(&output, label));
     }
-    let tasks = widget_pos(&s, "fold-tasks");
+    let tasks = widget_pos(&s, ("expand-tag", "tasks"));
+    click(&mut s, tasks, egui::PointerButton::Primary);
+    let output = s.frame(RawInput::default());
+    for label in ["Сегодня", "Без срока", "Предстоящие", "Выполненные"]
+    {
+        assert!(in_sidebar(&output, label));
+    }
     click(&mut s, tasks, egui::PointerButton::Primary);
     finish_sidebar_animation(&mut s);
     let output = s.frame(RawInput::default());
-    for label in ["Важные", "Без тегов", "Сегодня", "Беклог"] {
+    for label in ["Важные", "Без тегов", "Сегодня", "Без срока"] {
         assert!(!in_sidebar(&output, label));
     }
-    assert!(in_sidebar(&output, "Задачи"));
+    assert!(in_sidebar(&output, "tasks"));
     assert_eq!(s.app.location.sidebar_sections(), s.app.folded);
-    click_label(&mut s, "Задачи");
+    click_label(&mut s, "tasks");
     assert!(s.app.page == Page::Tasks);
     click(&mut s, tasks, egui::PointerButton::Primary);
     finish_sidebar_animation(&mut s);
-    click_label(&mut s, "Галерея");
+    click_label(&mut s, "Файлы");
+    click_label(&mut s, egui_phosphor::regular::IMAGES);
     assert!(s.app.page == Page::Gallery);
-    click_label(&mut s, "Заметки");
-    assert_eq!(s.app.filter, Filter::Notes);
+    click_label(&mut s, "Все записи");
+    assert_eq!(s.app.filter, Filter::All);
     assert!(s.app.page == Page::List);
     assert_eq!(s.app.folded, 1);
 }
@@ -1073,6 +1080,7 @@ fn short_sidebar_fits_tags_and_narrow_rail_keeps_gallery_and_settings() {
     assert_eq!(s.app.query, "#блог");
     s.app.folded = 3;
     resize_main_window(&mut s, 680., 420.);
+    click_label(&mut s, egui_phosphor::regular::PAPERCLIP);
     click_label(&mut s, egui_phosphor::regular::IMAGES);
     assert!(s.app.page == Page::Gallery);
     click_label(&mut s, egui_phosphor::regular::SLIDERS_HORIZONTAL);
@@ -1120,6 +1128,8 @@ fn batch_checkboxes_sort_nonadjacent_untagged_notes_and_keep_the_search() {
     }
     click_label(&mut s, "Без тегов");
     s.event(Event::Text("Кадр".into()));
+    let menu = widget_pos(&s, "list-heading");
+    click(&mut s, menu, egui::PointerButton::Primary);
     click_label(&mut s, "Выбрать");
     assert_eq!(s.app.selection, Some(HashSet::new()));
     click_card(&mut s, 0, "check-note", Modifiers::NONE);
@@ -1225,6 +1235,8 @@ fn batch_select_all_is_limited_to_loaded_results_and_clears_on_filter_change() {
     insert_note(&mut s, "Вторая", vec![]);
     s.app.limit = 2;
     s.app.refresh();
+    let menu = widget_pos(&s, "list-heading");
+    click(&mut s, menu, egui::PointerButton::Primary);
     click_label(&mut s, "Выбрать");
     let all = widget_pos(&s, "select-all-notes");
     click(&mut s, all, egui::PointerButton::Primary);
@@ -1279,6 +1291,8 @@ fn range_shift_reuses_the_first_click_when_shrinking_or_reversing() {
 #[test]
 fn range_ctrl_shift_on_checkboxes_adds_to_disjoint_checks() {
     let mut s = range_session();
+    let menu = widget_pos(&s, "list-heading");
+    click(&mut s, menu, egui::PointerButton::Primary);
     click_label(&mut s, "Выбрать");
     click_card(&mut s, 4, "check-note", Modifiers::NONE);
     click_card(&mut s, 2, "check-note", Modifiers::NONE);
@@ -1300,7 +1314,7 @@ fn range_drag_from_the_middle_tags_only_the_selected_rows() {
     assert_eq!(s.app.catalog.untagged, 2);
     assert_checked(&s, &[]);
     assert!(s.app.filter == Filter::Untagged && s.app.errors.is_empty());
-    click_label(&mut s, "Заметки");
+    click_label(&mut s, "Все записи");
     let tagged: HashSet<_> = s
         .app
         .rows
@@ -1327,7 +1341,7 @@ fn range_anchor_follows_ids_on_load_more_and_refresh_but_resets_on_filter_change
     assert_checked(&s, &[1, 2]);
     click_card(&mut s, 5, "open", Modifiers::SHIFT);
     assert_checked(&s, &[2, 3, 4, 5]);
-    click_label(&mut s, "Заметки");
+    click_label(&mut s, "Все записи");
     assert!(s.app.selection.is_none());
     s.key(Modifiers::NONE, Key::ArrowDown);
     let pos = card_pos(&s, 3, "open");
@@ -1803,12 +1817,11 @@ fn untagged_sidebar_search_and_switches_are_scoped_to_the_active_filter() {
     assert_eq!(s.app.rows.len(), 2);
     click_label(&mut s, "Без тегов");
     click_label(&mut s, "работа");
-    assert!(s.app.page == Page::Tag);
-    click_label(&mut s, "Заметки");
-    assert_eq!(s.app.filter, Filter::Notes);
+    assert!(s.app.page == Page::List);
+    assert_eq!(s.app.filter, Filter::All);
     assert_eq!(s.app.rows.len(), 1);
     assert_eq!(s.app.query, "#работа");
-    click_label(&mut s, "Заметки");
+    click_label(&mut s, "Все записи");
     assert_eq!(s.app.rows.len(), 4);
 }
 
@@ -1853,7 +1866,7 @@ fn sorting_untagged_notes_keeps_the_position_and_shows_when_done() {
 #[test]
 fn task_dialog_parses_user_phrase_and_delivers_one_reminder_at_local_time() {
     let mut s = Session::new();
-    click_label(&mut s, "Задачи");
+    click_label(&mut s, "tasks");
     assert!(s.app.page == Page::Tasks);
     s.key(CTRL, Key::N);
     s.frame(Default::default());
@@ -1895,7 +1908,7 @@ fn note_and_task_list_share_completion_and_cancel_pending_alarms() {
     s.key(CTRL, Key::Enter);
     assert_eq!(s.app.tasks.open_count(), 1);
     assert!(s.app.next_reminder.is_some());
-    click_label(&mut s, "Задачи");
+    click_label(&mut s, "tasks");
     s.frame(Default::default());
     let task = s.app.db.lock().unwrap().tasks().unwrap().remove(0);
     let id = egui::Id::new(("task", task.entry_id, task.marker)).with("done");
@@ -1903,12 +1916,16 @@ fn note_and_task_list_share_completion_and_cancel_pending_alarms() {
     click(&mut s, pos, egui::PointerButton::Primary);
     assert_eq!(s.app.tasks.open_count(), 0);
     assert!(s.app.next_reminder.is_none());
-    assert!(s.app.page == Page::Tasks && s.app.rows.is_empty());
+    assert!(s.app.page == Page::Tasks);
+    assert_eq!(s.app.rows.len(), 1);
     assert!(s.app.db.lock().unwrap().search("", false, 1).unwrap()[0]
         .body
         .starts_with("- [x] сохранить макет"));
-    click_label(&mut s, "Завершённые");
-    click_label(&mut s, "Отдельная задача");
+    click_label(&mut s, "Выполненные");
+    s.frame(RawInput::default());
+    let id = egui::Id::new(("task", task.entry_id, task.marker)).with("note");
+    let pos = s.ctx.read_response(id).unwrap().rect.center();
+    click(&mut s, pos, egui::PointerButton::Primary);
     assert!(s.app.page == Page::Detail);
     let task = s.app.db.lock().unwrap().tasks().unwrap().remove(0);
     s.app.toggle_task(&task);
@@ -1921,7 +1938,7 @@ fn note_and_task_list_share_completion_and_cancel_pending_alarms() {
 fn recurring_task_highlights_the_phrase_and_weekdays_can_be_changed_by_clicking() {
     use stash::recurrence::Repeat;
     let mut s = Session::new();
-    click_label(&mut s, "Задачи");
+    click_label(&mut s, "tasks");
     s.key(CTRL, Key::N);
     s.frame(Default::default());
     let schedule = "каждый понедельник среду и пятницу в 16:30";
@@ -2172,7 +2189,8 @@ fn gallery_session() -> Session {
 #[test]
 fn gallery_search_viewer_and_keyboard_navigation_open_the_matching_note() {
     let mut s = gallery_session();
-    click_label(&mut s, "Галерея");
+    click_label(&mut s, "Файлы");
+    click_label(&mut s, egui_phosphor::regular::IMAGES);
     assert_eq!(s.app.gallery.items.len(), 2);
     let path = s.app.gallery.items[0].file.path.clone();
     let pos = widget_pos(&s, ("tile", &path));
@@ -2334,11 +2352,11 @@ fn snippet_tag_preserves_code_on_copy_edit_and_reopening() {
     let code = "#include <stdio.h>\n  // #пример\n- [ ] завтра в 10:00 звонок\n";
     insert_note(&mut s, code, vec!["код".into()]);
     assert_eq!(s.app.rows[0].tags, ["код", "пример"]);
-    click_label(&mut s, egui_phosphor::regular::TAG);
+    click_label(&mut s, egui_phosphor::regular::PLUS);
     click_label(&mut s, BRACKETS_CURLY);
     click_label(&mut s, "#snippets/cpp");
-    click_label(&mut s, "Применить");
-    assert_eq!(s.app.filter, Filter::Snippets);
+    click_label(&mut s, egui_phosphor::regular::CHECK);
+    assert_eq!(s.app.filter, Filter::All);
     assert_eq!(s.app.rows[0].syntax.as_deref(), Some("cpp"));
     assert_eq!(s.app.rows[0].tags, ["код", "snippets/cpp"]);
     assert!(s.app.db.lock().unwrap().tasks().unwrap().is_empty());
@@ -2359,11 +2377,11 @@ fn snippet_tag_preserves_code_on_copy_edit_and_reopening() {
         .any(|cmd| matches!(cmd,egui::OutputCommand::CopyText(text) if text==&edited)));
     s.app.refresh();
     assert_eq!(s.app.rows[0].syntax.as_deref(), Some("cpp"));
-    click_label(&mut s, egui_phosphor::regular::TAG);
+    click_label(&mut s, egui_phosphor::regular::PLUS);
     click_label(&mut s, BRACKETS_CURLY);
     click_label(&mut s, "Убрать тег");
-    click_label(&mut s, "Применить");
-    assert_eq!(s.app.filter, Filter::Notes);
+    click_label(&mut s, egui_phosphor::regular::CHECK);
+    assert_eq!(s.app.filter, Filter::All);
     assert_eq!(s.app.rows[0].syntax, None);
     assert_eq!(s.app.rows[0].body, edited);
     assert_eq!(s.app.rows[0].tags, ["код", "пример", "строка"]);
@@ -2552,12 +2570,14 @@ fn fonts_preview_reset_cancel_and_persist_without_modifying_notes() {
 }
 
 fn scroll_to_python(s: &mut Session) -> egui::Pos2 {
-    // Languages have an independent viewport. Scroll from its first
-    // visible language, keeping common tags and the note list stationary.
+    // Unused languages are hidden until the user explicitly expands the menu.
     assert!(s
         .ctx
         .read_response(egui::Id::new(("filter-tag", "snippets/python")))
         .is_none());
+    let button = widget_pos(s, "all-languages");
+    click(s, button, egui::PointerButton::Primary);
+    s.frame(RawInput::default());
     s.event(Event::PointerMoved(tag_pos(s, "snippets/bash")));
     s.event(Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
@@ -2614,7 +2634,7 @@ fn snippet_language_drop_replaces_language_and_keeps_the_open_draft() {
         "rule Hello { condition: true }",
         vec!["lab".into(), "snippets/yara".into()],
     );
-    assert!(s.app.rows.is_empty());
+    assert_eq!(s.app.rows[0].syntax.as_deref(), Some("yara"));
     s.app.select_filter(Filter::Snippets);
     assert_eq!(s.app.rows[0].syntax.as_deref(), Some("yara"));
     s.app.draft.body = "текст черновика".into();
@@ -2996,13 +3016,16 @@ fn template_reader_and_command_palette_keep_source_and_draft_separate() {
     s.app.changed();
     s.app.select_filter(Filter::Snippets);
     s.frame(RawInput::default());
+    click_label(&mut s, egui_phosphor::regular::DOTS_THREE);
     click_label(&mut s, "Шаблон");
     assert!(s.app.db.lock().unwrap().template_enabled(id).unwrap());
+    click_label(&mut s, egui_phosphor::regular::DOTS_THREE);
     click_label(&mut s, "Заполнить и скопировать");
     assert!(s.app.template_form.is_some());
     s.event(Event::Text("secret".into()));
     s.key(Modifiers::NONE, Key::Escape);
     assert!(s.app.template_form.is_none());
+    click_label(&mut s, egui_phosphor::regular::DOTS_THREE);
     click_label(&mut s, "Заполнить и скопировать");
     s.event(Event::Text("web02".into()));
     let output = s.event(Event::Key {
@@ -3065,7 +3088,7 @@ fn command_palette_filters_opens_and_inserts_only_raw_snippet_text() {
     assert!(s.app.commands.is_some());
     s.event(Event::Text("Космос".into()));
     s.key(Modifiers::NONE, Key::Enter);
-    assert_eq!(s.app.filter, Filter::Snippets);
+    assert_eq!(s.app.filter, Filter::All);
     assert_eq!(s.app.rows[s.app.selected].id, id);
     s.app.select_filter(Filter::Notes);
     s.app.navigate(Page::Compose);

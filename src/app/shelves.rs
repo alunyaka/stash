@@ -30,7 +30,7 @@ impl App {
     }
 
     pub(crate) fn shelf_action(&mut self, action: ShelfAction) {
-        if matches!(self.page, Page::List | Page::Detail) {
+        if matches!(self.page, Page::List | Page::Detail) || self.task_in_reader() {
             self.shelf_targets(self.target_ids(), action);
         }
     }
@@ -62,7 +62,9 @@ impl App {
         match result {
             Ok(()) => {
                 self.end_selection();
-                self.navigate(Page::List);
+                if self.page != Page::Tasks {
+                    self.navigate(Page::List);
+                }
                 self.thumbnails.clear();
                 self.reader_images.clear();
                 self.changed();

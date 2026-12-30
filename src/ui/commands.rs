@@ -166,7 +166,7 @@ impl App {
                     Action::Undo,
                 );
             }
-            if matches!(self.page, Page::Detail | Page::List)
+            if (matches!(self.page, Page::Detail | Page::List) || self.task_in_reader())
                 && !self.filter.hidden()
                 && self.rows.get(self.selected).is_some()
             {
@@ -225,7 +225,7 @@ impl App {
                 Action::Settings,
             );
             for (name, filter) in [
-                ("Заметки", Filter::Notes),
+                ("Все записи", Filter::All),
                 ("Сниппеты", Filter::Snippets),
                 ("Важные", Filter::Starred),
                 ("Без тегов", Filter::Untagged),
@@ -352,12 +352,10 @@ impl App {
         match action {
             Action::Transform(op) => transforms::open(self, ctx, op, read_only),
             Action::New => {
-                self.select_filter(Filter::Notes);
                 self.navigate(Page::Compose);
             }
             Action::Task => {
-                self.end_selection();
-                self.navigate(Page::Tasks);
+                self.open_tasks();
                 self.tasks.new_task(ctx);
             }
             #[cfg(windows)]
@@ -376,11 +374,7 @@ impl App {
             Action::Section(filter) => self.select_filter(filter),
             Action::Files => self.open_files(),
             Action::Gallery => self.open_gallery(),
-            Action::Tasks => {
-                self.end_selection();
-                self.tasks.reset_filters();
-                self.navigate(Page::Tasks);
-            }
+            Action::Tasks => self.open_tasks(),
             Action::Tag(tag) => self.tag_clicked(ctx, format!("#{tag}")),
             Action::Assign(tag) => {
                 let ids = self

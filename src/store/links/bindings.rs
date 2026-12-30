@@ -68,7 +68,7 @@ impl Target {
         let (entry, _, slot) = self.address();
         let valid = tx.query_row(
             "SELECT e.syntax IS NOT NULL,c.body,
-                EXISTS(SELECT 1 FROM files WHERE entry_id=e.id AND position=?2)
+                EXISTS(SELECT 1 FROM files WHERE entry_id=e.id AND position=?2),c.tags
              FROM entries e JOIN content c ON e.id=c.rowid
              WHERE e.id=?1 AND e.id NOT IN (SELECT entry_id FROM shelves)",
             params![entry, slot],
@@ -76,7 +76,9 @@ impl Target {
                 let snippet: bool = r.get(0)?;
                 let body = r.get_ref(1)?.as_str()?;
                 Ok(match self {
-                    Self::Note(_) => !snippet && tasks::is_note(body),
+                    Self::Note(_) => {
+                        !snippet && tasks::note_with_labels(body, r.get_ref(3)?.as_str()?)
+                    }
                     Self::Snippet(_) => snippet,
                     Self::Task(..) => {
                         !snippet && tasks::lines(body).any(|(range, _)| range.start == slot)
@@ -223,29 +225,94 @@ pub(in crate::store) fn move_files(
     Ok(map)
 }
 
+// An entry and a first checkbox may already have independent links when
+// a checklist is explicitly promoted. Keep both sets on the single card.
+fn promote(tx: &Transaction<'_>, id: i64, marker: usize) -> Result<()> {
+    let overlap: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT e.id,t.id FROM wiki_nodes e JOIN wiki_nodes t USING(entry_id)
+         WHERE e.entry_id=? AND e.kind='entry' AND t.kind='task' AND t.slot=?",
+            (id, marker),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((entry, task)) = overlap {
+        tx.execute("UPDATE wiki_names SET node=? WHERE node=?", (task, entry))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO wiki_edges
+                    SELECT ?1,destination FROM wiki_edges WHERE source=?2 AND destination<>?1
+                    UNION ALL SELECT source,?1 FROM wiki_edges WHERE destination=?2 AND source<>?1",
+            (task, entry),
+        )?;
+        tx.execute("INSERT OR IGNORE INTO wiki_edge_lines
+                    SELECT ?1,destination,line FROM wiki_edge_lines WHERE source=?2 AND destination<>?1",
+                    (task, entry))?;
+        tx.execute(
+            "UPDATE OR IGNORE recent_items SET node=? WHERE node=?",
+            (task, entry),
+        )?;
+        tx.execute("DELETE FROM wiki_nodes WHERE id=?", [entry])?;
+    } else {
+        tx.execute(
+            "UPDATE wiki_nodes SET kind='task',slot=? WHERE entry_id=? AND kind='entry'",
+            (marker, id),
+        )?;
+    }
+    Ok(())
+}
+
 pub(in crate::store) fn move_tasks(
     tx: &Transaction<'_>,
     id: i64,
     body: &str,
-    snippet: bool,
+    tags: &crate::store::TagIndex,
 ) -> Result<()> {
-    if !tx
-        .prepare_cached("SELECT 1 FROM wiki_nodes WHERE entry_id=? AND kind IN ('entry','task')")?
-        .exists([id])?
-    {
+    let linked_tasks: Option<bool> = tx
+        .prepare_cached(
+            "SELECT max(kind='task') FROM wiki_nodes
+             WHERE entry_id=? AND kind IN ('entry','task')",
+        )?
+        .query_row([id], |r| r.get(0))?;
+    let Some(linked_tasks) = linked_tasks else {
+        return Ok(());
+    };
+    let snippet = tags.syntax.is_some();
+    let next = if snippet {
+        None
+    } else {
+        tasks::primary_marker(body, tags.labels.lines().any(tasks::builtin))
+    };
+    // Plain editor saves and snippet edits never need to read back the
+    // whole old body unless individual checkboxes have incoming links.
+    if !linked_tasks {
+        if let Some(marker) = next {
+            promote(tx, id, marker)?;
+        } else if !snippet && body.trim().is_empty() {
+            tx.execute(
+                "DELETE FROM wiki_nodes WHERE entry_id=? AND kind='entry'",
+                [id],
+            )?;
+        }
         return Ok(());
     }
-    if !snippet && !tasks::is_note(body) {
+    let (old, old_labels): (String, String) =
+        tx.query_row("SELECT body,tags FROM content WHERE rowid=?", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let prior = tasks::primary_marker(&old, old_labels.lines().any(tasks::builtin));
+    // Rename the node itself: bindings, edges, line numbers and recents are
+    // keyed by node ID, so a type change does not invalidate any of them.
+    if let Some(marker) = prior.filter(|_| next.is_none()) {
+        tx.execute(
+            "UPDATE wiki_nodes SET kind='entry',slot=0 WHERE entry_id=? AND kind='task' AND slot=?",
+            (id, marker),
+        )?;
+    }
+    if !snippet && body.trim().is_empty() {
         tx.execute(
             "DELETE FROM wiki_nodes WHERE entry_id=? AND kind='entry'",
             [id],
         )?;
-    }
-    if !tx
-        .prepare_cached("SELECT 1 FROM wiki_nodes WHERE entry_id=? AND kind='task'")?
-        .exists([id])?
-    {
-        return Ok(());
     }
     if snippet {
         tx.execute(
@@ -254,18 +321,36 @@ pub(in crate::store) fn move_tasks(
         )?;
         return Ok(());
     }
-    let old: String = tx.query_row("SELECT body FROM content WHERE rowid=?", [id], |r| r.get(0))?;
-    if old == body {
-        return Ok(());
+    if old != body {
+        let before = tasks::parse(id, &old, &[]);
+        let after = tasks::parse(id, body, &[]);
+        relocate_tasks(tx, id, &before, &after, prior.zip(next))?;
     }
-    let before = tasks::parse(id, &old, &[]);
-    let after = tasks::parse(id, body, &[]);
+    if let Some(marker) = next.filter(|_| prior.is_none()) {
+        promote(tx, id, marker)?;
+    }
+    Ok(())
+}
+
+fn relocate_tasks(
+    tx: &Transaction<'_>,
+    id: i64,
+    before: &[tasks::Task],
+    after: &[tasks::Task],
+    parent: Option<(usize, usize)>,
+) -> Result<()> {
     let mut map = HashMap::new();
     let mut taken = vec![false; after.len()];
+    // Renaming the parent and adding a subtask in the same edit must not
+    // transfer all links to a child that happens to have the former title.
+    if let Some((from, to)) = parent.filter(|_| !after.is_empty()) {
+        map.insert(from, to);
+        taken[0] = true;
+    }
     // Prefer siblings left in place. Otherwise ticking one of two
     // identically named tasks would swap the links between them.
     if before.len() == after.len() {
-        for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+        for (i, (a, b)) in before.iter().zip(after).enumerate() {
             if a.source == b.source {
                 map.insert(a.marker, b.marker);
                 taken[i] = true;
@@ -282,7 +367,7 @@ pub(in crate::store) fn move_tasks(
                 positions.entry(key(task)).or_insert_with(Vec::new).push(i);
             }
         }
-        for task in &before {
+        for task in before {
             if let std::collections::hash_map::Entry::Vacant(slot) = map.entry(task.marker) {
                 if let Some(next) = positions.get_mut(key(task)).and_then(Vec::pop) {
                     taken[next] = true;

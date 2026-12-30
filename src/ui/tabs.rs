@@ -1,4 +1,4 @@
-//! Dedicated tabs keep notes and snippets at hand while the list selection
+//! Dedicated tabs keep library entries at hand while the list selection
 //! and filters change. A pinned tab persists independently of ranking pins.
 use super::*;
 use stash::store::links::Target;
@@ -17,23 +17,33 @@ pub(crate) struct Tabs {
 
 fn entry(t: Target) -> Option<i64> {
     match t {
-        Target::Note(id) | Target::Snippet(id) => Some(id),
+        Target::Note(id) | Target::Snippet(id) | Target::Task(id, _) => Some(id),
         _ => None,
     }
 }
 
+// A standalone task owns its tab. A checkbox in a larger note always
+// resolves to the parent so moving it cannot silently change an open tab.
+fn tab_target(links: &stash::store::links::Links, tasks: &TaskView, id: i64) -> Option<Target> {
+    [Target::Note(id), Target::Snippet(id)]
+        .into_iter()
+        .find(|t| links.get(*t).is_some())
+        .or_else(|| {
+            tasks
+                .first_for_entry(id)
+                .map(|t| Target::Task(id, t.marker))
+                .filter(|t| links.get(*t).is_some())
+        })
+}
+
 impl App {
     fn tab_target(&self, id: i64) -> Option<Target> {
-        [Target::Note(id), Target::Snippet(id)]
-            .into_iter()
-            .find(|t| self.links.get(*t).is_some())
+        tab_target(&self.links, &self.tasks, id)
     }
     pub(crate) fn sync_tabs(&mut self) {
-        let links = &self.links;
-        self.tabs.items.retain(|t| {
-            links.get(Target::Note(t.entry)).is_some()
-                || links.get(Target::Snippet(t.entry)).is_some()
-        });
+        self.tabs
+            .items
+            .retain(|tab| tab_target(&self.links, &self.tasks, tab.entry).is_some());
         let pinned = self.db.lock().unwrap().pinned_tabs();
         match pinned {
             Ok(rows) => {

@@ -92,7 +92,8 @@ impl Parsed {
                 });
             }
         } else {
-            let note = tasks::is_note(body).then_some(Target::Note(id));
+            let main = tasks::primary_marker(body, item.tags.lines().any(tasks::builtin));
+            let note = (main.is_none() && !body.trim().is_empty()).then_some(Target::Note(id));
             if let Some(t) = note {
                 item.add(t, heading(body), context, preview(body.trim_start()));
                 if body.contains(['#', '-', '=']) {
@@ -110,11 +111,19 @@ impl Parsed {
             }
             if body.contains("[ ]") || body.contains("[X]") || body.contains("[x]") {
                 let manual = tasks::manual_tags(&item.tags, row.get(5)?)?;
-                let tasks = tasks::parse(id, body, &manual);
+                let mut tasks = tasks::parse(id, body, &manual);
+                if main.is_some() && tasks.len() > 1 {
+                    let parent = heading(&tasks[0].title);
+                    for child in &mut tasks[1..] {
+                        child.note.clone_from(&parent);
+                    }
+                }
                 item.nodes.reserve_exact(tasks.len());
                 for task in &tasks {
                     let mut detail = if note.is_some() {
                         item.nodes[0].title.clone()
+                    } else if main.is_some_and(|marker| marker != task.marker) {
+                        task.note.clone()
                     } else if let Some(tag) = task.tags.first() {
                         format!("#{}", short(tag))
                     } else {
@@ -134,7 +143,11 @@ impl Parsed {
                         Target::Task(id, task.marker),
                         heading(&task.title),
                         detail,
-                        preview(&task.title),
+                        if main == Some(task.marker) {
+                            preview(body)
+                        } else {
+                            preview(&task.title)
+                        },
                     );
                 }
                 item.tasks = tasks;
@@ -149,7 +162,8 @@ impl Parsed {
                     .get(i)
                     .filter(|t| t.marker <= range.start)
                     .map(|t| Target::Task(id, t.marker))
-                    .or(note);
+                    .or(note)
+                    .or_else(|| main.map(|marker| Target::Task(id, marker)));
                 if let Some(source) = source {
                     item.mentions.push(Mention {
                         source,
@@ -168,7 +182,7 @@ impl Parsed {
         let context = self
             .nodes
             .first()
-            .filter(|n| matches!(n.target, Target::Note(_) | Target::Snippet(_)))
+            .filter(|n| !matches!(n.target, Target::File(..)))
             .map(|n| n.title.clone())
             .unwrap_or_else(|| format!("№{id}"));
         let target = Target::File(id, row.get(1)?);
@@ -323,7 +337,7 @@ impl LibraryIndex {
             catalog.images += entry.images;
             catalog.files += entry.nodes.len() - entry.files_start;
             catalog.starred += usize::from(entry.starred);
-            catalog.untagged += usize::from(entry.tags.is_empty());
+            catalog.untagged += usize::from(entry.tags.lines().all(crate::tags::builtin));
             for tag in entry.tags.lines() {
                 tree.add(id, tag);
             }

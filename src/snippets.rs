@@ -110,7 +110,7 @@ pub fn assign(tags: &mut Vec<String>, target: &str) {
     if target.is_empty() {
         tags.retain(|t| !is_snippet(t));
     } else if is_snippet(target) {
-        tags.retain(|t| !builtin(t) && !t.eq_ignore_ascii_case(target));
+        tags.retain(|t| !crate::tags::builtin(t) && !t.eq_ignore_ascii_case(target));
         tags.push(target.to_owned());
     }
 }

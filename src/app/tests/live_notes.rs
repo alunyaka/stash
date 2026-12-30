@@ -354,13 +354,10 @@ fn a_duplicate_hidden_inside_a_fold_cannot_steal_the_caret() {
 fn history_button_works_from_the_top_while_writing() {
     let mut s = opened();
     s.event(Event::Text("!".into()));
-    let pos = label_pos(
-        &mut s,
-        egui_phosphor::regular::CLOCK_COUNTER_CLOCKWISE,
-        510.,
-    );
+    let pos = label_pos(&mut s, egui_phosphor::regular::DOTS_THREE, 510.);
     assert!(pos.y < 60.);
     click(&mut s, pos, Primary);
+    click_label(&mut s, "История изменений");
     assert!(s.app.history.is_some());
     assert!(s.app.rows[0].body.ends_with('!'));
 }

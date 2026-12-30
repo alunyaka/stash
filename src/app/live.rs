@@ -13,6 +13,7 @@ pub(crate) struct Live {
     pub area: Option<Rect>,
     pub from_new: bool,
     pub direct: bool,
+    pub(super) from_tasks: bool,
     first: Option<Instant>,
     deadline: Option<Instant>,
     history: Option<Instant>,
@@ -81,7 +82,7 @@ impl App {
     }
 
     pub(super) fn accepts_typing(&self, ctx: &Context) -> bool {
-        self.page == Page::Detail
+        (self.page == Page::Detail || self.task_in_reader())
             && self.filter != Filter::Trash
             && !self.edit_tags
             && self.selection.is_none()
@@ -138,9 +139,14 @@ impl App {
         }
     }
 
-    pub(super) fn append_at_end(&mut self, ctx: &Context) {
+    pub(crate) fn append_at_end(&mut self, ctx: &Context) {
         if let Some(row) = self.rows.get(self.selected) {
-            self.begin_at(ctx, row.body.chars().count());
+            let description = self.primary_task(row).is_some() && !row.body.contains('\n');
+            let end = row.body.chars().count();
+            self.begin_at(ctx, end + if description { 2 } else { 0 });
+            if let Some(edit) = self.edit.as_mut().filter(|_| description) {
+                edit.draft.body.push_str("\n\n");
+            }
         }
     }
 
@@ -236,14 +242,12 @@ impl App {
         if draft.body.trim().is_empty() && draft.files.is_empty() {
             return;
         }
-        if stash::snippets::language(&draft.body, &draft.tags).is_none() {
-            draft.body = ui::task_input::prepare(
-                &draft.body,
-                self.edit.as_ref().map(|e| e.original.body.as_str()),
-                (!self.editing() || self.live.from_new) && !self.disable_schedule,
-                chrono::Local::now().naive_local(),
-            );
-        }
+        draft.body = prepared_body(
+            &draft.body,
+            &mut draft.tags,
+            self.edit.as_ref().map(|e| (&e.original, e.had_task_tag)),
+            (!self.editing() || self.live.from_new) && !self.disable_schedule,
+        );
         let copy = copy && !draft.files.is_empty();
         let plan = self
             .db
@@ -316,22 +320,32 @@ impl App {
             }
             if let Some(slot) = self.rows.iter_mut().find(|e| e.id == id) {
                 *slot = row.clone();
+                self.row_layout = Default::default();
             }
+            let task = parse_tags(&edit.tags)
+                .iter()
+                .any(|tag| crate::store::tasks::builtin(tag));
+            if edit.had_task_tag && !task {
+                // Keep the raw draft in step with an explicit type removal.
+                // A later autosave must not resurrect the old checkbox.
+                let removed = edit
+                    .draft
+                    .body
+                    .chars()
+                    .count()
+                    .saturating_sub(row.body.chars().count());
+                ui::reset_after_conversion(ctx, removed);
+                edit.draft.body.clone_from(&row.body);
+            }
+            edit.had_task_tag = task;
             edit.original = row;
             edit
         } else {
             self.live.from_new = true;
             self.preset_snippet = None;
-            if self.keeps_snippet_filter(&row.tags) {
-                self.reveal_tag = self.snippet_scope().map(str::to_lowercase);
-            } else {
-                self.query.clear();
-            }
-            self.first_row = None;
-            self.filter = section;
-            self.limit = PAGE_SIZE;
+            self.new_entry_scope(section, &row.tags);
             self.refresh();
-            self.select_by_id(id);
+            self.reveal_created(id);
             for (old, new) in [
                 ("draft", "edit-body"),
                 ("draft_tags", "edit-tags"),
@@ -349,6 +363,9 @@ impl App {
                 });
             }
             Edit {
+                had_task_tag: parse_tags(&self.draft_tags)
+                    .iter()
+                    .any(|tag| crate::store::tasks::builtin(tag)),
                 original: row,
                 draft: std::mem::take(&mut self.draft),
                 tags: std::mem::take(&mut self.draft_tags),

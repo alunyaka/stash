@@ -323,40 +323,45 @@ pub(super) fn show(
     let frame = if photo {
         Frame::new()
     } else {
-        Frame::new().fill(c.pale).inner_margin(9).corner_radius(10)
+        Frame::new()
+            .fill(theme::mix(c.panel, c.ink, 4))
+            .stroke(Stroke::new(1_f32, theme::mix(c.panel, c.ink, 9)))
+            .inner_margin(Margin::symmetric(14, 10))
+            .corner_radius(11)
     };
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
-            let buttons = 1
-                + usize::from(cfg!(windows))
-                + usize::from(photo && editable)
-                + usize::from(editable);
-            let room = ui.available_width() - buttons as f32 * 36.;
-            let with_size = room > 205.;
-            let width = (room - if with_size { 80. } else { 0. }).max(8.);
-            let (name, response) = ui.allocate_exact_size(vec2(width, 32.), file_sense());
+            let buttons = 1 + usize::from(cfg!(windows)) + usize::from(photo && editable);
+            let width = (ui.available_width() - buttons as f32 * 36.).max(8.);
+            let (name, response) = ui.allocate_exact_size(vec2(width, 52.), file_sense());
             let fg = if response.hovered() {
                 c.accent
-            } else if photo {
-                c.muted
             } else {
-                c.ink
+                c.muted
             };
             ui.painter().text(
-                name.left_center() + vec2(10., 0.),
+                name.left_center() + vec2(18., 0.),
                 Align2::CENTER_CENTER,
                 if photo { icon::IMAGE } else { icon::FILE_TEXT },
-                FontId::proportional(18.),
+                FontId::proportional(27.),
                 fg,
             );
-            if width > 28. {
+            if width > 52. {
+                let first = name.left_top() + vec2(45., 3.);
                 list::line(
                     ui.painter(),
-                    Rect::from_min_max(name.left_top() + vec2(25., 0.), name.max),
+                    Rect::from_min_max(first, pos2(name.right(), name.center().y)),
                     &file.name,
-                    FontId::proportional(14.),
-                    fg,
+                    FontId::proportional(16.),
+                    if response.hovered() { c.accent } else { c.ink },
+                );
+                ui.painter().text(
+                    pos2(first.x, name.bottom() - 4.),
+                    Align2::LEFT_BOTTOM,
+                    size(file.size),
+                    FontId::proportional(13.),
+                    c.muted,
                 );
             }
             drag(&response, file);
@@ -373,26 +378,46 @@ pub(super) fn show(
                 })
                 .on_hover_text(hint(&file.name));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let more = tool(ui, icon::DOTS_THREE, "Действия с файлом", c.muted);
+                let id = more.id.with("file-actions");
+                if more.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(id));
+                }
+                let side = if more.rect.center().y > ui.ctx().screen_rect().center().y {
+                    AboveOrBelow::Above
+                } else {
+                    AboveOrBelow::Below
+                };
+                popup_above_or_below_widget(
+                    ui,
+                    id,
+                    &more,
+                    side,
+                    PopupCloseBehavior::CloseOnClick,
+                    |ui| {
+                        ui.set_width(190.);
+                        ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                            if ui.selectable_label(false, "Показать в папке").clicked()
+                            {
+                                result = reveal(&file.path);
+                            }
+                            if editable
+                                && ui.selectable_label(false, "Переименовать файл").clicked()
+                            {
+                                action = Some(Action::Rename);
+                            }
+                        });
+                    },
+                );
                 #[cfg(windows)]
                 if tool(ui, icon::ARROW_LINE_DOWN, "Сохранить копию как…", c.muted).clicked()
                 {
                     result = save_copy(file);
                 }
-                if tool(ui, icon::FOLDER_OPEN, "Показать в папке", c.muted).clicked()
-                {
-                    result = reveal(&file.path);
-                }
-                if editable && tool(ui, icon::PENCIL, "Переименовать файл", c.muted).clicked()
-                {
-                    action = Some(Action::Rename);
-                }
                 if photo && editable {
                     if let Some(resize) = size_menu(ui, file, c) {
                         action = Some(resize);
                     }
-                }
-                if with_size {
-                    ui.label(small(size(file.size)).color(c.muted));
                 }
             });
         });

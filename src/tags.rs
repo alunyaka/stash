@@ -9,6 +9,11 @@ use std::{
 /// This bounds prefix expansion without truncating saved or searchable paths.
 pub const MAX_DEPTH: usize = 24;
 
+/// Type and language labels are permanent drop targets, not user folders.
+pub fn builtin(path: &str) -> bool {
+    crate::store::tasks::builtin(path) || crate::snippets::builtin(path)
+}
+
 /// Byte ranges exclude the leading '#' and trailing punctuation. Keep all
 /// occurrences and their original spelling until the caller chooses to dedupe.
 pub fn occurrences(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {

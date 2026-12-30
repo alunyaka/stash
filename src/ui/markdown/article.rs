@@ -118,6 +118,7 @@ mod tests {
                 let (_, used) = render_entry(
                     ui,
                     entry,
+                    0,
                     &[],
                     locked,
                     &[(position, TOKEN.to_owned())],

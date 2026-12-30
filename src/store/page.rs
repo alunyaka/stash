@@ -224,7 +224,7 @@ mod tests {
         let count = reads.clone();
         db.db.create_scalar_function(
             "stash_note",
-            1,
+            2,
             FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
             move |_| {
                 count.fetch_add(1, Ordering::Relaxed);
