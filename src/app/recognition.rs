@@ -11,7 +11,7 @@ type Text = Result<String, String>;
 pub(crate) struct Recognition {
     worker: Option<mpsc::Receiver<(OcrJob, Text)>>,
     manual: Option<(i64, usize)>,
-    retries: VecDeque<OcrJob>,
+    retries: VecDeque<(OcrJob, Mode)>,
     scan: bool,
     loaded: Option<i64>,
     items: HashMap<usize, Text>,
@@ -23,7 +23,7 @@ impl Recognition {
             || self
                 .retries
                 .iter()
-                .any(|job| (job.entry_id, job.position) == (id, position))
+                .any(|(job, _)| (job.entry_id, job.position) == (id, position))
     }
 
     pub(crate) fn result(&self, id: i64, position: usize) -> Option<&Text> {
@@ -58,17 +58,11 @@ impl App {
         if self.recognition.retrying(id, position) {
             return;
         }
-        if mode == Mode::Russian {
-            let result = self.db.lock().unwrap().recognized_image(id, position);
-            match result {
-                Ok(job) => self.recognition.retries.push_back(job),
-                Err(err) => self.error(err),
-            }
-            return;
-        }
-        let result = self.db.lock().unwrap().retry_ocr(id, position);
+        // Keep the last text searchable until a nonempty replacement is
+        // available for this exact file, including on automatic retries.
+        let result = self.db.lock().unwrap().recognized_image(id, position);
         match result {
-            Ok(()) => self.recognition.invalidate(),
+            Ok(job) => self.recognition.retries.push_back((job, mode)),
             Err(err) => self.error(err),
         }
     }
@@ -108,7 +102,7 @@ impl App {
         match result {
             Ok(true) => {
                 if manual {
-                    self.say("Текст распознан по-русски");
+                    self.say("Распознанный текст обновлён");
                 }
                 if self.recognition.loaded == Some(job.entry_id) {
                     self.recognition.invalidate();
@@ -141,10 +135,10 @@ impl App {
         if self.recognition.worker.is_some() || self.moving() {
             return;
         }
-        let (mode, next) = if let Some(job) = self.recognition.retries.pop_front() {
-            (Mode::Russian, Ok(Some(job)))
+        let (mode, next, retry) = if let Some((job, mode)) = self.recognition.retries.pop_front() {
+            (mode, Ok(Some(job)), true)
         } else if self.recognition.scan {
-            (Mode::Auto, self.db.lock().unwrap().next_image())
+            (Mode::Auto, self.db.lock().unwrap().next_image(), false)
         } else {
             return;
         };
@@ -153,7 +147,7 @@ impl App {
                 let (tx, rx) = mpsc::channel();
                 let wake = ctx.clone();
                 let hwnd = self.hwnd;
-                let manual = (mode == Mode::Russian).then_some((job.entry_id, job.position));
+                let manual = retry.then_some((job.entry_id, job.position));
                 let worker = crate::ocr::submit(job.path.clone(), mode, move |result| {
                     // Publish before waking. The tray may not receive any other frames.
                     if tx.send((job, result)).is_ok() {
@@ -177,5 +171,52 @@ impl App {
                 self.error(err);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Draft, Incoming};
+
+    // Exercise the UI queue and the real index, independent of the language
+    // packs installed on the Windows runner.
+    #[test]
+    fn retries_keep_the_previous_transcript_until_success() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Store::open(root.path())?;
+        let id = db.insert(&Draft {
+            files: vec![Incoming::Png(vec![1])],
+            ..Default::default()
+        })?;
+        let image = db.next_image()?.unwrap();
+        db.save_ocr(&image, Ok("Прежний".into()))?;
+        let cc = eframe::CreationContext::_new_kittest(Context::default());
+        let mut app = App::new(&cc, db, Location::new(root.path())?);
+        app.load_ocr(id);
+        for (mode, result, expected) in [
+            (Mode::Auto, Err("Ошибка".to_owned()), "Прежний"),
+            (Mode::English, Ok(String::new()), "Прежний"),
+            (Mode::Russian, Ok("Новый".to_owned()), "Новый"),
+            (Mode::Auto, Ok("Updated".to_owned()), "Updated"),
+        ] {
+            app.retry_ocr(id, 0, mode);
+            app.retry_ocr(id, 0, Mode::Auto);
+            assert!(app.recognition.result(id, 0).is_none());
+            let (job, actual) = app.recognition.retries.pop_front().unwrap();
+            assert!(actual == mode && app.recognition.retries.is_empty());
+            let (tx, rx) = mpsc::channel();
+            app.recognition.manual = Some((id, 0));
+            app.recognition.worker = Some(rx);
+            tx.send((job, result)).unwrap();
+            app.poll_ocr();
+            app.load_ocr(id);
+            assert_eq!(
+                app.recognition.result(id, 0).unwrap().as_deref(),
+                Ok(expected)
+            );
+            assert_eq!(app.db.lock().unwrap().search(expected, false, 1)?[0].id, id);
+        }
+        Ok(())
     }
 }

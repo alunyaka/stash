@@ -1,6 +1,6 @@
 mod inline;
 pub(crate) use inline::insert_inline;
-pub(super) use inline::{editor, footer, has_footer, name, Inline};
+pub(super) use inline::{editor, footer, has_footer, name, unplaced, EditorImages, Inline};
 
 use super::*;
 use crate::store::{is_image, Attachment};
@@ -132,21 +132,20 @@ fn image(
     } else {
         Id::new(("reader-image", &file.path))
     };
-    let resize = id.with("resize");
-    let pending = ui.data(|d| d.get_temp::<u8>(resize));
+    let pending = ui.data(|d| d.get_temp::<u8>(id.with("resize")));
+    let dimensions = Id::new(("picture-dimensions", &file.path));
     let source = ui
-        .data(|d| d.get_temp::<Vec2>(id))
+        .data(|d| d.get_temp::<Vec2>(dimensions))
         .unwrap_or(vec2(400., 220.));
     let size = displayed_size(source, width, pending.or(file.width_pct));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let response = ui.interact(rect, id, file_sense());
     if ui.is_rect_visible(rect) {
         match cache.load(ui.ctx(), &file.path) {
             Some(Some(loaded)) => {
                 let [w, h] = loaded.pixels;
                 let actual = vec2(w as f32, h as f32);
                 if source != actual {
-                    ui.data_mut(|d| d.insert_temp(id, actual));
+                    ui.data_mut(|d| d.insert_temp(dimensions, actual));
                     ui.ctx().request_repaint();
                 }
                 Image::new(&loaded.texture)
@@ -169,6 +168,18 @@ fn image(
             }
         }
     }
+    image_controls(ui, file, id, rect, width, editable)
+}
+
+fn image_controls(
+    ui: &mut Ui,
+    file: &Attachment,
+    id: Id,
+    rect: Rect,
+    width: f32,
+    editable: bool,
+) -> (Response, Option<Action>) {
+    let response = ui.interact(rect, id, file_sense());
     drag(&response, file);
     if response.clicked() {
         return (response, Some(Action::View));
@@ -176,12 +187,11 @@ fn image(
     let hovered = response.hovered();
     let response = response
         .on_hover_cursor(CursorIcon::ZoomIn)
-        .on_hover_text(hint(if inline {
-            "Открыть изображение · Правый клик — действия"
-        } else {
-            "Открыть изображение"
-        }));
+        .on_hover_text(hint("Открыть изображение · Правый клик — действия"));
     if editable {
+        let colors = palette(ui.ctx());
+        let resize = id.with("resize");
+        let pending = ui.data(|d| d.get_temp::<u8>(resize));
         let corner = Rect::from_center_size(rect.right_bottom() - vec2(12., 12.), Vec2::splat(24.));
         let grip = ui
             .interact(corner, resize, Sense::drag())
@@ -267,9 +277,21 @@ pub(super) fn illustration(
     c: Palette,
     extra: impl FnOnce(&mut Ui),
 ) -> std::io::Result<Option<Action>> {
-    let (response, mut action) = image(ui, file, cache, editable, c, true);
+    let (response, action) = image(ui, file, cache, editable, c, true);
+    Ok(image_menu(&response, file, editable, true, extra)?.or(action))
+}
+
+fn image_menu(
+    response: &Response,
+    file: &Attachment,
+    editable: bool,
+    can_rename: bool,
+    extra: impl FnOnce(&mut Ui),
+) -> std::io::Result<Option<Action>> {
+    let mut action = None;
     let mut result = Ok(());
     response.context_menu(|ui| {
+        let c = palette(ui.ctx());
         ui.set_max_width(320.);
         ui.add(
             Label::new(small(format!("{} · {}", file.name, size(file.size))).color(c.muted))
@@ -287,7 +309,7 @@ pub(super) fn illustration(
                     ui.close_menu();
                 }
             });
-            if ui.button("Переименовать файл").clicked() {
+            if can_rename && ui.button("Переименовать файл").clicked() {
                 action = Some(Action::Rename);
                 ui.close_menu();
             }
@@ -312,10 +334,12 @@ pub(super) fn show(
     cache: &mut thumbnails::ReaderImages<'_>,
     editable: bool,
     c: Palette,
+    extra: impl FnOnce(&mut Ui),
 ) -> std::io::Result<Option<Action>> {
     let photo = is_image(&file.name);
     let mut action = if photo {
-        image(ui, file, cache, editable, c, false).1
+        let (response, clicked) = image(ui, file, cache, editable, c, false);
+        image_menu(&response, file, editable, true, extra)?.or(clicked)
     } else {
         None
     };
@@ -340,11 +364,11 @@ pub(super) fn show(
             } else {
                 c.muted
             };
-            ui.painter().text(
+            controls::glyph(
+                ui.painter(),
                 name.left_center() + vec2(18., 0.),
-                Align2::CENTER_CENTER,
                 if photo { icon::IMAGE } else { icon::FILE_TEXT },
-                FontId::proportional(27.),
+                22.,
                 fg,
             );
             if width > 52. {

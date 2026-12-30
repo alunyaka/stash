@@ -1,23 +1,48 @@
 //! Keep attachment identity separate from editable text. The marker contains
 //! no original path, and only a token from the current draft can display a file.
+mod pictures;
 use super::*;
 use crate::store::{Draft, Incoming};
 use eframe::egui::{
     text::{CCursor, CCursorRange, LayoutJob},
     text_edit::TextEditOutput,
 };
+pub(in crate::ui) use pictures::EditorImages;
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
     sync::Arc,
 };
 
+fn original(input: &Incoming, files: &[Attachment], index: usize) -> Option<usize> {
+    let Incoming::File(path) = input else {
+        return None;
+    };
+    if files.get(index).is_some_and(|f| f.path == *path) {
+        Some(index)
+    } else {
+        // Removing an earlier attachment changes the index in the draft but
+        // not the stored index used for opening, resizing and OCR.
+        files.iter().position(|f| f.path == *path)
+    }
+}
+
+fn picture(input: &Incoming, files: &[Attachment], index: usize) -> bool {
+    match input {
+        Incoming::Png(_) => true,
+        Incoming::File(path) => match original(input, files, index) {
+            Some(i) => is_image(&files[i].name),
+            None => path
+                .file_name()
+                .is_some_and(|name| is_image(&name.to_string_lossy())),
+        },
+    }
+}
+
 pub(in crate::ui) fn name(input: &Incoming, originals: &[Attachment], index: usize) -> String {
     match input {
-        Incoming::File(p) => originals
-            .iter()
-            .find(|file| &file.path == p)
-            .map(|file| file.name.clone())
+        Incoming::File(p) => original(input, originals, index)
+            .map(|i| originals[i].name.clone())
             .unwrap_or_else(|| {
                 p.file_name()
                     .unwrap_or_default()
@@ -119,6 +144,7 @@ pub(crate) fn insert_inline(
 }
 
 struct Card {
+    key: Id,
     bytes: Range<usize>,
     chars: Range<usize>,
     index: usize,
@@ -131,22 +157,27 @@ struct Parser;
 
 impl cache::ComputerMut<(&str, &[(usize, String)]), Cards> for Parser {
     fn compute(&mut self, (body, bindings): (&str, &[(usize, String)])) -> Cards {
-        let positions: HashMap<_, _> = bindings
+        let mut positions: HashMap<_, _> = bindings
             .iter()
-            .map(|(index, key)| (key.as_str(), *index))
+            .map(|(index, key)| (key.as_str(), (*index, 0usize)))
             .collect();
         let mut byte = 0;
         let mut chars = 0;
         crate::store::inline_attachments(body)
             .filter_map(|(bytes, key)| {
-                let index = *positions.get(key)?;
+                let (index, occurrence) = positions.get_mut(key)?;
+                // The same token can be pasted twice. Keep the widget id
+                // stable while editing the text before an illustration.
+                let key = Id::new(("draft-image", key, *occurrence));
+                *occurrence += 1;
                 let start = chars + body[byte..bytes.start].chars().count();
                 byte = bytes.end;
                 chars = start + body[bytes.clone()].chars().count();
                 Some(Card {
+                    key,
                     bytes,
                     chars: start..chars,
-                    index,
+                    index: *index,
                 })
             })
             .collect()
@@ -160,9 +191,9 @@ fn cards(ctx: &Context, body: &str, bindings: &[(usize, String)]) -> Cards {
     ctx.memory_mut(|m| m.caches.cache::<Cache>().get((body, bindings)))
 }
 
-pub(in crate::ui) struct Inline<'a> {
+pub(in crate::ui) struct Inline<'a, 'images> {
     draft_files: &'a [Incoming],
-    original_files: &'a [Attachment],
+    images: Option<EditorImages<'images>>,
     bindings: &'a [(usize, String)],
     previews: &'a mut thumbnails::Previews,
     quick: bool,
@@ -214,13 +245,18 @@ fn photo(
     if selected {
         painter.rect_stroke(rect, 10, Stroke::new(2_f32, c.accent), StrokeKind::Inside);
     }
+    paint_close(painter, close);
+}
+
+fn paint_close(painter: &Painter, close: &Response) {
+    let c = palette(&close.ctx);
     let center = close.rect.center();
     painter.circle_filled(center, 13., c.panel);
-    painter.text(
+    controls::glyph(
+        painter,
         center,
-        Align2::CENTER_CENTER,
         icon::X,
-        FontId::proportional(15.),
+        15.,
         if close.hovered() || close.has_focus() {
             c.red
         } else {
@@ -229,7 +265,7 @@ fn photo(
     );
 }
 
-impl Inline<'_> {
+impl Inline<'_, '_> {
     // Reserve a row for each attachment without losing the text offsets egui
     // uses to move the caret, undo and select the surrounding paragraphs.
     pub(in crate::ui) fn layout(&mut self, ui: &Ui, job: &mut LayoutJob) {
@@ -256,15 +292,21 @@ impl Inline<'_> {
                 }
                 let mut row = section.clone();
                 row.byte_range.end = range.end.min(section.byte_range.end);
-                let image = job.text[range.clone()].starts_with("![");
+                let height = if picture(&self.draft_files[card.index], self.originals(), card.index)
+                {
+                    if self.quick {
+                        116.
+                    } else {
+                        let width = (job.wrap.max_width - 2.).max(1.);
+                        self.photo_size(ui, card.key, card.index, width).y.max(46.) + 6.
+                    }
+                } else {
+                    52.
+                };
                 row.format = TextFormat {
                     font_id: FontId::proportional(1.),
                     color: Color32::TRANSPARENT,
-                    line_height: Some(match (image, self.quick) {
-                        (true, true) => 116.,
-                        (true, false) => 96.,
-                        (false, _) => 52.,
-                    }),
+                    line_height: Some(height),
                     ..Default::default()
                 };
                 section.byte_range.start = row.byte_range.end;
@@ -280,7 +322,8 @@ impl Inline<'_> {
         let colors = palette(ui.ctx());
         let clip = out.text_clip_rect.intersect(ui.clip_rect());
         let painter = ui.painter().with_clip_rect(clip);
-        let mut cards = self.displayed.iter().peekable();
+        let displayed = Arc::clone(&self.displayed);
+        let mut cards = displayed.iter().peekable();
         let mut chars = 0;
         for row in &out.galley.rows {
             let Some(card) = cards.peek() else {
@@ -295,29 +338,42 @@ impl Inline<'_> {
                 continue;
             };
             let mut rect = row.rect.translate(out.galley_pos.to_vec2());
-            rect.max.x = out.response.rect.right();
+            rect.max.x = out.galley_pos.x + out.galley.job.wrap.max_width;
             let rect = rect.shrink2(vec2(1., 3.));
             if !clip.intersects(rect) {
                 continue;
             }
-            let file_name = name(file, self.original_files, card.index);
+            let file_name = name(file, self.originals(), card.index);
             let id = out
                 .response
                 .id
                 .with(("editor-attachment", card.bytes.start));
-            let wide = self.quick && is_image(&file_name);
-            let remove = close_button(ui, id, rect, wide);
-            let close = remove.rect;
-            let select = ui
-                .interact(
-                    Rect::from_min_max(rect.min, pos2(close.left(), rect.bottom())),
-                    id,
-                    Sense::click(),
-                )
-                .on_hover_text(&file_name);
-            if remove.clicked() {
-                self.remove = Some(card.index);
-            } else if select.clicked()
+            let selected = out.state.cursor.char_range().is_some_and(|r| {
+                let [a, b] = r.sorted();
+                a.index < card.chars.end && b.index > card.chars.start
+            });
+            let wide = is_image(&file_name);
+            let picture = wide && !self.quick;
+            let controls = if picture {
+                self.paint_photo(ui, &painter, card.key, card.index, rect, selected);
+                None
+            } else {
+                let remove = close_button(ui, id, rect, wide);
+                let select = ui
+                    .interact(
+                        Rect::from_min_max(rect.min, pos2(remove.rect.left(), rect.bottom())),
+                        id,
+                        Sense::click(),
+                    )
+                    .on_hover_text(&file_name);
+                if remove.clicked() {
+                    self.remove = Some(card.index);
+                }
+                Some((remove, select))
+            };
+            if controls
+                .as_ref()
+                .is_some_and(|(_, select)| select.clicked())
                 || out.state.cursor.char_range().is_some_and(|r| {
                     // Crossing a card with the arrow keys should take one step,
                     // not a separate step for every character in a hidden URL.
@@ -335,10 +391,10 @@ impl Inline<'_> {
                 out.response.request_focus();
                 ui.ctx().request_repaint();
             }
-            let selected = out.state.cursor.char_range().is_some_and(|r| {
-                let [a, b] = r.sorted();
-                a.index < card.chars.end && b.index > card.chars.start
-            });
+            let Some((remove, _)) = controls else {
+                continue;
+            };
+            let close = remove.rect;
             if wide {
                 photo(
                     &painter,
@@ -361,22 +417,7 @@ impl Inline<'_> {
             );
             let thumbnail =
                 Rect::from_min_size(rect.min + Vec2::splat(6.), Vec2::splat(rect.height() - 12.));
-            if is_image(&file_name) {
-                list::thumbnail(
-                    ui,
-                    thumbnail,
-                    self.previews.texture(ui.ctx(), card.index, file),
-                    colors,
-                );
-            } else {
-                painter.text(
-                    thumbnail.center(),
-                    Align2::CENTER_CENTER,
-                    icon::FILE,
-                    FontId::proportional(22.),
-                    colors.accent,
-                );
-            }
+            controls::glyph(&painter, thumbnail.center(), icon::FILE, 20., colors.accent);
             let label = Rect::from_min_max(
                 pos2(thumbnail.right() + 10., rect.top()),
                 pos2(close.left() - 6., rect.bottom()),
@@ -390,11 +431,11 @@ impl Inline<'_> {
                     colors.ink,
                 );
             }
-            painter.text(
+            controls::glyph(
+                &painter,
                 close.center(),
-                Align2::CENTER_CENTER,
                 icon::X,
-                FontId::proportional(17.),
+                16.,
                 if remove.hovered() {
                     colors.red
                 } else {
@@ -445,18 +486,22 @@ pub(in crate::ui) fn editor(
     ui: &mut Ui,
     id: Id,
     draft: &mut Draft,
-    original_files: &[Attachment],
+    images: Option<EditorImages<'_>>,
     previews: &mut thumbnails::Previews,
     tags: &[(String, usize)],
-    options: suggest::Body<'_>,
+    mut options: suggest::Body<'_>,
 ) -> Response {
-    if draft.inline.is_empty() {
+    let photos = images.as_ref().map_or(&[][..], |v| v.tail);
+    if draft.inline.is_empty() && photos.is_empty() {
         return suggest::body(ui, id, &mut draft.body, tags, options);
+    }
+    if !photos.is_empty() {
+        options.height = 48.;
     }
     select_for_delete(ui.ctx(), id, draft);
     let mut inline = Inline {
         draft_files: &draft.files,
-        original_files,
+        images,
         bindings: &draft.inline,
         previews,
         quick: quick::is_body(id),
@@ -465,6 +510,15 @@ pub(in crate::ui) fn editor(
     };
     let mut response =
         suggest::body_inline(ui, id, &mut draft.body, tags, options, Some(&mut inline));
+    for &index in photos {
+        let key = id.with(("trailing-image", index));
+        let width = ui.available_width();
+        let size = inline.photo_size(ui, key, index, width);
+        let (area, _) = ui.allocate_exact_size(vec2(width, size.y.max(46.)), Sense::hover());
+        if ui.is_rect_visible(area) {
+            inline.paint_photo(ui, &ui.painter().clone(), key, index, area, false);
+        }
+    }
     if let Some(index) = inline.remove {
         remove(ui.ctx(), id, draft, index, previews);
         response.mark_changed();
@@ -486,6 +540,32 @@ fn placed(ctx: &Context, draft: &Draft) -> HashSet<usize> {
 
 pub(in crate::ui) fn has_footer(ctx: &Context, draft: &Draft) -> bool {
     draft.files.len() > draft.inline.len() || draft.files.len() > placed(ctx, draft).len()
+}
+
+/// Bare images keep a genuinely empty source for Files. Display them after
+/// the editable text just like unplaced illustrations in the reader.
+pub(in crate::ui) fn unplaced(
+    ctx: &Context,
+    draft: &Draft,
+    originals: &[Attachment],
+    snippet: bool,
+) -> (Vec<usize>, bool) {
+    if snippet {
+        return (Vec::new(), !draft.files.is_empty());
+    }
+    let used = placed(ctx, draft);
+    let mut photos = Vec::new();
+    let mut has_files = false;
+    for (i, file) in draft.files.iter().enumerate() {
+        if !used.contains(&i) {
+            if picture(file, originals, i) {
+                photos.push(i);
+            } else {
+                has_files = true;
+            }
+        }
+    }
+    (photos, has_files)
 }
 
 pub(in crate::ui) fn footer(
@@ -523,7 +603,7 @@ pub(in crate::ui) fn footer(
             return false;
         }
     }
-    if draft.inline.is_empty() {
+    if draft.inline.is_empty() && (quick::is_body(id) || snippet) {
         let count = draft.files.len();
         super::super::editor::incoming(
             ui,
@@ -542,6 +622,7 @@ pub(in crate::ui) fn footer(
     };
     let indices: Vec<_> = (0..draft.files.len())
         .filter(|i| !used.contains(i))
+        .filter(|&i| quick::is_body(id) || snippet || !picture(&draft.files[i], original_files, i))
         .collect();
     if indices.is_empty() {
         return false;

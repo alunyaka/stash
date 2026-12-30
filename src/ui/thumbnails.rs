@@ -146,8 +146,8 @@ fn worker(ctx: Context, side: u32, capacity: usize) -> Option<SyncSender<Job>> {
 /// `remove`. Dropping the draft invalidates its outstanding weak slots.
 #[derive(Default)]
 pub struct Previews {
-    recent: VecDeque<(usize, Arc<Slot>)>,
-    worker: OnceLock<Option<SyncSender<Job>>>,
+    cards: DraftCache,
+    photos: DraftCache,
 }
 
 impl Previews {
@@ -157,35 +157,72 @@ impl Previews {
         index: usize,
         source: &Incoming,
     ) -> Option<TextureHandle> {
+        let quick = ctx.viewport_id() == ViewportId::from_hash_of("quick");
+        let (side, slots) = if quick { (640, 6) } else { (96, 12) };
+        self.cards
+            .load(ctx, index, source, side, slots)?
+            .map(|v| v.texture)
+    }
+
+    /// Only newly pasted images use this cache. Once the file is saved, the
+    /// editor and reader share the same lazy, high-resolution texture.
+    pub(super) fn photo(
+        &mut self,
+        ctx: &Context,
+        index: usize,
+        source: &Incoming,
+    ) -> Option<Option<Loaded>> {
+        self.photos.load(ctx, index, source, 1024, READER_SLOTS)
+    }
+
+    pub(super) fn remove(&mut self, index: usize) {
+        self.cards.remove(index);
+        self.photos.remove(index);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.cards.recent.clear();
+        self.photos.recent.clear();
+    }
+}
+
+#[derive(Default)]
+struct DraftCache {
+    recent: VecDeque<(usize, Arc<Slot>)>,
+    worker: OnceLock<Option<SyncSender<Job>>>,
+}
+
+impl DraftCache {
+    fn load(
+        &mut self,
+        ctx: &Context,
+        index: usize,
+        source: &Incoming,
+        side: u32,
+        capacity: usize,
+    ) -> Option<Option<Loaded>> {
         if let Some(at) = self.recent.iter().position(|(key, _)| *key == index) {
             let entry = self.recent.remove(at)?;
-            let texture = entry
-                .1
-                .get()
-                .and_then(|v| v.as_ref())
-                .map(|v| v.texture.clone());
+            let texture = entry.1.get().cloned();
             self.recent.push_front(entry);
             return texture;
         }
         // Do not clone a PNG on every frame while another one is being
         // decoded. Completion schedules a new pass over the visible rows.
-        if self.recent.iter().any(|(_, slot)| slot.get().is_none())
-            || matches!(source, Incoming::Png(bytes) if bytes.len() as u64 > MAX_FILE_BYTES)
-        {
+        if matches!(source, Incoming::Png(bytes) if bytes.len() as u64 > MAX_FILE_BYTES) {
+            return Some(None);
+        }
+        if self.recent.iter().any(|(_, slot)| slot.get().is_none()) {
             return None;
         }
-        // A quick-capture photo fills the width of the dialog. Use its own
-        // draft worker and a shorter cache, leaving library previews at 96 px.
-        let quick = ctx.viewport_id() == ViewportId::from_hash_of("quick");
-        let jobs = self
-            .worker
-            .get_or_init(|| worker(ctx.clone(), if quick { 640 } else { 96 }, 1))
-            .as_ref()?;
+        let Some(jobs) = self.worker.get_or_init(|| worker(ctx.clone(), side, 1)) else {
+            return Some(None);
+        };
         let slot = Arc::new(Slot::new());
         jobs.try_send((source.clone(), Arc::downgrade(&slot), ctx.viewport_id()))
             .ok()?;
         self.recent.push_front((index, slot));
-        self.recent.truncate(if quick { 6 } else { 12 });
+        self.recent.truncate(capacity);
         None
     }
 
@@ -199,10 +236,6 @@ impl Previews {
             }
             true
         });
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.recent.clear();
     }
 }
 
@@ -277,7 +310,7 @@ mod tests {
         let ctx = Context::default();
         let mut previews = Previews::default();
         let (tx, rx) = sync_channel(2);
-        assert!(previews.worker.set(Some(tx)).is_ok());
+        assert!(previews.cards.worker.set(Some(tx)).is_ok());
         let file = Incoming::Png(vec![1, 2, 3]);
         assert!(previews.texture(&ctx, 14, &file).is_none());
         let (_, slot, _) = rx.try_recv().unwrap();
@@ -306,7 +339,7 @@ mod tests {
         crate::ui::setup(&ctx);
         let mut previews = Previews::default();
         let (tx, rx) = sync_channel(2);
-        assert!(previews.worker.set(Some(tx)).is_ok());
+        assert!(previews.cards.worker.set(Some(tx)).is_ok());
         let mut files: Vec<_> = (0..100).map(|i| Incoming::Png(vec![i])).collect();
         for _ in 0..4 {
             let _ = ctx.run(RawInput::default(), |ctx| {
@@ -326,7 +359,7 @@ mod tests {
                 assert!(slot.upgrade().unwrap().set(None).is_ok());
             }
         }
-        assert_eq!(previews.recent.len(), 1);
+        assert_eq!(previews.cards.recent.len(), 1);
     }
 
     #[test]

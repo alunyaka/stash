@@ -22,57 +22,49 @@ fn ocr_supported(name: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn ocr_controls(
+pub(super) fn ocr_controls(
     ui: &mut Ui,
     result: Option<&Result<String, String>>,
     editable: bool,
-    inline: bool,
 ) -> Option<crate::ocr::Mode> {
-    use crate::ocr::{self, Mode};
-    let mut retry = None;
+    use crate::ocr::Mode;
+    if !editable && result.is_none() {
+        return None;
+    }
+    ui.separator();
     match result {
         Some(Ok(text)) if !text.trim().is_empty() => {
-            if compact_button(ui, "Скопировать текст с картинки").clicked()
-            {
+            if ui.button("Скопировать текст с картинки").clicked() {
                 ui.ctx().copy_text(text.clone());
-                if inline {
-                    ui.close_menu();
-                }
+                ui.close_menu();
             }
         }
         Some(Ok(_)) => {
             ui.label(small("Текст на картинке не найден"));
         }
-        Some(Err(err)) if editable => {
-            if compact_button(ui, "Повторить распознавание")
-                .on_hover_text(err)
-                .clicked()
-            {
-                retry = Some(Mode::Auto);
-            }
+        Some(Err(err)) => {
+            ui.label(small("Не удалось распознать текст"))
+                .on_hover_text(err);
         }
-        None if editable => {
+        None => {
             ui.label(small("Распознавание текста…"));
-        }
-        _ => {}
-    }
-    if editable && result.is_some() {
-        let hint = if ocr::russian_unavailable() {
-            ui.label(small("Русское распознавание недоступно"))
-                .on_hover_text(ocr::RUSSIAN_HELP);
-            ocr::RUSSIAN_HELP
-        } else {
-            "Заменить сохранённый текст и обновить поиск с помощью русского распознавания Windows"
-        };
-        if compact_button(ui, "Распознать по-русски")
-            .on_hover_text(hint)
-            .clicked()
-        {
-            retry = Some(Mode::Russian);
+            return None;
         }
     }
-    if retry.is_some() && inline {
-        ui.close_menu();
+    let mut retry = None;
+    if editable {
+        ui.menu_button("Распознать заново", |ui| {
+            for (label, mode) in [
+                ("Автоматически", Mode::Auto),
+                ("Русский", Mode::Russian),
+                ("Английский", Mode::English),
+            ] {
+                if ui.button(label).clicked() {
+                    retry = Some(mode);
+                    ui.close_menu();
+                }
+            }
+        });
     }
     retry
 }
@@ -124,6 +116,24 @@ fn note_column(ui: &Ui, raw: bool) -> UiBuilder {
 
 pub fn compose(app: &mut App, ctx: &Context) {
     let mut changed = false;
+    let mut image_action = Ok(None);
+    #[cfg(windows)]
+    let mut retry = None;
+    #[cfg(windows)]
+    let image_entry = app
+        .edit
+        .as_ref()
+        .filter(|edit| {
+            edit.original
+                .files
+                .iter()
+                .any(|file| ocr_supported(&file.name))
+        })
+        .map(|edit| edit.original.id);
+    #[cfg(windows)]
+    if let Some(id) = image_entry {
+        app.load_ocr(id);
+    }
     let colors = palette(ctx);
     let editing = app.editing();
     let snippet = match &app.edit {
@@ -133,6 +143,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
     let body_id = Id::new(if editing { "edit-body" } else { "draft" });
     // Dispatch after the editor so a paste and save in one frame never lose text.
     let save = app.confirm.is_none()
+        && app.viewer.is_none()
         && app.commands.is_none()
         && app.article.is_none()
         && app.template_form.is_none()
@@ -232,7 +243,8 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     ),
                     None => (&mut app.draft, &mut app.draft_tags, &[][..], None),
                 };
-                let files_height = if draft.files.is_empty() || (snippet.is_none() && !attachment::has_footer(ctx, draft)) {
+                let (photos, has_files) = attachment::unplaced(ctx, draft, original_files, snippet.is_some());
+                let files_height = if !has_files {
                     0.
                 } else {
                     (height * 0.32).min(134.)
@@ -302,7 +314,20 @@ pub fn compose(app: &mut App, ctx: &Context) {
                                 ui,
                                 body_id,
                                 draft,
-                                original_files,
+                                Some(attachment::EditorImages {
+                                    originals: original_files,
+                                    tail: &photos,
+                                    cache: thumbnails::ReaderImages::new(&mut app.reader_images, &mut app.thumbnails),
+                                    action: &mut image_action,
+                                    #[cfg(windows)]
+                                    ocr: &mut |ui, i| {
+                                        if let Some(id) = image_entry.filter(|_| ocr_supported(&original_files[i].name)) {
+                                            if let Some(mode) = ocr_controls(ui, app.recognition.result(id, i), true) {
+                                                retry = Some((id, i, mode));
+                                            }
+                                        }
+                                    },
+                                }),
                                 &mut app.previews,
                                 &app.catalog.tags,
                                 suggest::Body {
@@ -337,6 +362,21 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 }
             });
         });
+    match image_action {
+        Ok(Some((i, attachment::Action::View))) => {
+            if let Some(edit) = &app.edit {
+                app.viewer = Viewer::note(ctx, &edit.original, i);
+            }
+        }
+        Ok(Some((i, attachment::Action::Width(width)))) => app.resize_image(i, width),
+        Err(err) => app.error(err),
+        _ => {}
+    }
+    #[cfg(windows)]
+    if let Some((id, i, mode)) = retry {
+        app.retry_ocr(id, i, mode);
+        ctx.request_repaint();
+    }
     if changed {
         app.draft_changed();
     }
@@ -606,6 +646,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
     let mut language_change = None;
     let mut edit_title = false;
     let mut edit_task = None;
+    let mut task_update = None;
     let mut description = 0;
     let target = chrome::target(app, entry);
     let can_edit =
@@ -653,13 +694,12 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             let file = &entry.files[i];
                             let editable = entry.trashed_at.is_none();
                             #[cfg(windows)]
-                            let mut ocr = |ui: &mut Ui| {
+                            let ocr = |ui: &mut Ui| {
                                 if ocr_supported(&file.name) {
                                     if let Some(mode) = ocr_controls(
                                         ui,
                                         app.recognition.result(entry.id, i),
                                         editable,
-                                        inline,
                                     ) {
                                         retry = Some((entry.id, i, mode));
                                     }
@@ -677,10 +717,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                     ocr,
                                 )
                             } else {
-                                let result =
-                                    attachment::show(ui, file, &mut images, editable, colors);
-                                ocr(ui);
-                                result
+                                attachment::show(ui, file, &mut images, editable, colors, ocr)
                             };
                             match result {
                                 Ok(Some(action)) => file_action = Some((i, action)),
@@ -731,6 +768,9 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                         Some(task_view::Action::Toggle) => {
                                             toggle_task = Some(main.clone())
                                         }
+                                        Some(task_view::Action::Update(draft)) => {
+                                            task_update = Some((main.clone(), draft));
+                                        }
                                         Some(task_view::Action::Edit) => {
                                             edit_task = Some(main.clone())
                                         }
@@ -778,6 +818,10 @@ pub fn detail(app: &mut App, ctx: &Context) {
                     });
                 });
         });
+    if let Some((task, draft)) = task_update {
+        tasks::properties::save(app, ctx, &task, &draft);
+        return;
+    }
     if let Some(task) = edit_task {
         tasks::edit_task(app, ctx, task);
         return;
@@ -1021,7 +1065,14 @@ mod unified {
         );
         let out = frame(&ctx, &mut app, vec![]);
         click(&ctx, &mut app, label(&out, "По будням"));
-        assert!(app.tasks.editing());
+        assert!(TaskView::properties_open(&ctx) && !app.tasks.editing());
+        let menu = frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, label(&menu, "Без повтора"));
+        assert!(!TaskView::properties_open(&ctx));
+        assert!(app.primary_task(&app.rows[0]).unwrap().repeat.is_none());
+        assert!(app.rows[0]
+            .body
+            .ends_with("- [x] Настройки\r\n- [x] Выгрузка @p3"));
         Ok(())
     }
 

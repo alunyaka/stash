@@ -283,6 +283,7 @@ pub fn render(app: &mut App, ctx: &Context) {
         Page::Compose => editor::compose(app, ctx),
         _ => editor::detail(app, ctx),
     }
+    tasks::properties::finish(ctx);
     fragments::show(app, ctx);
     viewer::show(app, ctx);
     versions::show(app, ctx);

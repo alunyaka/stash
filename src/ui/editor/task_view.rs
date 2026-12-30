@@ -1,11 +1,13 @@
 //! A standalone task owns the opening checkbox. Its description remains
 //! ordinary Markdown, with all other checkboxes bound to their stored offsets.
 use super::*;
-use crate::store::tasks::Task;
+use crate::store::tasks::{Task, TaskDraft};
+use tasks::properties::{self, Field};
 
 pub(crate) enum Action {
     Toggle,
     Edit,
+    Update(TaskDraft),
 }
 
 pub(super) fn description(body: &str, task: &Task) -> usize {
@@ -24,7 +26,14 @@ fn completion(ui: &mut Ui, task: &Task, c: Palette) -> bool {
             &task.title,
         )
     });
-    let center = area.center();
+    // Follow the title's first line even for a wrapped title or a note
+    // typeface whose capitals sit high within its line box.
+    let font = fonts::note(ui.ctx(), 33., true);
+    let offset = -controls::label_top(ui.painter(), 0., font);
+    let center = pos2(
+        area.center().x,
+        area.top() + offset.clamp(14., area.height() - 14.),
+    );
     let color = if task.done || response.hovered() || response.has_focus() {
         c.accent
     } else {
@@ -38,13 +47,7 @@ fn completion(ui: &mut Ui, task: &Task, c: Palette) -> bool {
     ui.painter()
         .circle(center, 13., fill, Stroke::new(2_f32, color));
     if task.done {
-        ui.painter().text(
-            center,
-            Align2::CENTER_CENTER,
-            icon::CHECK,
-            FontId::proportional(19.),
-            c.on_fill,
-        );
+        controls::glyph(ui.painter(), center, icon::CHECK, 19., c.on_fill);
     }
     response
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -55,26 +58,6 @@ fn completion(ui: &mut Ui, task: &Task, c: Palette) -> bool {
         } else {
             "Выполнить задачу"
         })
-        .clicked()
-}
-
-fn property(ui: &mut Ui, icon: &str, text: &str, color: Color32, ink: Color32) -> bool {
-    let mut label = text::LayoutJob::default();
-    for (text, size, color, space) in [(icon, 19., color, 0.), (text, 15., ink, 6.)] {
-        label.append(
-            text,
-            space,
-            TextFormat {
-                font_id: FontId::proportional(size),
-                color,
-                valign: Align::Center,
-                ..Default::default()
-            },
-        );
-    }
-    ui.add(Button::new(label).frame(false))
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Изменить свойства задачи")
         .clicked()
 }
 
@@ -107,28 +90,41 @@ pub(crate) fn heading(ui: &mut Ui, task: &Task, enabled: bool) -> Option<Action>
             } else {
                 ink
             };
-            let mut edit = property(ui, icon::CALENDAR_BLANK, &date, color, color);
+            let calendar = properties::button(
+                ui,
+                task,
+                Field::Date,
+                icon::CALENDAR_BLANK,
+                &date,
+                color,
+                color,
+            );
             let rule = task
                 .repeat
                 .map_or_else(|| "Без повтора".into(), |r| r.label());
             ui.separator();
-            edit |= property(ui, icon::REPEAT, &rule, c.muted, ink);
-            let priority = match task.priority {
-                1 => "Срочный приоритет",
-                2 => "Высокий приоритет",
-                3 => "Средний приоритет",
-                _ => "Обычный приоритет",
-            };
+            let repeat =
+                properties::button(ui, task, Field::Repeat, icon::REPEAT, &rule, c.muted, ink);
             ui.separator();
-            edit |= property(
+            let priority = properties::button(
                 ui,
+                task,
+                Field::Priority,
                 icon::FLAG,
-                priority,
+                properties::priority_name(task.priority),
                 tasks::priority_color(task.priority, &c),
                 ink,
             );
-            if edit {
-                action = Some(Action::Edit);
+            if let Some(draft) = properties::show(
+                ui,
+                task,
+                [
+                    (Field::Date, calendar),
+                    (Field::Repeat, repeat),
+                    (Field::Priority, priority),
+                ],
+            ) {
+                action = Some(Action::Update(draft));
             }
         });
         ui.add_space(30.);

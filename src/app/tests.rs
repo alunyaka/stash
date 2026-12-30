@@ -2,6 +2,7 @@ mod article;
 mod live_notes;
 mod note_context;
 mod sources;
+mod task_properties;
 mod triage;
 use super::*;
 use eframe::{
@@ -3248,15 +3249,29 @@ fn old_link_keeps_one_body_and_bounded_neighbours() {
     let mut s = Session::new();
     let text = format!("{}🙂\0текст после границы", "a".repeat(1023));
     {
-        let mut db = s.app.db.lock().unwrap();
-        for n in 1..=216 {
-            db.insert(&Draft {
-                body: format!("{text} {n}"),
-                ..Default::default()
-            })
+        // This test exercises page navigation. Seed all pages in one durable
+        // transaction instead of flushing 216 independent saves on Windows.
+        let mut db = rusqlite::Connection::open(s.dir.path().join("stash.sqlite3")).unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<216)
+             INSERT INTO entries(id,starred,manual_tag_count) SELECT i,0,0 FROM n",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO content(rowid,body,tags,file_text,tag_keys,snippet_title)
+             SELECT id,?1 || ' ' || id,'','','','' FROM entries",
+            [&text],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        s.app
+            .db
+            .lock()
+            .unwrap()
+            .set_note_pin(5, None, true)
             .unwrap();
-        }
-        db.set_note_pin(5, None, true).unwrap();
     }
     s.app.changed();
     s.app.open_target(stash::store::links::Target::Note(4));

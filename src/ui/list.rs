@@ -55,11 +55,11 @@ pub(super) fn results_header(
     }
     let label = Rect::from_min_max(heading.min + vec2(4., 0.), heading.max - vec2(24., 0.));
     line(ui.painter(), label, title, font, c.ink);
-    ui.painter().text(
+    controls::glyph(
+        ui.painter(),
         heading.right_center() - vec2(13., 0.),
-        Align2::CENTER_CENTER,
         icon::CARET_DOWN,
-        FontId::proportional(15.),
+        15.,
         c.muted,
     );
     popup_below_widget(ui, popup, &button, PopupCloseBehavior::CloseOnClick, |ui| {
@@ -137,11 +137,11 @@ fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
         };
         p.rect_stroke(rect, 11, Stroke::new(1_f32, border), StrokeKind::Inside);
     }
-    p.text(
+    controls::glyph(
+        p,
         rect.left_center() + vec2(19., 0.),
-        Align2::CENTER_CENTER,
         icon::MAGNIFYING_GLASS,
-        FontId::proportional(19.),
+        19.,
         if focused { colors.accent } else { colors.muted },
     );
     if app.query.is_empty() && width > 180. {
@@ -224,11 +224,11 @@ fn checkmark(ui: &Ui, hit: Rect, id: Id, checked: bool, mixed: bool, hint: &str)
     }
     if checked || mixed {
         p.rect_filled(rect, 5, c.fill);
-        p.text(
+        controls::glyph(
+            p,
             center,
-            Align2::CENTER_CENTER,
             if mixed { icon::MINUS } else { icon::CHECK },
-            FontId::proportional(15.),
+            15.,
             c.on_fill,
         );
     } else {
@@ -746,16 +746,13 @@ pub fn show(app: &mut App, ctx: &Context) {
 }
 
 pub(super) fn line(p: &Painter, area: Rect, text: &str, font: FontId, color: Color32) {
+    let top = label_top(p, area.center().y, font.clone());
     let mut job = eframe::egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap.max_width = area.width().max(1.);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = p.layout_job(job);
-    p.galley(
-        pos2(area.left(), area.center().y - galley.size().y / 2.),
-        galley,
-        color,
-    );
+    p.galley(pos2(area.left(), top), galley, color);
 }
 
 pub(super) fn thumbnail(ui: &Ui, area: Rect, image: Option<TextureHandle>, colors: Palette) {
@@ -777,13 +774,7 @@ pub(super) fn thumbnail(ui: &Ui, area: Rect, image: Option<TextureHandle>, color
         );
     } else {
         p.rect_filled(area, 6, colors.pale);
-        p.text(
-            area.center(),
-            Align2::CENTER_CENTER,
-            icon::IMAGE,
-            FontId::proportional(24.),
-            colors.muted,
-        );
+        controls::glyph(p, area.center(), icon::IMAGE, 24., colors.muted);
     }
 }
 

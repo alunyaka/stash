@@ -110,7 +110,18 @@ fn summary(body: &str) -> (String, String) {
     let body = body.trim_start();
     let mut plain = String::new();
     let mut literal = false;
-    for (event, span) in parse(&body[..body.floor_char_boundary(4096)]).into_offset_iter() {
+    let mut events = parse(&body[..body.floor_char_boundary(4096)]).into_offset_iter();
+    let mut first_image = None;
+    while let Some((event, span)) = events.next() {
+        // A pasted picture already has a thumbnail. Keep its generated
+        // filename out of the surrounding prose, but retain article captions.
+        if matches!(&event, Event::Start(Tag::Image { dest_url, .. }) if dest_url.starts_with("stash-file:"))
+            && article::token(body, &event, &span).is_some()
+        {
+            let caption = article::caption(&mut events);
+            first_image.get_or_insert(caption);
+            continue;
+        }
         match event {
             Event::Start(Tag::CodeBlock(_) | Tag::Link { .. }) => literal = true,
             Event::End(TagEnd::Link) => literal = false,
@@ -133,6 +144,11 @@ fn summary(body: &str) -> (String, String) {
             | Event::Start(Tag::Item)
             | Event::End(TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item) => plain.push('\n'),
             _ => {}
+        }
+    }
+    if plain.trim().is_empty() {
+        if let Some(name) = first_image {
+            return summary_lines(&name, None);
         }
     }
     summary_lines(&plain, None)
@@ -1140,6 +1156,18 @@ mod tests {
         assert_eq!(cache.get(input), ("Пример".into(), input.prefix.into()));
         input.snippet_title = Some("Другое");
         assert_eq!(cache.get(input).0, "Другое");
+    }
+
+    #[test]
+    fn summary_skips_the_generated_image_name_but_keeps_article_captions() {
+        let image = "![Снимок-1.png](stash-file:0123456789abcdef0123456789abcdef)";
+        let note = format!("Заголовок\n\nДо\n\n{image}\n\nПосле");
+        assert_eq!(summary(&note), ("Заголовок".into(), "До После".into()));
+        assert_eq!(summary(image).0, "Снимок-1.png");
+        let article = note
+            .replace("stash-file:", "stash-image:")
+            .replace("Снимок-1.png", "Ладога");
+        assert_eq!(summary(&article).1, "До Ладога После");
     }
 
     #[test]

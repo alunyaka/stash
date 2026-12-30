@@ -10,11 +10,11 @@ fn sidebar_header(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
         let hot = response.hovered() || response.has_focus();
         rail_highlight(ui, id, rect, false, hot, c);
-        ui.painter().text(
+        controls::glyph(
+            ui.painter(),
             center,
-            Align2::CENTER_CENTER,
             icon,
-            FontId::proportional(19.),
+            19.,
             if hot { c.rail_title } else { c.rail_muted },
         );
         response
@@ -134,11 +134,11 @@ pub(in crate::ui) fn tags_header(app: &mut App, ui: &mut Ui, c: Palette) -> f32 
     let plus = ui.interact(add, Id::new("sidebar-add-tag"), Sense::click());
     let hot = plus.hovered() || plus.has_focus();
     rail_highlight(ui, plus.id, add, false, hot, c);
-    ui.painter().text(
+    controls::glyph(
+        ui.painter(),
         add.center(),
-        Align2::CENTER_CENTER,
         icon::PLUS,
-        FontId::proportional(18.),
+        18.,
         if hot { c.rail_title } else { c.rail_text },
     );
     let current = matches!(app.page, Page::List | Page::Detail)
@@ -188,7 +188,7 @@ fn nav(
     ui: &mut Ui,
     glyph: &str,
     title: &str,
-    count: usize,
+    count: Option<usize>,
     active: bool,
     level: Level,
 ) -> Response {
@@ -213,11 +213,11 @@ fn nav(
         Level::Child => rect.left_center() + vec2(48., 0.),
         _ => rect.left_center() + vec2(32., 0.),
     };
-    p.text(
+    controls::glyph(
+        p,
         center,
-        Align2::CENTER_CENTER,
         glyph,
-        FontId::proportional(if level == Level::Child { 17. } else { 20. }),
+        if level == Level::Child { 16. } else { 18. },
         if active || hovered {
             colors.rail_accent
         } else {
@@ -227,20 +227,25 @@ fn nav(
     if level == Level::Rail {
         return response.on_hover_text(title);
     }
-    let count = p.text(
-        rect.right_center() - vec2(13., 0.),
-        Align2::RIGHT_CENTER,
-        count,
-        FontId::proportional(13.5),
-        if active {
-            colors.rail_text
-        } else {
-            colors.rail_muted
-        },
-    );
     let mut label = rect;
     label.min.x = center.x + 20.;
-    label.max.x = count.left() - 5.;
+    label.max.x -= 8.;
+    if let Some(count) = count {
+        let font = FontId::proportional(13.5);
+        let y = label_top(p, rect.center().y, font.clone());
+        let badge = p.text(
+            pos2(rect.right() - 13., y),
+            Align2::RIGHT_TOP,
+            count,
+            font,
+            if active {
+                colors.rail_text
+            } else {
+                colors.rail_muted
+            },
+        );
+        label.max.x = badge.left() - 5.;
+    }
     let size = if level == Level::Child || rect.width() < 184. {
         14.5
     } else {
@@ -278,6 +283,7 @@ fn note_filters(app: &mut App, ui: &mut Ui, level: Level) {
         let active = notes
             && app.filter == filter
             && (filter == Filter::Untagged || !app.query.starts_with('#'));
+        let count = app.counters.entries.then_some(count);
         if nav(ui, glyph, title, count, active, level).clicked() {
             app.select_filter(filter);
         }
@@ -294,9 +300,10 @@ pub(in crate::ui) fn task_scopes(app: &mut App, ui: &mut Ui) {
             tasks::Scope::Done => icon::CHECK,
         };
         let active = app.task_filter() && app.tasks.scope() == scope;
-        let count = app
-            .tasks
-            .scope_count(scope, app.shared_tag().unwrap_or_default());
+        let count = (app.counters.tasks == stash::location::TaskCounter::BySection).then(|| {
+            app.tasks
+                .scope_count(scope, app.shared_tag().unwrap_or_default())
+        });
         if nav(ui, glyph, title, count, active, Level::Child).clicked() {
             app.open_tasks();
             app.tasks.set_scope(scope);
@@ -354,7 +361,7 @@ pub(super) fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool
         ui,
         icon::STACK,
         "Все записи",
-        app.catalog.count,
+        app.counters.entries.then_some(app.catalog.count),
         list_page
             && matches!(app.filter, Filter::All | Filter::Notes)
             && app.shared_tag().is_none()
@@ -370,7 +377,7 @@ pub(super) fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool
             ui,
             icon::CHECK_SQUARE,
             "tasks",
-            app.tasks.open_count(),
+            None,
             app.task_filter(),
             Level::Rail,
         )
@@ -382,7 +389,7 @@ pub(super) fn sidebar(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool
             ui,
             icon::CODE,
             "snippets",
-            app.catalog.snippets,
+            None,
             list_page && app.snippet_scope().is_some(),
             Level::Rail,
         )
@@ -419,7 +426,7 @@ fn library_links(app: &mut App, ui: &mut Ui, narrow: bool) {
         ui,
         icon::PAPERCLIP,
         "Файлы",
-        app.catalog.files,
+        app.counters.files.then_some(app.catalog.files),
         matches!(app.page, Page::Files | Page::Gallery),
         level,
     )
@@ -432,9 +439,14 @@ fn library_links(app: &mut App, ui: &mut Ui, narrow: bool) {
             Filter::Archive,
             icon::ARCHIVE,
             "Архив",
-            app.catalog.archived,
+            app.counters.archive.then_some(app.catalog.archived),
         ),
-        (Filter::Trash, icon::TRASH, "Корзина", app.catalog.trashed),
+        (
+            Filter::Trash,
+            icon::TRASH,
+            "Корзина",
+            app.counters.trash.then_some(app.catalog.trashed),
+        ),
     ] {
         let active = !matches!(
             app.page,

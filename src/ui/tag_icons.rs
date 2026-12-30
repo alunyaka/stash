@@ -44,13 +44,7 @@ impl Mark {
     pub fn paint(&self, ui: &Ui, center: Pos2, side: f32, color: Color32) {
         match self {
             Self::Glyph(glyph) => {
-                ui.painter().text(
-                    center,
-                    Align2::CENTER_CENTER,
-                    glyph,
-                    FontId::proportional(side),
-                    color,
-                );
+                controls::glyph(ui.painter(), center, glyph, side, color);
             }
             Self::Texture(texture) => {
                 let rect = Rect::from_center_size(center, Vec2::splat(side * 0.9));

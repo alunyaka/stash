@@ -1,7 +1,7 @@
 //! Dropping a note adds one tag. Moving a tag branch requires confirmation.
 use super::*;
 use crate::store::{tasks as task_tags, TagMove};
-use stash::snippets;
+use stash::{location::TaskCounter, snippets};
 use std::sync::Arc;
 
 enum Drag {
@@ -368,15 +368,15 @@ fn languages_menu(ui: &mut Ui, c: Palette) -> bool {
         "Все языки"
     };
     button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    ui.painter().text(
+    controls::glyph(
+        ui.painter(),
         rect.left_center() + vec2(45., 0.),
-        Align2::CENTER_CENTER,
         if open {
             icon::CARET_DOWN
         } else {
             icon::CARET_RIGHT
         },
-        FontId::proportional(13.),
+        13.,
         c.rail_muted,
     );
     list::line(
@@ -518,7 +518,34 @@ fn rows(
             arrow_response = Some(arrow);
         }
         let id = Id::new(("filter-tag", name));
-        let grip = Rect::from_center_size(area.right_center() - vec2(35., 0.), vec2(22., height));
+        let overdue = group == Part::Tasks && app.counters.tasks == TaskCounter::Overdue;
+        let number = match group {
+            Part::Tasks => match app.counters.tasks {
+                TaskCounter::Hidden => None,
+                TaskCounter::Overdue => Some(app.tasks.overdue_count(ui.ctx())).filter(|n| *n > 0),
+                TaskCounter::BySection => Some(app.tasks.open_count()),
+            },
+            Part::Snippets | Part::Languages => {
+                (app.counters.snippets && (root || *count > 0)).then_some(*count)
+            }
+            Part::Shared | Part::TaskTags => (app.counters.tags && *count > 0).then_some(*count),
+        };
+        let badge = number.map(|n| {
+            let color = if overdue {
+                colors.rail_accent
+            } else if selected {
+                colors.rail_text
+            } else {
+                colors.rail_muted
+            };
+            ui.painter()
+                .layout_no_wrap(n.to_string(), FontId::proportional(13.5), color)
+        });
+        let gutter = badge.as_ref().map_or(8., |text| text.size().x + 18.);
+        let grip = Rect::from_center_size(
+            area.right_center() - vec2((gutter + 11.).max(35.), 0.),
+            vec2(22., height),
+        );
         let grip_hot = pinned && enabled && ui.rect_contains_pointer(grip);
         let sense = if builtin {
             Sense::click()
@@ -597,6 +624,9 @@ fn rows(
                             "Перетащите для переноса или нажмите правой кнопкой для изменения"
                         };
                         ui.label(format!("#{name}\n{hint}"));
+                        if overdue && number.is_some() {
+                            ui.label("Счётчик показывает только просроченные задачи");
+                        }
                         if !builtin {
                             ui.label("Alt+щелчок — обзор тега. Ctrl+щелчок — фильтр в разделе");
                         }
@@ -628,21 +658,21 @@ fn rows(
                     theme::mix(colors.rail_hover, colors.rail_title, 14),
                 );
             }
-            p.text(
+            controls::glyph(
+                p,
                 center,
-                Align2::CENTER_CENTER,
                 if expanded {
                     icon::CARET_DOWN
                 } else {
                     icon::CARET_RIGHT
                 },
-                FontId::proportional(12.),
+                12.,
                 colors.rail_muted,
             );
         }
         // Reserve the same gutter on every level, including leaves.
         let x = indent + 32.;
-        let badge = if group == Part::Tasks {
+        let mark = if group == Part::Tasks {
             tag_icons::Mark::Glyph(icon::CHECK_SQUARE)
         } else if group == Part::Snippets {
             tag_icons::Mark::Glyph(icon::CODE)
@@ -651,7 +681,7 @@ fn rows(
         } else {
             tag_icons::get(ui.ctx(), name).unwrap_or(tag_icons::Mark::Glyph(glyph))
         };
-        badge.paint(ui, area.left_center() + vec2(x, 0.), 20., icon_color);
+        mark.paint(ui, area.left_center() + vec2(x, 0.), 18., icon_color);
         let leaf = if root {
             name.as_str()
         } else if builtin {
@@ -668,18 +698,12 @@ fn rows(
                     theme::mix(colors.rail, colors.rail_accent, 20),
                 );
             }
-            p.text(
-                grip.center(),
-                Align2::CENTER_CENTER,
-                icon::PUSH_PIN,
-                FontId::proportional(14.),
-                colors.rail_accent,
-            );
+            controls::glyph(p, grip.center(), icon::PUSH_PIN, 14., colors.rail_accent);
             let full_width = p
                 .layout_no_wrap(name.clone(), bold_font(14.5), icon_color)
                 .size()
                 .x;
-            if full_width > area.width() - x - 63. {
+            if full_width > grip.left() - area.left() - x - 22. {
                 name.rsplit('/').next().unwrap_or(name)
             } else {
                 name.as_str()
@@ -690,23 +714,15 @@ fn rows(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(name)
         };
-        let count = if group == Part::Tasks {
-            app.tasks.open_count()
-        } else {
-            *count
-        };
         let size = if area.width() < 184. || depth > 0 {
             14.5
         } else {
             16.
         };
-        let show_count = root || count > 0;
         let gutter = if pinned {
-            48.
-        } else if show_count {
-            36.
+            area.right() - grip.left() + 2.
         } else {
-            8.
+            gutter
         };
         list::line(
             p,
@@ -719,26 +735,17 @@ fn rows(
             },
             if selected || hovered {
                 colors.rail_title
-            } else if count == 0 && !root {
+            } else if *count == 0 && !root {
                 colors.rail_muted
             } else {
                 colors.rail_text
             },
         );
-        if !show_count {
-            continue;
+        if let Some(badge) = badge {
+            let y = label_top(p, area.center().y, FontId::proportional(13.5));
+            let pos = pos2(area.right() - 13. - badge.size().x, y);
+            p.galley(pos, badge, colors.rail_muted);
         }
-        p.text(
-            area.right_center() - vec2(13., 0.),
-            Align2::RIGHT_CENTER,
-            count,
-            FontId::proportional(13.5),
-            if selected {
-                colors.rail_text
-            } else {
-                colors.rail_muted
-            },
-        );
     }
     if let Some((choice, source)) = action {
         choice.open(app, source);

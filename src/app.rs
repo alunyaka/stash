@@ -17,7 +17,7 @@ use crate::{
 };
 use eframe::egui::{self, Context, Key, Modifiers, ViewportCommand};
 use stash::hotkeys::Bindings;
-use stash::location::{Location, SourcePrefs};
+use stash::location::{Location, SidebarCounters, SourcePrefs};
 use stash::store::{query_chunks, query_tokens};
 use std::{
     collections::HashSet,
@@ -191,6 +191,7 @@ pub struct App {
     pub(crate) focus_mode: bool,
     pub(crate) on_top: bool,
     pub(crate) compact_list: bool,
+    pub(crate) counters: SidebarCounters,
     pub(crate) review: triage::Review,
     pub(crate) folded: u8,
     pub(crate) panel_widths: [f32; 2],
@@ -222,6 +223,7 @@ impl App {
             focus_mode: false,
             on_top: false,
             compact_list: location.compact_list(),
+            counters: location.sidebar_counters(),
             review: Default::default(),
             autosave: Default::default(),
             live: Default::default(),
@@ -595,16 +597,33 @@ impl App {
     }
 
     pub(crate) fn resize_image(&mut self, index: usize, width: Option<u8>) {
-        let entry = &mut self.rows[self.selected];
-        let file = &mut entry.files[index];
+        let entry = self
+            .edit
+            .as_ref()
+            .map_or_else(|| &self.rows[self.selected], |edit| &edit.original);
+        let id = entry.id;
+        let path = entry.files[index].path.clone();
         let result = self
             .db
             .lock()
             .unwrap()
-            .set_image_width(entry.id, index, &file.path, width);
-        match result {
-            Ok(()) => file.width_pct = width,
-            Err(e) => self.error(e),
+            .set_image_width(id, index, &path, width);
+        if let Err(e) = result {
+            self.error(e);
+            return;
+        }
+        if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+            if let Some(file) = row.files.get_mut(index).filter(|file| file.path == path) {
+                file.width_pct = width;
+            }
+        }
+        if let Some(edit) = &mut self.edit {
+            // Keep the editor's optimistic write baseline in sync. Staging a
+            // file import also snapshots the metadata, so restart that copy.
+            edit.original.files[index].width_pct = width;
+            if self.live.pending() && edit.files_changed() {
+                self.draft_changed();
+            }
         }
     }
 
@@ -2081,6 +2100,7 @@ impl App {
             open: true,
             keys: self.hotkeys,
             compact_list: self.compact_list,
+            counters: self.counters,
             quick_minutes: self.quick_minutes,
             source_prefs: self.source_prefs,
             fonts: self.fonts.clone(),
@@ -2119,6 +2139,18 @@ impl App {
             return false;
         }
         self.fonts = draft.clone();
+        true
+    }
+
+    pub(crate) fn save_counters(&mut self) -> bool {
+        let counters = self.settings.counters;
+        if self.counters != counters {
+            if let Err(err) = self.location.save_sidebar_counters(counters) {
+                self.settings.error = Some(format!("Настройки счётчиков не сохранены. {err:#}"));
+                return false;
+            }
+            self.counters = counters;
+        }
         true
     }
 
@@ -2280,7 +2312,8 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &Context) {
-        if self.file_browser.dialog.is_some()
+        if ui::TaskView::properties_open(ctx)
+            || self.file_browser.dialog.is_some()
             || self.article.is_some()
             || self.sources.open()
             || self.review.dialog.is_some()

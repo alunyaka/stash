@@ -6,6 +6,26 @@ pub(super) fn hover_amount(ui: &Ui, id: Id, hot: bool) -> f32 {
     ui.ctx().animate_bool_with_time(id.with("hover"), hot, 0.10)
 }
 
+// Phosphor sits on a different baseline from the selected interface font.
+// Center standalone marks by their ink, maintaining a full-sized hit target.
+pub(super) fn glyph(p: &Painter, center: Pos2, mark: &str, size: f32, color: Color32) {
+    let galley = p.layout_no_wrap(mark.to_owned(), FontId::proportional(size), color);
+    if galley.mesh_bounds.is_positive() {
+        p.galley(
+            center - galley.mesh_bounds.center().to_vec2(),
+            galley,
+            color,
+        );
+    }
+}
+
+// Use one baseline per font and size so digits, Cyrillic, and Latin labels
+// stay aligned even when the current string has descenders or punctuation.
+pub(super) fn label_top(p: &Painter, center_y: f32, font: FontId) -> f32 {
+    let caps = p.layout_no_wrap("H".to_owned(), font, Color32::WHITE);
+    center_y - caps.mesh_bounds.center().y
+}
+
 fn icon_button(ui: &mut Ui, glyph: &str, hint: &str, ink: Color32, side: f32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
@@ -30,11 +50,11 @@ fn icon_button(ui: &mut Ui, glyph: &str, hint: &str, ink: Color32, side: f32) ->
             };
             p.rect_filled(rect, (side * 0.30) as u8, fill);
         }
-        p.text(
+        self::glyph(
+            p,
             rect.center(),
-            Align2::CENTER_CENTER,
             glyph,
-            FontId::proportional(if side > 24. { 20. } else { 15. }),
+            if side > 24. { 20. } else { 15. },
             if hot { accent } else { ink },
         );
     }
@@ -255,6 +275,56 @@ pub(super) fn tab_button(ui: &mut Ui, label: &str, active: bool) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbols_and_labels_share_the_same_optical_center() {
+        for (family, size, scale) in [
+            ("Inter", 15, 1.),
+            ("Ubuntu Light", 17, 1.25),
+            ("Hack", 13, 1.5),
+        ] {
+            let ctx = Context::default();
+            let mut prefs = stash::typography::Fonts::default();
+            prefs.interface.family = family.to_owned();
+            prefs.interface.size = size;
+            setup_with_fonts(&ctx, &prefs);
+            ctx.set_pixels_per_point(scale);
+            let center = pos2(28., 55.);
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    glyph(ui.painter(), center, icon::HASH, 18., Color32::WHITE);
+                    glyph(
+                        ui.painter(),
+                        center + vec2(40., 0.),
+                        icon::CODE,
+                        16.,
+                        Color32::WHITE,
+                    );
+                    let rect = Rect::from_center_size(center + vec2(130., 0.), vec2(100., 24.));
+                    list::line(
+                        ui.painter(),
+                        rect,
+                        "ТЕГИ",
+                        FontId::proportional(16.),
+                        Color32::WHITE,
+                    );
+                });
+            });
+            let mut count = 0;
+            for shape in out.shapes {
+                if let Shape::Text(label) = shape.shape {
+                    let ink = label.visual_bounding_rect().center();
+                    assert!(
+                        (ink.y - center.y).abs() <= 1.,
+                        "{family} {} at {ink:?}",
+                        label.galley.text()
+                    );
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 3);
+        }
+    }
 
     // Inspect what egui actually paints. A fixed fill or a disabled frame can
     // suppress hover feedback even if all theme colors are correct.

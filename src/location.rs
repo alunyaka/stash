@@ -1,6 +1,7 @@
 //! A profile always keeps its storage pointer in its original directory.
 use crate::hotkeys::Bindings;
 use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -58,6 +59,27 @@ pub struct SourcePrefs {
     pub window: bool,
     pub url: bool,
     pub files: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskCounter {
+    Hidden,
+    #[default]
+    Overdue,
+    BySection,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarCounters {
+    pub entries: bool,
+    pub tags: bool,
+    pub snippets: bool,
+    pub tasks: TaskCounter,
+    pub files: bool,
+    pub archive: bool,
+    pub trash: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -311,6 +333,27 @@ impl Location {
         )
     }
 
+    pub fn sidebar_counters(&self) -> SidebarCounters {
+        let read = || {
+            let mut buf = String::new();
+            fs::File::open(self.default_dir.join("sidebar-counters.json"))
+                .ok()?
+                .take(1025)
+                .read_to_string(&mut buf)
+                .ok()?;
+            (buf.len() <= 1024).then_some(())?;
+            serde_json::from_str(&buf).ok()
+        };
+        read().unwrap_or_default()
+    }
+
+    pub fn save_sidebar_counters(&self, counters: SidebarCounters) -> Result<()> {
+        self.write_setting(
+            &self.default_dir.join("sidebar-counters.json"),
+            &serde_json::to_string(&counters)?,
+        )
+    }
+
     pub fn sidebar_sections(&self) -> u8 {
         fs::read_to_string(self.default_dir.join("sidebar.txt"))
             .ok()
@@ -488,6 +531,50 @@ mod tests {
             fs::write(root.path().join("quick-minutes.txt"), bad)?;
             assert_eq!(profile.quick_minutes(), 30);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_counters_default_to_overdue_only_and_survive_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let profile = Location::new(root.path())?;
+        let defaults = SidebarCounters::default();
+        assert_eq!(profile.sidebar_counters(), defaults);
+        assert_eq!(defaults.tasks, TaskCounter::Overdue);
+        assert!(!defaults.entries && !defaults.tags && !defaults.snippets);
+        assert!(!defaults.files && !defaults.archive && !defaults.trash);
+        for tasks in [
+            TaskCounter::Hidden,
+            TaskCounter::BySection,
+            TaskCounter::Overdue,
+        ] {
+            let prefs = SidebarCounters {
+                entries: true,
+                tasks,
+                files: true,
+                trash: true,
+                ..defaults
+            };
+            profile.save_sidebar_counters(prefs)?;
+            assert_eq!(Location::new(root.path())?.sidebar_counters(), prefs);
+        }
+        let path = root.path().join("sidebar-counters.json");
+        for bad in [
+            r#"{"tasks":"wrong"}"#,
+            r#"{"trash":"yes"}"#,
+            &" ".repeat(1100),
+        ] {
+            fs::write(&path, bad)?;
+            assert_eq!(profile.sidebar_counters(), defaults);
+        }
+        fs::write(path, r#"{"tags":true}"#)?;
+        assert_eq!(
+            profile.sidebar_counters(),
+            SidebarCounters {
+                tags: true,
+                ..defaults
+            }
+        );
         Ok(())
     }
 

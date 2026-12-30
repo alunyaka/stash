@@ -71,9 +71,12 @@ fn text_free_captures_stay_in_files_and_legacy_attachments_remain_accessible() {
     let mut draft = Draft::default();
     insert_inline(&ctx, id, &mut draft, vec![Incoming::Png(vec![0])]).unwrap();
     assert!(draft.body.is_empty() && draft.inline.is_empty() && has_footer(&ctx, &draft));
+    assert_eq!(unplaced(&ctx, &draft, &[], false), (vec![0], false));
+    assert_eq!(unplaced(&ctx, &draft, &[], true), (vec![], true));
     draft.body.push_str("Обычная заметка");
     insert_inline(&ctx, id, &mut draft, vec![Incoming::File("one.log".into())]).unwrap();
     assert_eq!(placed(&ctx, &draft), HashSet::from([1]));
+    assert_eq!(unplaced(&ctx, &draft, &[], false), (vec![0], false));
     assert!(has_footer(&ctx, &draft));
     remove(
         &ctx,
@@ -111,7 +114,7 @@ fn editor_shows_local_cards_in_reserved_rows_without_rewriting_source() {
                 ui,
                 id,
                 &mut draft,
-                &[],
+                None,
                 &mut previews,
                 &[],
                 suggest::Body {
@@ -191,7 +194,7 @@ fn backspace_at_a_card_removes_whole_placement_without_losing_the_file() {
                         ui,
                         id,
                         draft,
-                        &[],
+                        None,
                         &mut previews,
                         &[],
                         suggest::Body {
@@ -221,6 +224,7 @@ fn backspace_at_a_card_removes_whole_placement_without_losing_the_file() {
     assert_eq!(draft.body.trim().replace('\n', ""), "ДоПосле");
     assert!(has_footer(&ctx, &draft));
     assert_eq!(draft.files.len(), 1);
+    assert_eq!(unplaced(&ctx, &draft, &[], false), (vec![], true));
 }
 
 #[test]

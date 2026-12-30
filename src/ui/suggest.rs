@@ -552,7 +552,7 @@ pub(super) fn body_inline(
     text: &mut String,
     tags: &[(String, usize)],
     options: Body<'_>,
-    mut inline: Option<&mut super::attachment::Inline<'_>>,
+    mut inline: Option<&mut super::attachment::Inline<'_, '_>>,
 ) -> Response {
     field(ui, id, text, Source::Body, tags, |ui, buffer| {
         let now = chrono::Local::now().naive_local();

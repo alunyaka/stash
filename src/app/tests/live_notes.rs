@@ -361,3 +361,93 @@ fn history_button_works_from_the_top_while_writing() {
     assert!(s.app.history.is_some());
     assert!(s.app.rows[0].body.ends_with('!'));
 }
+
+#[test]
+fn inline_images_keep_aspect_and_resize_in_the_live_editor() {
+    use egui::{vec2, Id};
+    let mut s = Session::new();
+    resize_main_window(&mut s, 1440., 1050.);
+    s.key(CTRL, Key::N);
+    s.event(Event::Text("До🙂После".into()));
+    for _ in 0..5 {
+        s.key(Modifiers::NONE, Key::ArrowLeft);
+    }
+    let photo = s.dir.path().join("Снимок.jpg");
+    image::RgbImage::new(360, 180).save(&photo).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(180, 270)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    s.app.receive_files(
+        &s.ctx,
+        vec![Incoming::File(photo), Incoming::Png(png.into_inner())],
+    );
+    s.event(Event::Text("Правка ".into()));
+    assert!(s.app.active_draft().body.starts_with("До🙂\n\n!["));
+    assert!(s.app.active_draft().body.ends_with("Правка После"));
+    let ids = s
+        .app
+        .active_draft()
+        .inline
+        .iter()
+        .map(|(_, key)| Id::new(("draft-image", key, 0usize)))
+        .collect::<Vec<_>>();
+    settle(&mut s);
+    let limit = Instant::now() + Duration::from_secs(8);
+    let rect = |s: &Session, id| s.ctx.read_response(id).unwrap().rect;
+    let out = loop {
+        let out = s.frame(Default::default());
+        let rendered = |size| {
+            out.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r) if r.brush.is_some() && r.rect.size() == size)
+            })
+        };
+        if rendered(vec2(360., 180.)) && rendered(vec2(180., 270.)) {
+            break out;
+        }
+        assert!(Instant::now() < limit, "{:?}", s.app.errors);
+        thread::sleep(Duration::from_millis(3));
+    };
+    assert!(rect(&s, ids[0]).bottom() < rect(&s, ids[1]).top());
+    for name in ["Снимок.jpg", "Снимок-2.png"] {
+        assert!(!out
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name)));
+    }
+    let before = s.app.active_draft().body.clone();
+    let grip = rect(&s, ids[0].with("resize")).center();
+    drag_to(&mut s, grip, grip - vec2(110., 55.), false);
+    let width = s.app.rows[0].files[0].width_pct.unwrap();
+    assert_eq!(
+        s.app.edit.as_ref().unwrap().original.files[0].width_pct,
+        Some(width)
+    );
+    let smaller = rect(&s, ids[0]);
+    assert!(smaller.width() < 360.);
+    assert!((smaller.width() / smaller.height() - 2.).abs() < 0.01);
+    click(&mut s, smaller.center(), Primary);
+    assert!(s.app.viewer.is_some());
+    s.key(Modifiers::NONE, Key::Escape);
+    assert!(s.app.editing());
+    assert_eq!(s.app.active_draft().body, before);
+    s.frame(Default::default());
+    s.app.begin_at(&s.ctx, before.chars().count());
+    s.event(Event::Text("!".into()));
+    assert!(s.app.active_draft().body.ends_with('!'));
+    settle(&mut s);
+    let id = s.app.rows[0].id;
+    let row = s.app.db.lock().unwrap().editor_entry(id).unwrap();
+    assert_eq!(row.body, format!("{before}!"), "{:?}", s.app.errors);
+    assert_eq!(row.files[0].width_pct, Some(width));
+    assert_eq!(row.files[1].width_pct, None);
+    s.app.leave_editor(&s.ctx);
+    s.app.begin_at(&s.ctx, 0);
+    s.frame(Default::default());
+    assert_eq!(rect(&s, ids[0]).size(), smaller.size());
+    let remove = rect(&s, ids[1].with("remove")).center();
+    click(&mut s, remove, Primary);
+    settle(&mut s);
+    assert_eq!(s.app.rows[0].files.len(), 1);
+    assert_eq!(s.app.rows[0].files[0].width_pct, Some(width));
+}

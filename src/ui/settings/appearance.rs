@@ -1,5 +1,6 @@
 //! Preview a short note with each palette's actual text, accent and tag colours.
 use super::*;
+use stash::location::{SidebarCounters, TaskCounter};
 
 #[derive(Default)]
 pub struct Browser {
@@ -15,6 +16,29 @@ fn key(name: &str) -> String {
 }
 
 pub(super) fn show(ui: &mut Ui, app: &mut App, c: Palette) {
+    ui.horizontal_wrapped(|ui| {
+        for (show_counts, label) in [(false, "Палитры"), (true, "Счётчики")] {
+            if tab_button(ui, label, app.settings.show_counters == show_counts).clicked() {
+                app.settings.show_counters = show_counts;
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.checkbox(&mut app.settings.compact_list, "Компактный список записей");
+        });
+    });
+    let reserved = if app.settings.error.is_some() {
+        328.
+    } else {
+        278.
+    };
+    let height = (ui.ctx().screen_rect().height() - reserved).clamp(108., 512.);
+    if app.settings.show_counters {
+        ScrollArea::vertical()
+            .id_salt("sidebar-counters")
+            .max_height(height + 38.)
+            .show(ui, |ui| counters(ui, &mut app.settings.counters, c));
+        return;
+    }
     let selected = app.settings.preview.unwrap_or(app.theme);
     let browser = &mut app.settings.themes;
     let mut reset = false;
@@ -65,12 +89,6 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, c: Palette) {
             });
     });
     let query = key(&browser.query);
-    let reserved = if app.settings.error.is_some() {
-        328.
-    } else {
-        278.
-    };
-    let height = (ui.ctx().screen_rect().height() - reserved).clamp(108., 512.);
     let system = ui.ctx().system_theme();
     let mut scroll = ScrollArea::vertical()
         .id_salt("palettes")
@@ -132,6 +150,51 @@ pub(super) fn show(ui: &mut Ui, app: &mut App, c: Palette) {
             });
         }
     });
+}
+
+fn counters(ui: &mut Ui, prefs: &mut SidebarCounters, c: Palette) {
+    ui.add_space(12.);
+    ui.label(bold("Счётчики в боковой панели", 17.));
+    ui.add_space(6.);
+    Frame::new()
+        .fill(c.pale)
+        .corner_radius(10)
+        .inner_margin(14)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(bold("Задачи", 15.));
+            ui.horizontal_wrapped(|ui| {
+                for (mode, label) in [
+                    (TaskCounter::Hidden, "Скрыть"),
+                    (TaskCounter::Overdue, "Только просроченные"),
+                    (TaskCounter::BySection, "По разделам"),
+                ] {
+                    if tab_button(ui, label, prefs.tasks == mode).clicked() {
+                        prefs.tasks = mode;
+                    }
+                }
+            });
+            let hint = match prefs.tasks {
+                TaskCounter::Hidden => "Числа рядом с задачами и их разделами скрыты.",
+                TaskCounter::Overdue => {
+                    "Число просроченных задач у #tasks. Срок без времени истекает в конце дня."
+                }
+                TaskCounter::BySection => {
+                    "У #tasks видно число активных задач, у каждого раздела — число задач в нём."
+                }
+            };
+            ui.label(small(hint).color(c.muted));
+        });
+    ui.add_space(8.);
+    ui.columns(2, |columns| {
+        columns[0].checkbox(&mut prefs.entries, "Все записи и фильтры");
+        columns[0].checkbox(&mut prefs.tags, "Теги");
+        columns[0].checkbox(&mut prefs.snippets, "Сниппеты и языки");
+        columns[1].checkbox(&mut prefs.files, "Файлы");
+        columns[1].checkbox(&mut prefs.archive, "Архив");
+        columns[1].checkbox(&mut prefs.trash, "Корзина");
+    });
+    ui.add_space(10.);
 }
 
 fn swatch(

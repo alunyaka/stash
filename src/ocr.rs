@@ -2,7 +2,6 @@
 use anyhow::{bail, ensure, Context, Result};
 use image::{GrayImage, ImageFormat, ImageReader, Limits};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::{
@@ -23,16 +22,11 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) enum Mode {
     Auto,
     Russian,
+    English,
 }
 
-pub(crate) const RUSSIAN_HELP: &str = "В параметрах языка Windows установите распознавание текста для русского языка (Language.OCR~~~ru-RU~0.0.1.0), затем нажмите «Распознать по-русски».";
-
-// Do not activate WinRT on the UI thread. A manual retry probes installed
-// recognizers again, so installing a language does not require a restart.
-static RUSSIAN_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
-pub(crate) fn russian_unavailable() -> bool {
-    RUSSIAN_UNAVAILABLE.load(Ordering::Relaxed)
-}
+const RUSSIAN_HELP: &str = "Установите распознавание текста для русского языка в языковых параметрах Windows и повторите попытку.";
+const ENGLISH_HELP: &str = "Установите распознавание текста для английского языка в языковых параметрах Windows и повторите попытку.";
 
 struct Apartment;
 
@@ -97,19 +91,15 @@ fn run(path: &Path, mode: Mode, apartment: &mut Option<Apartment>) -> Result<Str
     }
     let limit = OcrEngine::MaxImageDimension().context("Windows OCR недоступен")?;
     ensure!(limit > 0, "Windows OCR недоступен");
-    let ru = engine("ru-RU");
-    RUSSIAN_UNAVAILABLE.store(ru.is_none(), Ordering::Relaxed);
     if pixels.width().max(pixels.height()) > limit {
         pixels = image::DynamicImage::ImageLuma8(pixels)
             .thumbnail(limit, limit)
             .into_luma8();
-    } else if mode == Mode::Russian
-        && ru.is_some()
-        && pixels.width().max(pixels.height()) <= limit / 2
+    } else if pixels.width().max(pixels.height()) <= limit / 2
         && pixels.width() * pixels.height() <= 1024 * 1024
     {
-        // Give small screenshot text a second chance on explicit retries.
-        // Keep the normal background queue at its original pixel budget.
+        // Help Windows read small screenshot fonts on the first pass too.
+        // Both recognizers reuse the same bounded grayscale bitmap.
         pixels = image::imageops::resize(
             &pixels,
             pixels.width() * 2,
@@ -119,6 +109,10 @@ fn run(path: &Path, mode: Mode, apartment: &mut Option<Apartment>) -> Result<Str
     }
     let bitmap = bitmap(&pixels)?;
     let deadline = Instant::now() + TIMEOUT;
+    if mode == Mode::English {
+        return read(&engine("en-US").context(ENGLISH_HELP)?, &bitmap, deadline);
+    }
+    let ru = engine("ru-RU");
     if mode == Mode::Russian {
         let text = read(&ru.context(RUSSIAN_HELP)?, &bitmap, deadline)?;
         ensure!(

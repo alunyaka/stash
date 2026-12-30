@@ -202,18 +202,18 @@ pub(super) fn row(
         title_area.max.x -= 24.;
     }
     if item.pinned {
-        p.text(
-            title_area.left_center() + vec2(8.5, 0.),
-            Align2::CENTER_CENTER,
+        controls::glyph(
+            p,
+            title_area.left_center() + vec2(7., 0.),
             icon::PUSH_PIN,
-            FontId::proportional(18.),
+            15.,
             colors.accent,
         );
-        title_area.min.x += 24.;
+        title_area.min.x += 21.;
     }
     let mut toggle = None;
     if let Some(task) = task {
-        let center = title_area.left_center() + vec2(9.5, 0.);
+        let center = title_area.left_center() + vec2(7.5, 0.);
         if task_status(
             ui,
             task,
@@ -223,21 +223,16 @@ pub(super) fn row(
         ) {
             toggle = Some(task.clone());
         }
-        title_area.min.x += 28.;
+        title_area.min.x += 22.;
     } else if item.syntax.is_some() {
-        let ink = if colors.dark {
-            Color32::from_rgb(152, 189, 217)
-        } else {
-            Color32::from_rgb(74, 109, 147)
-        };
-        p.text(
-            title_area.left_center() + vec2(10., 0.),
-            Align2::CENTER_CENTER,
+        controls::glyph(
+            p,
+            title_area.left_center() + vec2(7.5, 0.),
             icon::CODE,
-            FontId::proportional(21.),
-            ink,
+            16.,
+            colors.muted,
         );
-        title_area.min.x += 29.;
+        title_area.min.x += 22.;
     }
     summary(p, item, task, title_area, text_area, colors);
     let y = rect.bottom()
@@ -272,11 +267,11 @@ pub(super) fn row(
             };
             p.rect_filled(star_area, 8, mix(colors.panel, colors.gold, strength));
         }
-        p.text(
+        controls::glyph(
+            p,
             star_area.center(),
-            Align2::CENTER_CENTER,
             if item.starred { "★" } else { icon::STAR },
-            FontId::proportional(17.5),
+            15.,
             if item.starred || star_hot {
                 colors.gold
             } else {
@@ -302,7 +297,11 @@ fn picture(ui: &Ui, rect: Rect, texture: Option<TextureHandle>, c: Palette) {
 }
 
 fn task_status(ui: &Ui, task: &Task, center: Pos2, c: Palette, enabled: bool) -> bool {
-    let mut color = tasks::priority_color(task.priority, &c);
+    let mut color = if task.done || task.priority >= 4 {
+        c.muted
+    } else {
+        tasks::priority_color(task.priority, &c)
+    };
     let mut clicked = false;
     if enabled {
         let hit = ui.interact(
@@ -320,7 +319,7 @@ fn task_status(ui: &Ui, task: &Task, center: Pos2, c: Palette, enabled: bool) ->
         });
         if hit.hovered() || hit.has_focus() {
             color = c.accent;
-            ui.painter().circle_filled(center, 12., c.tint);
+            ui.painter().circle_filled(center, 11., c.tint);
         }
         let hint = if task.done {
             "Вернуть в работу"
@@ -335,17 +334,11 @@ fn task_status(ui: &Ui, task: &Task, center: Pos2, c: Palette, enabled: bool) ->
             .clicked();
     }
     if task.done {
-        ui.painter().circle_filled(center, 9., color);
-        ui.painter().text(
-            center,
-            Align2::CENTER_CENTER,
-            icon::CHECK,
-            FontId::proportional(14.),
-            c.panel,
-        );
+        ui.painter().circle_filled(center, 7., color);
+        controls::glyph(ui.painter(), center, icon::CHECK, 11., c.panel);
     } else {
         ui.painter()
-            .circle_stroke(center, 8.7, Stroke::new(1.8_f32, color));
+            .circle_stroke(center, 6.6, Stroke::new(1.45_f32, color));
     }
     clicked
 }
@@ -419,12 +412,9 @@ fn metadata(p: &Painter, area: Rect, item: &Entry, task: Option<&Task>, c: Palet
         if !task.done && due.is_some_and(|d| d <= today) {
             color = c.accent;
         }
-        let mut when = format!("{}  {}", icon::CALENDAR_BLANK, task_date::label(due, today));
+        let mut when = task_date::label(due, today);
         if let Some(time) = task.time {
             when.push_str(&format!(", {}", time.format("%H:%M")));
-        }
-        if task.repeat.is_some() {
-            when.push_str(&format!("  {}", icon::REPEAT));
         }
         when
     } else if let Some(local) =
@@ -439,14 +429,37 @@ fn metadata(p: &Painter, area: Rect, item: &Entry, task: Option<&Task>, c: Palet
         String::new()
     };
     let font = FontId::proportional(if area.width() < 205. { 12. } else { 13.5 });
-    let mut job = text::LayoutJob::default();
-    job.wrap.max_width = area.width().max(1.);
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    job.append(&label, 0., TextFormat::simple(font.clone(), color));
-    label.clear();
+    let mut area = area;
+    let mark = |area: &mut Rect, name: &str, ink| {
+        if area.width() >= 16. {
+            controls::glyph(p, area.left_center() + vec2(7., 0.), name, 14., ink);
+        }
+        area.min.x += 18.;
+    };
+    if task.is_some() {
+        mark(&mut area, icon::CALENDAR_BLANK, color);
+    }
+    let date = p.layout_no_wrap(std::mem::take(&mut label), font.clone(), color);
+    if date.size().x > area.width() {
+        if area.width() > 0. {
+            line(p, area, date.text(), font, color);
+        }
+        return;
+    }
+    let top = label_top(p, area.center().y, font.clone());
+    let x = area.left();
+    area.min.x += date.size().x + 8.;
+    p.galley(pos2(x, top), date, color);
+    if task.is_some_and(|t| t.repeat.is_some()) {
+        mark(&mut area, icon::REPEAT, color);
+    }
+    area.min.x += 4.;
     if !item.files.is_empty() && (item.files.len() > 1 || !is_image(&item.files[0].name)) {
-        label.push_str(&format!("{} {}   ", icon::PAPERCLIP, item.files.len()));
+        mark(&mut area, icon::PAPERCLIP, c.muted);
+        label.push_str(&format!("{}   ", item.files.len()));
+    }
+    if area.width() <= 0. {
+        return;
     }
     let syntax = item.tags.iter().rfind(|tag| snippets::is_snippet(tag));
     let others = item
@@ -457,12 +470,6 @@ fn metadata(p: &Painter, area: Rect, item: &Entry, task: Option<&Task>, c: Palet
         label.push_str(&format!("#{tag}   "));
     }
     if !label.is_empty() {
-        job.append(label.trim_end(), 12., TextFormat::simple(font, c.muted));
+        line(p, area, label.trim_end(), font, c.muted);
     }
-    let galley = p.layout_job(job);
-    p.galley(
-        pos2(area.left(), area.center().y - galley.size().y / 2.),
-        galley,
-        c.muted,
-    );
 }

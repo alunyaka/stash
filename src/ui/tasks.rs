@@ -9,6 +9,8 @@ use stash::{recurrence::Repeat, store::links::Target};
 use std::{cell::RefCell, cmp::Reverse};
 use theme::mix;
 
+pub(super) mod properties;
+
 pub(super) fn priority_color(priority: u8, c: &Palette) -> Color32 {
     match (priority, c.dark) {
         (1, false) => Color32::from_rgb(210, 58, 60),
@@ -65,6 +67,46 @@ struct SidebarCounts {
     by_scope: [usize; 5],
 }
 
+// Rebuild at most once per local date and task snapshot. Only today's
+// timed tasks can cross their deadline before the next midnight.
+#[derive(Default)]
+struct Deadlines {
+    date: Option<NaiveDate>,
+    earlier: usize,
+    times: Vec<NaiveTime>,
+}
+
+impl Deadlines {
+    fn overdue(&mut self, items: &[Task], now: NaiveDateTime) -> (usize, Option<NaiveDateTime>) {
+        let today = now.date();
+        if self.date != Some(today) {
+            self.date = Some(today);
+            self.earlier = 0;
+            self.times.clear();
+            for task in items.iter().filter(|task| !task.done) {
+                let Some(due) = visible_due(task, today) else {
+                    continue;
+                };
+                if due < today {
+                    self.earlier += 1;
+                } else if due == today {
+                    self.times.extend(task.time);
+                }
+            }
+            self.times.sort_unstable();
+        }
+        // Match the global search's `overdue` filter. A task with no time
+        // stays current until the day ends, and repeats use the visible date.
+        let passed = self.times.partition_point(|time| *time < now.time());
+        let next = self
+            .times
+            .get(passed)
+            .map(|time| today.and_time(*time))
+            .or_else(|| today.succ_opt().map(|day| day.and_time(NaiveTime::MIN)));
+        (self.earlier + passed, next)
+    }
+}
+
 const ROW_HEIGHT: f32 = 81.;
 
 // Only the master task snapshot, a filter change, or midnight invalidates
@@ -86,6 +128,7 @@ pub struct TaskView {
     items: Vec<Task>,
     open: usize,
     sidebar: RefCell<SidebarCounts>,
+    deadlines: Deadlines,
     scope: Scope,
     query: String,
     pub(crate) tag: String,
@@ -104,6 +147,7 @@ impl TaskView {
         items.sort_unstable_by_key(|task| (Reverse(task.entry_id), task.marker));
         self.open = items.iter().filter(|task| !task.done).count();
         *self.sidebar.get_mut() = SidebarCounts::default();
+        self.deadlines.date = None;
         self.items = items;
         self.results = None;
     }
@@ -159,6 +203,19 @@ impl TaskView {
 
     pub(crate) fn open_count(&self) -> usize {
         self.open
+    }
+
+    pub(super) fn overdue_count(&mut self, ctx: &Context) -> usize {
+        if self.open == 0 {
+            return 0;
+        }
+        let now = Local::now().naive_local();
+        let (count, next) = self.deadlines.overdue(&self.items, now);
+        if let Some(next) = next {
+            let delay = (next - now).num_milliseconds() as u64 + 1;
+            ctx.request_repaint_after(std::time::Duration::from_millis(delay));
+        }
+        count
     }
 
     pub(super) fn scope(&self) -> Scope {
@@ -852,6 +909,7 @@ pub(super) fn board(app: &mut App, ctx: &Context) {
                 match heading(ui, &task, true) {
                     Some(Action::Toggle) => app.toggle_task(&task),
                     Some(Action::Edit) => edit_task(app, ctx, task.clone()),
+                    Some(Action::Update(draft)) => properties::save(app, ctx, &task, &draft),
                     None => {}
                 }
                 if ui
@@ -897,7 +955,6 @@ struct Form {
     // Preserve a chosen start date while switching individual weekdays.
     repeat_start: Option<NaiveDate>,
     month: NaiveDate,
-    calendar: bool,
     focus: bool,
     error: Option<String>,
 }
@@ -925,7 +982,6 @@ impl Form {
             original,
             draft,
             detected: None,
-            calendar: false,
             focus: true,
             error: None,
         }
@@ -986,22 +1042,9 @@ impl Form {
     fn set_day(&mut self, due: Option<NaiveDate>) {
         self.apply_detection();
         self.repeat_start = due;
-        self.draft.due = due;
-        match (due, self.draft.repeat) {
-            (None, _) => {
-                self.time.clear();
-                self.draft.repeat = None;
-            }
-            (Some(day), Some(rule @ Repeat::Weekly(_))) => {
-                self.draft.due = rule.on_or_after(day);
-            }
-            (Some(day), Some(Repeat::Monthly(_))) => {
-                self.draft.repeat = Some(Repeat::Monthly(day.day()))
-            }
-            (Some(day), Some(Repeat::Yearly(..))) => {
-                self.draft.repeat = Some(Repeat::Yearly(day.month(), day.day()))
-            }
-            _ => {}
+        properties::set_day(&mut self.draft, due);
+        if due.is_none() {
+            self.time.clear();
         }
         self.error = None;
     }
@@ -1009,17 +1052,8 @@ impl Form {
     fn set_repeat(&mut self, repeat: Option<Repeat>, now: NaiveDateTime) {
         let visible = self.visible_due(now.date());
         self.apply_detection();
-        self.draft.repeat = repeat;
-        if let Some(rule) = repeat {
-            let time = NaiveTime::parse_from_str(self.time.trim(), "%H:%M").ok();
-            self.draft.due = match self.repeat_start.filter(|day| *day > now.date()) {
-                Some(start) => rule.on_or_after(start),
-                None => rule.first(now, time),
-            };
-        } else {
-            // When stopping an old series, keep the visible occurrence.
-            self.draft.due = visible;
-        }
+        self.draft.time = NaiveTime::parse_from_str(self.time.trim(), "%H:%M").ok();
+        properties::set_repeat(&mut self.draft, self.repeat_start, visible, repeat, now);
         self.error = None;
     }
 
@@ -1127,16 +1161,23 @@ impl Form {
             }
         }
         ui.horizontal(|ui| {
-            let due = self.visible_due(today);
-            if button(
+            let mut due = self.visible_due(today);
+            let date = button(
                 ui,
                 format!("{}  {}", icon::CALENDAR_BLANK, task_date::label(due, today)),
-            )
-            .clicked()
-            {
-                self.calendar = true;
+            );
+            let id = date.id.with("task-calendar");
+            if date.clicked() {
                 self.month = due.unwrap_or(today);
+                ui.memory_mut(|m| m.toggle_popup(id));
             }
+            properties::attached(ui, id, &date, |ui| {
+                ui.set_width(290.);
+                if task_date::picker(ui, &mut due, &mut self.month, today) {
+                    self.set_day(due);
+                    ui.memory_mut(|m| m.close_popup());
+                }
+            });
             ui.add_space(5.);
             ui.label(RichText::new(icon::BELL).size(18.).color(c.muted))
                 .on_hover_text("Время напоминания");
@@ -1223,20 +1264,6 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
     Modal::new(Id::new("edit-task"))
         .frame(border(c).corner_radius(16).inner_margin(18))
         .show(ctx, |ui| {
-            if form.calendar {
-                ui.set_width(290.);
-                let today = Local::now().date_naive();
-                let mut due = form.visible_due(today);
-                if task_date::picker(ui, &mut due, &mut form.month, today) {
-                    form.set_day(due);
-                    form.calendar = false;
-                }
-                if compact_button(ui, format!("{}  Назад", icon::ARROW_LEFT)).clicked() || esc
-                {
-                    form.calendar = false;
-                }
-                return;
-            }
             ui.set_width(558.);
             if ctx.screen_rect().height() < 500. {
                 ui.spacing_mut().item_spacing.y = 4.;
@@ -1295,6 +1322,35 @@ pub(super) fn dialog(app: &mut App, ctx: &Context) {
 mod tests {
     use super::*;
     use stash::store::tasks::parse;
+
+    #[test]
+    fn sidebar_overdue_follows_visible_occurrences_clock_and_midnight() {
+        let mut view = TaskView::default();
+        view.replace(parse(
+            8,
+            concat!(
+                "- [ ] Старое @due(2025-12-31)\n",
+                "- [ ] Весь день @due(2026-01-01)\n",
+                "- [ ] Встреча @due(2026-01-01T10:00)\n",
+                "- [ ] Повтор @due(2025-12-01T11:00) @repeat(mo,tu,we,th,fr,sa,su)\n",
+                "- [ ] Завтра @due(2026-01-02)\n",
+                "- [ ] Без срока\n",
+                "- [x] Готово @due(2025-10-01)\n",
+            ),
+            &[],
+        ));
+        let today = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let at = |h, m| today.and_hms_opt(h, m, 0).unwrap();
+        let midnight = today.succ_opt().unwrap().and_time(NaiveTime::MIN);
+        let mut due = |now| view.deadlines.overdue(&view.items, now);
+        assert_eq!(due(at(10, 0)), (1, Some(at(10, 0))));
+        assert_eq!(due(at(10, 1)), (2, Some(at(11, 0))));
+        assert_eq!(due(at(12, 0)), (3, Some(midnight)));
+        assert_eq!(due(at(9, 0)), (1, Some(at(10, 0))));
+        assert_eq!(due(midnight).0, 3);
+        view.replace(parse(8, "- [ ] Новая задача", &[]));
+        assert_eq!(view.deadlines.overdue(&view.items, midnight).0, 0);
+    }
 
     #[test]
     fn sidebar_cache_tracks_date_tag_exact_mode_and_replacement() {

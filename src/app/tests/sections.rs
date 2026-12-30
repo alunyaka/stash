@@ -427,3 +427,73 @@ fn task_filter_reuses_results_and_reveals_a_distant_checkbox() {
     );
     assert!(s.app.errors.is_empty(), "{:?}", s.app.errors);
 }
+
+#[test]
+fn sidebar_counters_show_only_requested_totals_and_apply_on_confirmation() {
+    use stash::location::TaskCounter;
+    let mut s = Session::new();
+    resize_main_window(&mut s, 1240., 850.);
+    let badges = |s: &mut Session| {
+        let right_edge = widget_pos(s, ("resize-panel", 0_usize)).x;
+        s.frame(RawInput::default())
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.pos.x < right_edge => {
+                    text.galley.text().parse::<usize>().ok()
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(badges(&mut s).is_empty());
+    s.app
+        .db
+        .lock()
+        .unwrap()
+        .insert(&Draft {
+            body: "Список\n- [ ] Вчера @due(2001-02-03)\n- [ ] Без срока\n- [x] Готово".into(),
+            tags: vec!["работа".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    s.app.changed();
+    finish_sidebar_animation(&mut s);
+    assert_eq!(badges(&mut s), [1]);
+
+    let open = |s: &mut Session| {
+        s.key(CTRL, Key::Num0);
+        s.frame(RawInput::default());
+        click_label(s, "Счётчики");
+        for _ in 0..3 {
+            s.frame(RawInput::default());
+        }
+    };
+    open(&mut s);
+    click_label(&mut s, "Скрыть");
+    assert_eq!(s.app.settings.counters.tasks, TaskCounter::Hidden);
+    click_label(&mut s, "Отмена");
+    assert_eq!(badges(&mut s), [1]);
+
+    open(&mut s);
+    click_label(&mut s, "По разделам");
+    click_label(&mut s, "Теги");
+    click_label(&mut s, "Сниппеты и языки");
+    click_label(&mut s, "Применить");
+    assert_eq!(s.app.counters.tasks, TaskCounter::BySection);
+    assert_eq!(s.app.location.sidebar_counters(), s.app.counters);
+    assert_eq!(badges(&mut s), [2, 0, 1]);
+
+    open(&mut s);
+    click_label(&mut s, "По умолчанию");
+    click_label(&mut s, "Применить");
+    assert_eq!(badges(&mut s), [1]);
+    assert_eq!(
+        s.app.location.sidebar_counters(),
+        SidebarCounters::default()
+    );
+    s.app.counters.tasks = TaskCounter::Hidden;
+    s.app.counters.files = true;
+    s.app.counters.trash = true;
+    assert_eq!(badges(&mut s), [0, 0]);
+}

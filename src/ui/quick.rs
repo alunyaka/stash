@@ -440,7 +440,7 @@ impl Quick {
                                 ui,
                                 body_id,
                                 &mut current.draft,
-                                &[],
+                                None,
                                 &mut current.previews,
                                 tags,
                                 suggest::Body {

@@ -243,8 +243,12 @@ fn chip(ui: &mut Ui, tag: &str, c: Palette) -> Response {
         let hot = response.hovered() || response.has_focus();
         let fill = theme::mix(c.panel, color, if hot { 18 } else { 9 });
         ui.painter().rect_filled(rect, 15, fill);
-        ui.painter()
-            .galley(rect.center() - galley.size() * 0.5, galley, color);
+        let top = label_top(ui.painter(), rect.center().y, FontId::proportional(14.));
+        ui.painter().galley(
+            pos2(rect.center().x - galley.size().x * 0.5, top),
+            galley,
+            color,
+        );
     }
     response.on_hover_cursor(CursorIcon::PointingHand)
 }

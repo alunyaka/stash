@@ -1,9 +1,9 @@
 //! The controls override individual fields, never the editor's text or undo history.
 //! Preview and save share the same checkbox parser and recurrence rules.
 use super::*;
-use crate::ui::tasks::priority_color;
+use crate::ui::tasks::{priority_color, properties as menus};
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
-use stash::recurrence::{Repeat, DAY_NAMES};
+use stash::recurrence::Repeat;
 
 #[derive(Default)]
 pub(super) struct Properties {
@@ -177,31 +177,32 @@ impl Properties {
             changed |= popup(ui, &calendar, |ui| self.calendar(ui, &draft, today));
             ui.separator();
             let rule = property(ui, icon::REPEAT, &repeat, c.muted, ink);
-            changed |= popup(ui, &rule, |ui| self.repetition(ui, &draft, day));
+            changed |= popup(ui, &rule, |ui| {
+                if let Some(next) = menus::repetition(ui, draft.repeat, day) {
+                    if next.is_none() {
+                        self.day = Some(draft.due);
+                    }
+                    self.repeat = Some(next);
+                    return true;
+                }
+                false
+            });
             ui.separator();
             let flag = property(
                 ui,
                 icon::FLAG,
-                priority_name(draft.priority),
+                if draft.priority == 4 {
+                    "Приоритет"
+                } else {
+                    menus::priority_name(draft.priority)
+                },
                 priority_color(draft.priority, &c),
                 ink,
             );
             changed |= popup(ui, &flag, |ui| {
-                ui.set_width(232.);
-                for p in 1..=4 {
-                    let name = if p == 4 {
-                        "Без приоритета"
-                    } else {
-                        priority_name(p)
-                    };
-                    let label = RichText::new(format!("P{p}   {name}"))
-                        .color(priority_color(p, &c))
-                        .size(14.);
-                    if ui.selectable_label(draft.priority == p, label).clicked() {
-                        self.priority = Some(p);
-                        ui.memory_mut(|m| m.close_popup());
-                        return true;
-                    }
+                if let Some(next) = menus::priority(ui, draft.priority) {
+                    self.priority = Some(next);
+                    return true;
                 }
                 false
             });
@@ -281,65 +282,6 @@ impl Properties {
             });
         });
         changed
-    }
-
-    fn repetition(&mut self, ui: &mut Ui, draft: &tasks::TaskDraft, day: NaiveDate) -> bool {
-        ui.set_width(278.);
-        ui.spacing_mut().item_spacing.y = 3.;
-        let mut next = draft.repeat;
-        for choice in [
-            None,
-            Some(Repeat::Weekly(127)),
-            Some(Repeat::Weekly(31)),
-            Some(Repeat::Weekly(96)),
-            Some(Repeat::Monthly(day.day())),
-            Some(Repeat::Yearly(day.month(), day.day())),
-        ] {
-            let label = choice.map_or_else(|| "Без повтора".to_owned(), Repeat::label);
-            if ui.selectable_value(&mut next, choice, label).clicked() {
-                ui.memory_mut(|m| m.close_popup());
-            }
-        }
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
-            let mask = if let Some(Repeat::Weekly(days)) = next {
-                days
-            } else {
-                0
-            };
-            for (i, name) in DAY_NAMES.iter().enumerate() {
-                let bit = 1 << i;
-                if ui
-                    .add(
-                        Button::new(*name)
-                            .selected(mask & bit != 0)
-                            .min_size(vec2(36., 28.)),
-                    )
-                    .clicked()
-                {
-                    let days = mask ^ bit;
-                    next = (days != 0).then_some(Repeat::Weekly(days));
-                }
-            }
-        });
-        if next != draft.repeat {
-            if next.is_none() {
-                self.day = Some(draft.due);
-            }
-            self.repeat = Some(next);
-            return true;
-        }
-        false
-    }
-}
-
-fn priority_name(p: u8) -> &'static str {
-    match p {
-        1 => "Срочный приоритет",
-        2 => "Высокий приоритет",
-        3 => "Средний приоритет",
-        _ => "Приоритет",
     }
 }
 
