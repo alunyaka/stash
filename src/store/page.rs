@@ -106,6 +106,31 @@ impl Store {
         Ok(())
     }
 
+    /// Tag suggestions for an existing search. Count each subtree once per
+    /// matching entry without loading its body or enumerating attachments.
+    pub fn matching_tags(&self, query: &str) -> Result<Vec<(String, usize)>> {
+        let Ok((plain, sources)) = global_search::split_sources(query) else {
+            return Ok(Vec::new());
+        };
+        let (key, from) = source(&plain, Filter::All, !sources.is_empty());
+        let mut sql = format!("SELECT {key},c.tags FROM {from} WHERE c.tags<>''");
+        let mut args = Vec::new();
+        sources.append_sql(&mut sql, &mut args);
+        append_search(&mut sql, &mut args, &plain, Filter::All, true);
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params_from_iter(args))?;
+        let mut tree = tag_index::Branch::default();
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            for tag in row.get_ref(1)?.as_str()?.lines() {
+                tree.add(id, tag);
+            }
+        }
+        let mut tags = Vec::new();
+        tree.flatten(&mut tags);
+        Ok(tags)
+    }
+
     pub fn list_page(
         &self,
         query: &str,

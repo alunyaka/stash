@@ -71,7 +71,7 @@ struct RenderedPage {
 
 #[derive(Default)]
 pub(crate) struct Preview {
-    pub(super) path: PathBuf,
+    pub(in crate::ui) path: PathBuf,
     pub(super) index: usize,
     result: Arc<OnceLock<Result<TextPage, String>>>,
     layout: Option<RenderedPage>,
@@ -87,7 +87,7 @@ impl Preview {
         self.result.get()?.as_ref().ok().map(|p| p.text.as_str())
     }
 
-    pub(super) fn open(ctx: &Context, index: usize, file: &Attachment) -> Self {
+    pub(in crate::ui) fn open(ctx: &Context, index: usize, file: &Attachment) -> Self {
         let mut preview = Self {
             path: file.path.clone(),
             binary: is_binary_format(&crate::store::file_format(&file.name)),
@@ -113,12 +113,13 @@ impl Preview {
         self.result = Arc::default();
         let result = self.result.clone();
         let file = file.clone();
+        let viewport = ctx.viewport_id();
         let ctx = ctx.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("stash-preview".into())
             .spawn(move || {
                 let _ = result.set(read_text_page(&file, request).map_err(|err| err.to_string()));
-                ctx.request_repaint();
+                ctx.request_repaint_of(viewport);
             })
         {
             let _ = self.result.set(Err(err.to_string()));

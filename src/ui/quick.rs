@@ -503,7 +503,9 @@ impl Quick {
                         let valid = !current.draft.body.trim().is_empty()
                             || (!current.is_task(slot) && !current.draft.files.is_empty());
                         submit |= ui
-                            .add_enabled_ui(valid, |ui| save_button(ui, action, colors))
+                            .add_enabled_ui(valid, |ui| {
+                                popup_action(ui, action, "Ctrl+Enter", 169., colors)
+                            })
                             .inner
                             .clicked();
                         #[cfg(windows)]
@@ -553,32 +555,6 @@ impl Quick {
             COMPACT
         }
     }
-}
-
-fn save_button(ui: &mut Ui, action: &str, c: Palette) -> Response {
-    let (rect, button) = ui.allocate_exact_size(vec2(169., 38.), Sense::click());
-    let fill = if button.hovered() || button.has_focus() {
-        theme::mix(c.fill, c.ink, 12)
-    } else {
-        c.fill
-    };
-    ui.painter().rect_filled(rect, 9, fill);
-    ui.painter().text(
-        rect.left_center() + vec2(13., 0.),
-        Align2::LEFT_CENTER,
-        action,
-        bold_font(14.),
-        c.on_fill,
-    );
-    ui.painter().text(
-        rect.right_center() - vec2(13., 0.),
-        Align2::RIGHT_CENTER,
-        "Ctrl+Enter",
-        FontId::proportional(12.),
-        theme::mix(c.on_fill, fill, 10),
-    );
-    button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), action));
-    button.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 // The checkbox is implicit in the task popup. Reuse explicit checklist parsing

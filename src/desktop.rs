@@ -163,7 +163,7 @@ impl QuickWindow {
                     // Reserve the expanded search height once. Changing the
                     // result count then resizes downward without recentering.
                     let height = if self.search {
-                        scaled(410, window)
+                        scaled(crate::ui::FINDER_HEIGHT as i32, window)
                     } else {
                         rect.bottom - rect.top
                     };

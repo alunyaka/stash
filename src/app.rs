@@ -2581,15 +2581,26 @@ impl eframe::App for App {
             ctx.request_repaint();
         } else if self.finder.visible() {
             let blocked = self.editing() || self.edit_tags || self.modal_open();
+            let images = if self.finder.in_preview() {
+                &mut self.reader_images
+            } else {
+                &mut self.thumbnails
+            };
             let chosen = self.finder.show(
                 ctx,
                 &self.db.lock().unwrap(),
                 &self.catalog.tags,
-                &mut self.thumbnails,
+                images,
                 blocked,
             );
             match chosen {
                 Some(ui::FinderChoice::Entry(query, id)) => self.open_result(ctx, query, id),
+                Some(ui::FinderChoice::File(id, index)) => {
+                    self.open_target(crate::store::links::Target::File(id, index));
+                    #[cfg(windows)]
+                    self.show(ctx, self.page);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
                 Some(ui::FinderChoice::Search(query)) => {
                     self.open_search(query);
                     #[cfg(windows)]
@@ -2739,18 +2750,29 @@ fn remap_query(query: &str, plan: &TagMove, catalog: &Catalog) -> String {
 }
 
 pub(crate) fn copy_entry(ctx: &Context, entry: &Entry) -> Result<&'static str, &'static str> {
-    if !entry.body.is_empty() {
-        ctx.copy_text(entry.body.clone());
+    copy_content(ctx, &entry.body, &entry.files)
+}
+
+pub(crate) fn copy_content(
+    ctx: &Context,
+    body: &str,
+    files: &[crate::store::Attachment],
+) -> Result<&'static str, &'static str> {
+    if !body.is_empty() {
+        ctx.copy_text(body.to_owned());
         return Ok("Текст скопирован");
     }
     #[cfg(windows)]
     {
-        crate::file_export::copy_files(&entry.files)
+        crate::file_export::copy_files(files)
             .map(|()| "Файлы скопированы")
             .map_err(|_| "Не удалось скопировать файлы")
     }
     #[cfg(not(windows))]
-    Err("Копирование файлов доступно в Windows")
+    {
+        let _ = files;
+        Err("Копирование файлов доступно в Windows")
+    }
 }
 
 pub fn parse_tags(tags: &str) -> Vec<String> {

@@ -43,17 +43,6 @@ fn language(ui: &mut Ui, syntax: &str, tags: &mut String) -> bool {
     changed
 }
 
-fn line_count(text: &str) -> String {
-    let n = text.split('\n').count();
-    let noun = match (n % 100, n % 10) {
-        (11..=14, _) => "строк",
-        (_, 1) => "строка",
-        (_, 2..=4) => "строки",
-        _ => "строк",
-    };
-    format!("{n} {noun}")
-}
-
 pub(super) fn show(
     ui: &mut Ui,
     id: Id,
@@ -83,7 +72,9 @@ pub(super) fn show(
                     changed = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(small(line_count(&draft.body)).color(palette(ui.ctx()).muted));
+                    ui.label(
+                        small(note_syntax::line_count(&draft.body)).color(palette(ui.ctx()).muted),
+                    );
                 });
             });
             ui.separator();

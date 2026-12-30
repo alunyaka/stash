@@ -368,18 +368,50 @@ pub(super) fn tools(ui: &mut Ui, text: &str, syntax: &str, editable: bool) -> Op
     change
 }
 
+pub(super) fn line_count(text: &str) -> String {
+    let n = text.split('\n').count();
+    let noun = match (n % 100, n % 10) {
+        (11..=14, _) => "строк",
+        (_, 1) => "строка",
+        (_, 2..=4) => "строки",
+        _ => "строк",
+    };
+    format!("{n} {noun}")
+}
+
 pub(super) fn read(ui: &mut Ui, text: &str, syntax: &str) {
-    card(ui).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        let title = if syntax == "auto" {
-            markdown::syntax::label("", text)
-        } else {
-            label(syntax)
-        };
-        ui.label(bold(title, 13.).color(palette(ui.ctx()).muted));
-        ui.add_space(4.);
-        code(ui, text, syntax, false);
-    });
+    let end = text.floor_char_boundary(16 * 1024);
+    let count = if end < text.len() {
+        "Начало сниппета".to_owned()
+    } else {
+        line_count(text)
+    };
+    let text = &text[..end];
+    let c = palette(ui.ctx());
+    card(ui)
+        .inner_margin(Margin::symmetric(13, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(7., 4.);
+            let title = if syntax == "auto" {
+                markdown::syntax::label("", text)
+            } else {
+                label(syntax)
+            };
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(icon::CODE)
+                        .size(19.)
+                        .color(tasks::priority_color(3, &c)),
+                );
+                ui.label(bold(title, 14.));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(small(count).color(c.muted));
+                });
+            });
+            ui.separator();
+            code(ui, text, syntax, false);
+        });
 }
 
 pub(super) fn code(ui: &mut Ui, text: &str, syntax: &str, full: bool) {

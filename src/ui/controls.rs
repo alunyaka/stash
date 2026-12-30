@@ -200,6 +200,38 @@ pub(super) fn compact_danger(ui: &mut Ui, text: &str) -> Response {
     action(ui, text.to_owned(), Kind::CompactDanger)
 }
 
+pub(super) fn popup_action(
+    ui: &mut Ui,
+    action: &str,
+    shortcut: &str,
+    width: f32,
+    c: Palette,
+) -> Response {
+    let (rect, button) = ui.allocate_exact_size(vec2(width, 38.), Sense::click());
+    let fill = if button.hovered() || button.has_focus() {
+        theme::mix(c.fill, c.ink, 12)
+    } else {
+        c.fill
+    };
+    ui.painter().rect_filled(rect, 9, fill);
+    ui.painter().text(
+        rect.left_center() + vec2(13., 0.),
+        Align2::LEFT_CENTER,
+        action,
+        bold_font(14.),
+        c.on_fill,
+    );
+    ui.painter().text(
+        rect.right_center() - vec2(13., 0.),
+        Align2::RIGHT_CENTER,
+        shortcut,
+        FontId::proportional(12.),
+        theme::mix(c.on_fill, fill, 10),
+    );
+    button.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), action));
+    button.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 pub(super) fn primary(ui: &mut Ui, text: impl Into<String>) -> Response {
     action(ui, text.into(), Kind::Primary)
 }

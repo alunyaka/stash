@@ -4,7 +4,7 @@ pub(super) mod tools;
 
 use super::*;
 use crate::store::GalleryItem;
-use preview::Preview;
+pub(super) use preview::Preview;
 
 const PAGE: usize = 100;
 

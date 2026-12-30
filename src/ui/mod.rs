@@ -58,6 +58,8 @@ use eframe::egui::*;
 use egui_phosphor::regular as icon;
 pub use finder::Finder;
 pub(crate) use finder::FinderChoice;
+#[cfg(windows)]
+pub(crate) use finder::EXPANDED as FINDER_HEIGHT;
 pub(crate) use icon_picker::IconPicker;
 pub use quick::{quick_window, Quick};
 pub use settings::{settings_window, Settings};

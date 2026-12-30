@@ -1,5 +1,5 @@
 //! Explicit foreground paste, scoped to a single finder invocation.
-use crate::store::Entry;
+use crate::store::Attachment;
 use std::{
     mem::{size_of, zeroed},
     ptr::null_mut,
@@ -105,18 +105,19 @@ pub(crate) struct PasteRequest {
 
 impl PasteRequest {
     pub(crate) fn start(
-        entry: &Entry,
+        body: &str,
+        files: &[Attachment],
         popup: Option<&super::QuickWindow>,
         rendered: Option<String>,
     ) -> Result<Self, &'static str> {
         // egui's copy_text is deferred until the end of the frame. Write
         // synchronously here so Ctrl+V cannot use the old clipboard.
         let before = sequence();
-        if rendered.is_none() && entry.body.is_empty() {
-            crate::file_export::copy_files(&entry.files).map_err(|_| FAILED)?;
+        if rendered.is_none() && body.is_empty() {
+            crate::file_export::copy_files(files).map_err(|_| FAILED)?;
         } else {
             arboard::Clipboard::new()
-                .and_then(|mut c| c.set_text(rendered.unwrap_or_else(|| entry.body.clone())))
+                .and_then(|mut c| c.set_text(rendered.unwrap_or_else(|| body.to_owned())))
                 .map_err(|_| FAILED)?;
         }
         let sequence = sequence();
