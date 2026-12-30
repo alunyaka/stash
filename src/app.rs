@@ -1,6 +1,7 @@
 mod autosave;
 pub(crate) mod backups;
 pub(crate) mod imports;
+mod live;
 mod undo;
 use undo::Undo;
 mod navigation;
@@ -91,6 +92,7 @@ impl Edit {
 
 pub struct App {
     autosave: autosave::Autosave,
+    pub(crate) live: live::Live,
     undo: Option<Undo>,
     pub(crate) commands: Option<ui::commands::Menu>,
     pub(crate) transform: Option<ui::transforms::Dialog>,
@@ -219,6 +221,7 @@ impl App {
             compact_list: location.compact_list(),
             review: Default::default(),
             autosave: Default::default(),
+            live: Default::default(),
             undo: None,
             commands: None,
             transform: None,
@@ -804,8 +807,11 @@ impl App {
         self.previews.clear();
         self.edit_tags = false;
         self.raw_view = false;
+        if page != self.page && (page == Page::Compose || self.page == Page::Compose) {
+            self.live = Default::default();
+        }
         if page == Page::Compose {
-            self.draft_changed();
+            self.queue_checkpoint();
             self.end_selection();
         }
         self.page = page;
@@ -814,6 +820,10 @@ impl App {
         if page == Page::Detail || self.reviewing() {
             self.focus = false;
         }
+    }
+
+    pub(crate) fn lock_editor_navigation(&self) -> bool {
+        self.live.locked()
     }
 
     pub fn editing(&self) -> bool {
@@ -832,7 +842,20 @@ impl App {
         let Some(original) = self.rows.get(self.selected).cloned() else {
             return;
         };
+        let inline = if original.files.is_empty() {
+            Vec::new()
+        } else {
+            let bindings = self.db.lock().unwrap().article_images(original.id);
+            match bindings {
+                Ok(bindings) => bindings,
+                Err(e) => {
+                    self.error(e);
+                    return;
+                }
+            }
+        };
         let draft = Draft {
+            inline,
             body: original.body.clone(),
             snippet_title: original.snippet_title.clone(),
             starred: original.starred,
@@ -866,6 +889,15 @@ impl App {
     }
 
     fn finish_edit(&mut self, ctx: &Context) {
+        if self.live.saved() {
+            if let Some(e) = &self.edit {
+                self.follow_conversion(entry_section(&e.original.body, &e.original.tags));
+            }
+        }
+        if self.live.from_new {
+            self.disable_schedule = false;
+        }
+        self.live = Default::default();
         if let Some(edit) = &self.edit {
             self.forget_draft(edit.original.id);
         }
@@ -875,22 +907,26 @@ impl App {
         }
         self.errors
             .retain(|err| !err.starts_with("Изменения не сохранены."));
-        self.navigate(Page::Detail);
+        self.show_page(Page::Detail);
         self.changed();
     }
 
+    fn blocked_replacement(&self) -> bool {
+        self.edit.as_ref().is_some_and(|edit| {
+            edit.replaces_files() && self.draft.files.iter().chain(self.quick.files()).any(|input| {
+                matches!(input, Incoming::File(path) if edit.original.files.iter().any(|f| f.path == *path))
+            })
+        })
+    }
+
     fn save_edit(&mut self, ctx: &Context) {
+        if self.blocked_replacement() {
+            self.error("Изменения не сохранены. Вложение используется в другом черновике. Сначала сохраните черновик.");
+            return;
+        }
         let Some(edit) = &mut self.edit else {
             return;
         };
-        // Replacing an attachment set retires its old storage directory. Another
-        // draft may still refer directly to a copied file from this entry.
-        if edit.replaces_files() && self.draft.files.iter().chain(self.quick.files()).any(|input| {
-            matches!(input, Incoming::File(path) if edit.original.files.iter().any(|f| f.path == *path))
-        }) {
-            self.error("Изменения не сохранены. Другое вложение в черновике ссылается на эту запись. Сначала сохраните черновик.");
-            return;
-        }
         edit.draft.tags = parse_tags(&edit.tags);
         let prepared = if stash::snippets::language(&edit.draft.body, &edit.draft.tags).is_some() {
             edit.draft.body.clone()
@@ -898,7 +934,7 @@ impl App {
             ui::task_input::prepare(
                 &edit.draft.body,
                 Some(&edit.original.body),
-                false,
+                self.live.from_new && !self.disable_schedule,
                 chrono::Local::now().naive_local(),
             )
         };
@@ -966,7 +1002,7 @@ impl App {
             || self.tasks.editing()
             || self.has_draft()
             || self.quick.has_draft()
-            || self.edit.as_ref().is_some_and(Edit::dirty)
+            || (!self.live.saved() && self.edit.as_ref().is_some_and(Edit::dirty))
     }
 
     pub fn has_draft(&self) -> bool {
@@ -1418,6 +1454,7 @@ impl App {
     }
 
     fn reset_draft(&mut self, ctx: &Context) {
+        self.live = Default::default();
         self.forget_draft(0);
         for field in ["draft", "draft_tags", "draft_title"] {
             // A new draft must never undo into the previous one.
@@ -1434,6 +1471,11 @@ impl App {
 
     pub fn save(&mut self, ctx: &Context) {
         if self.moving() {
+            return;
+        }
+        self.live.stop();
+        if self.editing() && self.live.saved() {
+            self.finish_edit(ctx);
             return;
         }
         if self.editing() {
@@ -1463,6 +1505,16 @@ impl App {
         self.saved_note(ctx, section, file_only, result);
     }
 
+    fn keeps_snippet_filter(&self, tags: &[String]) -> bool {
+        self.snippet_scope().is_some_and(|scope| {
+            let scope = scope.to_lowercase();
+            tags.iter().any(|tag| {
+                tag.eq_ignore_ascii_case(&scope)
+                    || self.include_nested && tag.to_lowercase().starts_with(&format!("{scope}/"))
+            })
+        })
+    }
+
     fn saved_note(
         &mut self,
         ctx: &Context,
@@ -1472,14 +1524,7 @@ impl App {
     ) {
         match result {
             Ok(id) => {
-                let keep_scope = self.snippet_scope().is_some_and(|scope| {
-                    let scope = scope.to_lowercase();
-                    self.draft.tags.iter().any(|tag| {
-                        tag.eq_ignore_ascii_case(&scope)
-                            || self.include_nested
-                                && tag.to_lowercase().starts_with(&format!("{scope}/"))
-                    })
-                });
+                let keep_scope = self.keeps_snippet_filter(&self.draft.tags);
                 self.reset_draft(ctx);
                 if keep_scope {
                     // First use moves an empty language up the sidebar.
@@ -1560,6 +1605,7 @@ impl App {
     fn hide(&mut self, ctx: &Context) {
         self.hidden = true;
         self.autosave(ctx, Instant::now());
+        self.poll_live(ctx, Instant::now());
         // A settings preview may have been dismissed by the close button.
         self.theme.apply(ctx);
         let _ = ui::fonts::apply(ctx, &self.fonts);
@@ -1571,7 +1617,7 @@ impl App {
 
     pub fn back(&mut self, ctx: &Context) {
         if let Some(edit) = &self.edit {
-            if edit.dirty() {
+            if !self.live.saved() && edit.dirty() {
                 self.confirm = Some(Confirm::DiscardEdit);
             } else {
                 self.finish_edit(ctx);
@@ -1828,6 +1874,9 @@ impl App {
         if let Some(result) = crate::desktop::take_paste() {
             if self.modal_open() {
                 return;
+            }
+            if self.accepts_typing(ctx) {
+                self.append_at_end(ctx);
             }
             match result {
                 Ok(files) => self.receive_files(ctx, files),
@@ -2330,6 +2379,9 @@ impl eframe::App for App {
             self.template_form = None;
             self.file_browser.dialog = None;
             self.settings = ui::Settings::default();
+            if !self.tray && self.page == Page::Compose && self.live.pending() {
+                self.flush_live(ctx);
+            }
             if self.tray {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide(ctx);
@@ -2363,10 +2415,12 @@ impl eframe::App for App {
         // A tray wake-up or child viewport still needs workers, timers,
         // hotkeys and links, but never the hidden library's input/layout.
         if self.hidden {
+            self.poll_live(ctx, Instant::now());
             if self.quick.visible() || self.finder.visible() {
                 ui::links::install(ctx, self.links.clone());
             }
         } else {
+            self.before_editor_input(ctx);
             if !self.modal_open() {
                 #[cfg(windows)]
                 let own_drag = ui::recent_drag(ctx);
@@ -2394,6 +2448,7 @@ impl eframe::App for App {
                 return;
             }
             self.autosave(ctx, Instant::now());
+            self.poll_live(ctx, Instant::now());
             ui::settings_window(self, ctx);
             #[cfg(windows)]
             ui::finish_drag(self, ctx);
@@ -2454,7 +2509,10 @@ impl eframe::App for App {
         self.start_ocr(ctx);
         #[cfg(windows)]
         crate::desktop::editor_window(
-            if !self.hidden && self.page == Page::Compose && !self.modal_open() {
+            if !self.hidden
+                && (self.page == Page::Compose || self.accepts_typing(ctx))
+                && !self.modal_open()
+            {
                 self.hwnd
             } else {
                 0

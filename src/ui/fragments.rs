@@ -7,8 +7,8 @@ use crate::store::{
 };
 use anyhow::{ensure, Result};
 pub(crate) use reader::has_selection;
-pub(super) use reader::label;
 pub(crate) use reader::read_selection;
+pub(super) use reader::{clicked_offset, folded, label};
 use std::sync::Arc;
 
 struct Selection {

@@ -1,0 +1,514 @@
+//! Keep attachment identity separate from editable text. The marker contains
+//! no original path, and only a token from the current draft can display a file.
+use super::*;
+use crate::store::{Draft, Incoming};
+use eframe::egui::{
+    text::{CCursor, CCursorRange, LayoutJob},
+    text_edit::TextEditOutput,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
+
+pub(in crate::ui) fn name(input: &Incoming, originals: &[Attachment], index: usize) -> String {
+    match input {
+        Incoming::File(p) => originals
+            .iter()
+            .find(|file| &file.path == p)
+            .map(|file| file.name.clone())
+            .unwrap_or_else(|| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+        Incoming::Png(_) => format!("Снимок-{}.png", index + 1),
+    }
+}
+
+fn label(name: &str) -> String {
+    // A filename may contain Markdown delimiters, hashtags, task syntax or
+    // links. Escape these before putting a display name into the document.
+    let mut out = String::new();
+    for ch in name.chars() {
+        if r"\[]<>!*_`|~#&".contains(ch) {
+            out.push('\\');
+        }
+        out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    out
+}
+
+pub(crate) fn insert_inline(
+    ctx: &Context,
+    id: Id,
+    draft: &mut Draft,
+    files: Vec<Incoming>,
+) -> anyhow::Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    // A file-only capture belongs in Files, not in Notes. Keep its body
+    // genuinely empty so the library can still classify it that way.
+    if draft.body.trim().is_empty() {
+        draft.files.extend(files);
+        ctx.request_repaint();
+        return Ok(());
+    }
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    let text = &mut draft.body;
+    let at = state
+        .cursor
+        .char_range()
+        .map(|r| r.primary.index)
+        .unwrap_or_else(|| text.chars().count())
+        .min(text.chars().count());
+    let byte = text.byte_index_from_char_index(at);
+    // Keep the selected text, putting the new block at the active caret.
+    let mut block = String::new();
+    if byte != 0 && !text[..byte].ends_with('\n') {
+        block.push('\n');
+    }
+    if byte != 0 && !text[..byte].ends_with("\n\n") {
+        block.push('\n');
+    }
+    let mut bindings = Vec::with_capacity(files.len());
+    for (offset, file) in files.iter().enumerate() {
+        let index = draft.files.len() + offset;
+        let mut token = [0; 16];
+        getrandom::fill(&mut token)
+            .map_err(|_| anyhow::anyhow!("Не удалось создать ссылку на вложение"))?;
+        let token = format!("{:032x}", u128::from_le_bytes(token));
+        let name = name(file, &[], index);
+        if is_image(&name) {
+            block.push('!');
+        }
+        block.push_str(&format!("[{}](stash-file:{token})\n\n", label(&name)));
+        bindings.push((index, token));
+    }
+    // Reuse the line breaks that were already at the caret.
+    let next = at + block.chars().count();
+    let trailing = text[byte..]
+        .bytes()
+        .take(2)
+        .take_while(|&b| b == b'\n')
+        .count();
+    block.truncate(block.len() - trailing);
+    text.insert_str(byte, &block);
+    draft.files.extend(files);
+    // A paste inside a fenced example, e.g. a Python snippet in a note, must
+    // not inject raw Markdown into the code. Keep such files in the footer.
+    if !crate::store::inline_attachments(text).any(|(_, key)| key == bindings[0].1) {
+        text.replace_range(byte..byte + block.len(), "");
+        ctx.request_repaint();
+        return Ok(());
+    }
+    draft.inline.extend(bindings);
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::one(CCursor::new(next))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+    ctx.request_repaint();
+    Ok(())
+}
+
+struct Card {
+    bytes: Range<usize>,
+    chars: Range<usize>,
+    index: usize,
+}
+
+type Cards = Arc<[Card]>;
+
+#[derive(Default)]
+struct Parser;
+
+impl cache::ComputerMut<(&str, &[(usize, String)]), Cards> for Parser {
+    fn compute(&mut self, (body, bindings): (&str, &[(usize, String)])) -> Cards {
+        let positions: HashMap<_, _> = bindings
+            .iter()
+            .map(|(index, key)| (key.as_str(), *index))
+            .collect();
+        let mut byte = 0;
+        let mut chars = 0;
+        crate::store::inline_attachments(body)
+            .filter_map(|(bytes, key)| {
+                let index = *positions.get(key)?;
+                let start = chars + body[byte..bytes.start].chars().count();
+                byte = bytes.end;
+                chars = start + body[bytes.clone()].chars().count();
+                Some(Card {
+                    bytes,
+                    chars: start..chars,
+                    index,
+                })
+            })
+            .collect()
+    }
+}
+
+// Parse at most once for the footer, TextEdit layout and overlay in a frame.
+// Keep only offsets in the cache, never an extra copy of the files or note.
+fn cards(ctx: &Context, body: &str, bindings: &[(usize, String)]) -> Cards {
+    type Cache = cache::FrameCache<Cards, Parser>;
+    ctx.memory_mut(|m| m.caches.cache::<Cache>().get((body, bindings)))
+}
+
+pub(in crate::ui) struct Inline<'a> {
+    draft_files: &'a [Incoming],
+    original_files: &'a [Attachment],
+    bindings: &'a [(usize, String)],
+    previews: &'a mut thumbnails::Previews,
+    displayed: Cards,
+    remove: Option<usize>,
+}
+
+impl Inline<'_> {
+    // Reserve a row for each attachment without losing the text offsets egui
+    // uses to move the caret, undo and select the surrounding paragraphs.
+    pub(in crate::ui) fn layout(&mut self, ui: &Ui, job: &mut LayoutJob) {
+        self.displayed = cards(ui.ctx(), &job.text, self.bindings);
+        if self.displayed.is_empty() {
+            return;
+        }
+        let mut spans = self.displayed.iter().peekable();
+        for mut section in std::mem::take(&mut job.sections) {
+            while let Some(card) = spans.peek() {
+                let range = &card.bytes;
+                if section.byte_range.is_empty() || range.start >= section.byte_range.end {
+                    break;
+                }
+                if card.index >= self.draft_files.len() || range.end <= section.byte_range.start {
+                    spans.next();
+                    continue;
+                }
+                if section.byte_range.start < range.start {
+                    let mut before = section.clone();
+                    before.byte_range.end = range.start;
+                    job.sections.push(before);
+                    section.byte_range.start = range.start;
+                }
+                let mut row = section.clone();
+                row.byte_range.end = range.end.min(section.byte_range.end);
+                let image = job.text[range.clone()].starts_with("![");
+                row.format = TextFormat {
+                    font_id: FontId::proportional(1.),
+                    color: Color32::TRANSPARENT,
+                    line_height: Some(if image { 96. } else { 52. }),
+                    ..Default::default()
+                };
+                section.byte_range.start = row.byte_range.end;
+                job.sections.push(row);
+            }
+            if !section.byte_range.is_empty() {
+                job.sections.push(section);
+            }
+        }
+    }
+
+    pub(in crate::ui) fn paint(&mut self, ui: &mut Ui, out: &TextEditOutput) {
+        let colors = palette(ui.ctx());
+        let clip = out.text_clip_rect.intersect(ui.clip_rect());
+        let painter = ui.painter().with_clip_rect(clip);
+        let mut cards = self.displayed.iter().peekable();
+        let mut chars = 0;
+        for row in &out.galley.rows {
+            let Some(card) = cards.peek() else {
+                break;
+            };
+            chars += row.char_count_including_newline();
+            if card.chars.start >= chars {
+                continue;
+            }
+            let card = cards.next().unwrap();
+            let Some(file) = self.draft_files.get(card.index) else {
+                continue;
+            };
+            let mut rect = row.rect.translate(out.galley_pos.to_vec2());
+            rect.max.x = out.response.rect.right();
+            let rect = rect.shrink2(vec2(1., 3.));
+            if !clip.intersects(rect) {
+                continue;
+            }
+            let file_name = name(file, self.original_files, card.index);
+            let id = out
+                .response
+                .id
+                .with(("editor-attachment", card.bytes.start));
+            let close =
+                Rect::from_center_size(rect.right_center() - vec2(18., 0.), Vec2::splat(30.));
+            let remove = ui
+                .interact(close, id.with("remove"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Убрать вложение");
+            let select = ui
+                .interact(
+                    Rect::from_min_max(rect.min, pos2(close.left(), rect.bottom())),
+                    id,
+                    Sense::click(),
+                )
+                .on_hover_text(&file_name);
+            if remove.clicked() {
+                self.remove = Some(card.index);
+            } else if select.clicked()
+                || out.state.cursor.char_range().is_some_and(|r| {
+                    // Crossing a card with the arrow keys should take one step,
+                    // not a separate step for every character in a hidden URL.
+                    r.primary.index == r.secondary.index
+                        && r.primary.index > card.chars.start
+                        && r.primary.index < card.chars.end
+                })
+            {
+                let mut state = out.state.clone();
+                state.cursor.set_char_range(Some(CCursorRange::two(
+                    CCursor::new(card.chars.start),
+                    CCursor::new(card.chars.end),
+                )));
+                state.store(ui.ctx(), out.response.id);
+                out.response.request_focus();
+                ui.ctx().request_repaint();
+            }
+            let selected = out.state.cursor.char_range().is_some_and(|r| {
+                let [a, b] = r.sorted();
+                a.index < card.chars.end && b.index > card.chars.start
+            });
+            painter.rect_filled(
+                rect,
+                8,
+                if selected {
+                    colors.selected
+                } else {
+                    colors.pale
+                },
+            );
+            let thumbnail =
+                Rect::from_min_size(rect.min + Vec2::splat(6.), Vec2::splat(rect.height() - 12.));
+            if is_image(&file_name) {
+                list::thumbnail(
+                    ui,
+                    thumbnail,
+                    self.previews.texture(ui.ctx(), card.index, file),
+                    colors,
+                );
+            } else {
+                painter.text(
+                    thumbnail.center(),
+                    Align2::CENTER_CENTER,
+                    icon::FILE,
+                    FontId::proportional(22.),
+                    colors.accent,
+                );
+            }
+            let label = Rect::from_min_max(
+                pos2(thumbnail.right() + 10., rect.top()),
+                pos2(close.left() - 6., rect.bottom()),
+            );
+            if label.is_positive() {
+                list::line(
+                    &painter,
+                    label,
+                    &file_name,
+                    FontId::proportional(14.),
+                    colors.ink,
+                );
+            }
+            painter.text(
+                close.center(),
+                Align2::CENTER_CENTER,
+                icon::X,
+                FontId::proportional(17.),
+                if remove.hovered() {
+                    colors.red
+                } else {
+                    colors.muted
+                },
+            );
+        }
+    }
+}
+
+// Let TextEdit delete a whole marker in one undoable operation at its
+// boundary. Deleting a single bracket would expose the private token.
+fn select_for_delete(ctx: &Context, id: Id, draft: &Draft) {
+    let (back, del) = ctx.input(|input| {
+        (
+            input.key_pressed(Key::Backspace),
+            input.key_pressed(Key::Delete),
+        )
+    });
+    if !(back || del) || !ctx.memory(|m| m.has_focus(id)) {
+        return;
+    }
+    let Some(mut state) = TextEdit::load_state(ctx, id) else {
+        return;
+    };
+    let Some(cursor) = state
+        .cursor
+        .char_range()
+        .filter(|r| r.primary.index == r.secondary.index)
+    else {
+        return;
+    };
+    let index = cursor.primary.index;
+    let cards = cards(ctx, &draft.body, &draft.inline);
+    if let Some(card) = cards
+        .iter()
+        .find(|c| (back && index == c.chars.end) || (del && index == c.chars.start))
+    {
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(card.chars.start),
+            CCursor::new(card.chars.end),
+        )));
+        state.store(ctx, id);
+    }
+}
+
+pub(in crate::ui) fn editor(
+    ui: &mut Ui,
+    id: Id,
+    draft: &mut Draft,
+    original_files: &[Attachment],
+    previews: &mut thumbnails::Previews,
+    tags: &[(String, usize)],
+    options: suggest::Body<'_>,
+) -> Response {
+    if draft.inline.is_empty() {
+        return suggest::body(ui, id, &mut draft.body, tags, options);
+    }
+    select_for_delete(ui.ctx(), id, draft);
+    let mut inline = Inline {
+        draft_files: &draft.files,
+        original_files,
+        bindings: &draft.inline,
+        previews,
+        displayed: Arc::default(),
+        remove: None,
+    };
+    let mut response =
+        suggest::body_inline(ui, id, &mut draft.body, tags, options, Some(&mut inline));
+    if let Some(index) = inline.remove {
+        remove(ui.ctx(), id, draft, index, previews);
+        response.mark_changed();
+    }
+    response
+}
+
+// Deleting just the marker in the text makes the file visible in the footer
+// again. Only the explicit remove action detaches it from the note.
+fn placed(ctx: &Context, draft: &Draft) -> HashSet<usize> {
+    if draft.inline.is_empty() {
+        return HashSet::new();
+    }
+    cards(ctx, &draft.body, &draft.inline)
+        .iter()
+        .map(|c| c.index)
+        .collect()
+}
+
+pub(in crate::ui) fn has_footer(ctx: &Context, draft: &Draft) -> bool {
+    draft.files.len() > draft.inline.len() || draft.files.len() > placed(ctx, draft).len()
+}
+
+pub(in crate::ui) fn footer(
+    ui: &mut Ui,
+    id: Id,
+    draft: &mut Draft,
+    original_files: &[Attachment],
+    previews: &mut thumbnails::Previews,
+    files_height: f32,
+    snippet: bool,
+) -> bool {
+    let colors = palette(ui.ctx());
+    if draft.inline.is_empty() {
+        let count = draft.files.len();
+        super::super::editor::incoming(
+            ui,
+            &mut draft.files,
+            original_files,
+            previews,
+            files_height,
+            colors,
+        );
+        return draft.files.len() != count;
+    }
+    let used = if snippet {
+        HashSet::new()
+    } else {
+        placed(ui.ctx(), draft)
+    };
+    let indices: Vec<_> = (0..draft.files.len())
+        .filter(|i| !used.contains(i))
+        .collect();
+    if indices.is_empty() {
+        return false;
+    }
+    let Some(index) = super::super::editor::incoming_rows(
+        ui,
+        &draft.files,
+        original_files,
+        previews,
+        files_height,
+        colors,
+        Some(&indices),
+    ) else {
+        return false;
+    };
+    remove(ui.ctx(), id, draft, index, previews);
+    true
+}
+
+fn remove(
+    ctx: &Context,
+    id: Id,
+    draft: &mut Draft,
+    index: usize,
+    previews: &mut thumbnails::Previews,
+) {
+    if draft.inline.iter().any(|(i, _)| *i == index) {
+        let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+        let mut cursor = state.cursor.char_range();
+        for card in cards(ctx, &draft.body, &draft.inline)
+            .iter()
+            .rev()
+            .filter(|c| c.index == index)
+        {
+            let mut span = card.bytes.clone();
+            let newline = draft.body[span.end..]
+                .bytes()
+                .take(2)
+                .take_while(|&b| b == b'\n')
+                .count();
+            span.end += newline;
+            draft.body.replace_range(span, "");
+            if let Some(range) = &mut cursor {
+                for c in [&mut range.primary, &mut range.secondary] {
+                    let removed = c
+                        .index
+                        .saturating_sub(card.chars.start)
+                        .min(card.chars.len() + newline);
+                    c.index -= removed;
+                }
+            }
+        }
+        state.cursor.set_char_range(cursor);
+        state.store(ctx, id);
+    }
+    draft.inline.retain_mut(|(i, _)| {
+        if *i == index {
+            return false;
+        }
+        if *i > index {
+            *i -= 1;
+        }
+        true
+    });
+    draft.files.remove(index);
+    previews.remove(index);
+    ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests;

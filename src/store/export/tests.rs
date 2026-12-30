@@ -273,3 +273,37 @@ fn article_export_preserves_inline_location_escaped_alt_text_and_code() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn inline_attachment_export_resolves_both_file_and_image_links_once() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let out = tempfile::tempdir()?;
+    let mut store = Store::open(home.path())?;
+    let log = home.path().join("session.log");
+    fs::write(&log, b"content")?;
+    let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let id = store.insert(&Draft {
+        body: format!(
+            "Начало\n\n[session.log](stash-file:{a})\n\nТекст\n\n![Фото](stash-file:{b})\n\nКонец"
+        ),
+        files: vec![Incoming::File(log), Incoming::Png(vec![0])],
+        inline: vec![(0, a.into()), (1, b.into())],
+        ..Default::default()
+    })?;
+    let entry = store.editor_entry(id)?;
+    store.rename_file(id, 0, &entry.files[0].path, "new.log")?;
+    store.rename_file(id, 1, &entry.files[1].path, "photo.png")?;
+    let dir = run(
+        home.path(),
+        out.path(),
+        &store.links()?,
+        false,
+        &Progress::default(),
+    )?;
+    let text = page(&dir, "notes", id)?;
+    assert!(text.contains(&format!("Начало\n\n[session.log](../attachments/{id}-1%20new.log)\n\nТекст\n\n![Фото](../attachments/{id}-2%20photo.png)\n\nКонец")),"{text}");
+    assert!(!text.contains("stash-file:"));
+    assert!(!text.contains("## Вложения"));
+    Ok(())
+}

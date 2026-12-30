@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::{is_image, Entry, Filter};
+use crate::store::{is_image, Entry, Filter, ShelfAction};
 use chrono::{DateTime, Local};
 use stash::snippets;
 use theme::mix;
@@ -67,7 +67,7 @@ fn sidebar_header(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
         && row.width() > 120.
         && button(
             ui,
-            row.right_center() - vec2(82., 0.),
+            row.right_center() - vec2(48., 0.),
             icon::COMMAND,
             "Команды · Ctrl+K",
         )
@@ -81,21 +81,6 @@ fn sidebar_header(app: &mut App, ui: &mut Ui, narrow: bool, can_expand: bool) {
     };
     if button(ui, settings, icon::SLIDERS_HORIZONTAL, "Настройки") {
         app.open_settings();
-    }
-    let search = if narrow {
-        ui.allocate_space(vec2(ui.available_width(), size.y))
-            .1
-            .center()
-    } else {
-        row.right_center() - vec2(48., 0.)
-    };
-    if button(
-        ui,
-        search,
-        icon::MAGNIFYING_GLASS,
-        "Поиск по всей библиотеке · Ctrl+Shift+F",
-    ) {
-        app.open_search(String::new());
     }
 }
 
@@ -523,6 +508,8 @@ fn search(app: &mut App, ui: &mut Ui, colors: Palette) {
         app.filter_changed();
     }
 
+    response.on_hover_text("Ctrl+Shift+F открывает поиск по всей библиотеке");
+
     let hint = if app.has_draft() {
         "Продолжить черновик"
     } else {
@@ -837,7 +824,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         .show_separator_line(false)
         .frame(Frame::new().fill(colors.rail))
         .show(ctx, |ui| {
-            if app.editing() {
+            if app.lock_editor_navigation() {
                 ui.disable();
             }
             Frame::new()
@@ -887,7 +874,7 @@ pub fn show(app: &mut App, ctx: &Context) {
         .show_separator_line(false)
         .frame(Frame::new().fill(colors.list))
         .show(ctx, |ui| {
-            if app.editing() {
+            if app.lock_editor_navigation() {
                 ui.disable();
             }
             Frame::new()
@@ -933,6 +920,7 @@ pub fn show(app: &mut App, ctx: &Context) {
             let mut star_index = None;
             let mut tab = None;
             let mut pin_index = None;
+            let mut shelf = None;
             let mut drop_pin = None;
             let mut menu_shown = false;
             let pinnable = !app.edit_tags
@@ -1023,7 +1011,8 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 }
                             }
                         }
-                        if pinnable
+                        if !app.edit_tags
+                            && ui.is_enabled()
                             && ui.is_rect_visible(response.rect)
                             && (response.secondary_clicked()
                                 || app
@@ -1036,41 +1025,27 @@ pub fn show(app: &mut App, ctx: &Context) {
                                 &mut app.note_menu,
                             );
                             app.note_menu.show(&response, |ui| {
-                                let glyph = if item.pinned {
-                                    icon::PUSH_PIN_SLASH
-                                } else {
-                                    icon::PUSH_PIN
-                                };
-                                let text =
-                                    format!("{glyph}   {}", pin_label(item.pinned, &app.query));
-                                if ui
-                                    .add(Button::new(text).min_size(vec2(190., 32.)))
-                                    .clicked()
-                                {
-                                    pin_index = Some(i);
-                                    ui.close_menu();
-                                }
-                                use stash::store::links::Target;
-                                let target = if item.syntax.is_some() {
-                                    Target::Snippet(item.id)
-                                } else {
-                                    Target::Note(item.id)
-                                };
-                                if let Some(link) = app.links.get(target) {
-                                    if ui
-                                        .button(format!("{}   Открыть во вкладке", icon::TABS))
-                                        .clicked()
-                                    {
-                                        tab = Some(item.id);
-                                        ui.close_menu();
+                                // The open entry can be different from the clicked row. Act on
+                                // a batch only when the clicked entry belongs to that batch.
+                                let batch = app
+                                    .selection
+                                    .as_ref()
+                                    .filter(|ids| ids.len() > 1 && ids.contains(&item.id));
+                                match note_actions(
+                                    ui,
+                                    item,
+                                    app.filter,
+                                    pinnable.then_some(app.query.as_str()),
+                                    batch.map(|ids| ids.len()),
+                                    &app.links,
+                                ) {
+                                    Some(NoteAction::Star) => star_index = Some(i),
+                                    Some(NoteAction::Pin) => pin_index = Some(i),
+                                    Some(NoteAction::Tab) => tab = Some(item.id),
+                                    Some(NoteAction::Shelf(op)) => {
+                                        shelf = Some((batch.is_some(), item.id, op))
                                     }
-                                    if ui
-                                        .button(format!("{}   Скопировать ссылку", icon::LINK))
-                                        .clicked()
-                                    {
-                                        ctx.copy_text(format!("[[{}]]", link.label));
-                                        ui.close_menu();
-                                    }
+                                    None => {}
                                 }
                             });
                             menu_shown |= app.note_menu.is_some();
@@ -1107,7 +1082,10 @@ pub fn show(app: &mut App, ctx: &Context) {
             if !menu_shown {
                 app.note_menu.take();
             }
-            if let Some(id) = tab {
+            if let Some((batch, id, action)) = shelf {
+                let ids = if batch { app.target_ids() } else { vec![id] };
+                app.shelf_targets(ids, action);
+            } else if let Some(id) = tab {
                 app.open_tab(id);
             } else if let Some((id, target, after)) = drop_pin {
                 app.reorder_note_pin(id, target, after);
@@ -1165,6 +1143,98 @@ pub(super) fn thumbnail(ui: &Ui, area: Rect, image: Option<TextureHandle>, color
             colors.muted,
         );
     }
+}
+
+enum NoteAction {
+    Star,
+    Pin,
+    Tab,
+    Shelf(ShelfAction),
+}
+
+fn note_actions(
+    ui: &mut Ui,
+    item: &Entry,
+    filter: Filter,
+    pin_query: Option<&str>,
+    batch: Option<usize>,
+    links: &stash::store::links::Links,
+) -> Option<NoteAction> {
+    use stash::store::links::Target;
+    let colors = palette(ui.ctx());
+    ui.set_min_width(204.);
+    ui.spacing_mut().button_padding = vec2(10., 6.);
+    ui.spacing_mut().item_spacing.y = 2.;
+    if let Some(count) = batch {
+        ui.label(small(format!("Выбрано {count}")).color(colors.muted));
+    } else if filter != Filter::Trash {
+        let star = if item.starred {
+            "Убрать из важных"
+        } else {
+            "Добавить в важные"
+        };
+        if menu_button(ui, icon::STAR, star, colors.ink) {
+            return Some(NoteAction::Star);
+        }
+        if let Some(query) = pin_query {
+            let glyph = if item.pinned {
+                icon::PUSH_PIN_SLASH
+            } else {
+                icon::PUSH_PIN
+            };
+            if menu_button(ui, glyph, &pin_label(item.pinned, query), colors.ink) {
+                return Some(NoteAction::Pin);
+            }
+        }
+        let target = if item.syntax.is_some() {
+            Target::Snippet(item.id)
+        } else {
+            Target::Note(item.id)
+        };
+        if let Some(link) = links.get(target) {
+            if menu_button(ui, icon::TABS, "Открыть во вкладке", colors.ink) {
+                return Some(NoteAction::Tab);
+            }
+            if menu_button(ui, icon::LINK, "Скопировать ссылку", colors.ink) {
+                ui.ctx().copy_text(format!("[[{}]]", link.label));
+                return None;
+            }
+        }
+        ui.separator();
+    }
+    let (glyph, label, action) = match filter {
+        Filter::Trash => (
+            icon::ARROW_BEND_UP_LEFT,
+            "Восстановить",
+            ShelfAction::Restore,
+        ),
+        Filter::Archive => (
+            icon::ARROW_BEND_UP_LEFT,
+            "Вернуть из архива",
+            ShelfAction::Unarchive,
+        ),
+        _ => (icon::ARCHIVE, "В архив", ShelfAction::Archive),
+    };
+    if menu_button(ui, glyph, label, colors.ink) {
+        return Some(NoteAction::Shelf(action));
+    }
+    let (label, delete) = if filter == Filter::Trash {
+        ("Удалить навсегда", ShelfAction::Purge)
+    } else {
+        ("В корзину", ShelfAction::Trash)
+    };
+    menu_button(ui, icon::TRASH, label, colors.red).then_some(NoteAction::Shelf(delete))
+}
+
+fn menu_button(ui: &mut Ui, glyph: &str, label: &str, color: Color32) -> bool {
+    let text = RichText::new(format!("{glyph}   {label}")).color(color);
+    let clicked = ui
+        .add(Button::new(text).min_size(vec2(204., 32.)))
+        .clicked();
+    if clicked {
+        ui.close_menu();
+    }
+    clicked
 }
 
 pub(super) fn pin_label(pinned: bool, query: &str) -> String {

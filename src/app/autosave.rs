@@ -54,9 +54,14 @@ impl App {
     // Keep the first deadline during continuous typing. A quiet editor
     // has no timer and never needs to hash the same body every second.
     pub(crate) fn draft_changed(&mut self) {
+        self.live.edited();
+        self.queue_checkpoint();
+    }
+
+    pub(super) fn queue_checkpoint(&mut self) {
         self.autosave
             .pending
-            .get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(400));
     }
 
     pub(super) fn autosave(&mut self, ctx: &Context, now: Instant) {

@@ -4,6 +4,12 @@
 use super::*;
 use eframe::egui::text::CCursorRange;
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Code {
+    Block,
+    Inline,
+}
+
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
 struct Style {
     heading: Option<HeadingLevel>,
@@ -12,7 +18,8 @@ struct Style {
     strike: usize,
     link: bool,
     marked: bool,
-    code: bool,
+    tag: bool,
+    code: Option<Code>,
     delimiter: bool,
 }
 
@@ -46,18 +53,25 @@ impl Source {
 impl cache::ComputerMut<&str, Arc<[(Range<usize>, Style)]>> for Source {
     fn compute(&mut self, text: &str) -> Arc<[(Range<usize>, Style)]> {
         let mut style = Style::default();
+        // Share the same exclusions (code, links, colors, etc.) as stored tags.
+        let mut tags = text
+            .contains('#')
+            .then(|| stash::tags::occurrences(text))
+            .into_iter()
+            .flatten()
+            .peekable();
         for (event, range) in parse(text).into_offset_iter() {
             let raw = &text[range.clone()];
             match event {
                 Event::Start(Tag::CodeBlock(_)) => {
-                    style.code = true;
+                    style.code = Some(Code::Block);
                     self.push(range, style);
                 }
-                Event::End(TagEnd::CodeBlock) => style.code = false,
+                Event::End(TagEnd::CodeBlock) => style.code = None,
                 Event::Code(_) => {
                     let width = raw.bytes().take_while(|&b| b == b'`').count();
                     let code = Style {
-                        code: true,
+                        code: Some(Code::Inline),
                         ..style
                     };
                     if width > 0
@@ -109,13 +123,25 @@ impl cache::ComputerMut<&str, Arc<[(Range<usize>, Style)]>> for Source {
                 }
                 Event::Start(Tag::Link { .. }) => style.link = true,
                 Event::End(TagEnd::Link) => style.link = false,
-                Event::Text(s) if !style.code => {
-                    if !style.link && s.contains("==") && raw == &*s {
-                        mark::split(text, range, |r, marked| {
+                Event::Text(s) if style.code.is_none() => {
+                    if !style.link && (s.contains('#') || s.contains("==")) && raw == &*s {
+                        mark::split(text, range, |run, marked| {
+                            let style = Style { marked, ..style };
                             if marked {
-                                self.wrapped(r.start - 2..r.end + 2, 2, Style { marked, ..style });
-                            } else {
-                                self.push(r, style);
+                                self.delimiter(run.start - 2..run.start, style);
+                            }
+                            let mut start = run.start;
+                            while let Some(tag) = tags.next_if(|t| t.end <= run.end) {
+                                if tag.start <= start {
+                                    continue;
+                                }
+                                self.push(start..tag.start - 1, style);
+                                self.push(tag.start - 1..tag.end, Style { tag: true, ..style });
+                                start = tag.end;
+                            }
+                            self.push(start..run.end, style);
+                            if marked {
+                                self.delimiter(run.end..run.end + 2, style);
                             }
                         });
                     } else {
@@ -154,8 +180,10 @@ struct Faces {
 impl Faces {
     fn format(&self, format: &mut TextFormat, style: Style, active: bool) {
         let colors = &self.colors;
-        if style.code {
+        if style.code.is_some() {
             format.font_id = self.code.clone();
+            // A smaller monospaced face would otherwise sit at the row bottom.
+            format.valign = Align::Center;
         } else if style.strong > 0 || style.heading.is_some() {
             format.font_id = self.bold.clone();
             format.font_id.size *= match style.heading {
@@ -180,10 +208,14 @@ impl Faces {
             format.strikethrough = Stroke::new(1_f32, colors.muted);
         }
         if format.underline == Stroke::NONE {
-            if style.link {
+            if style.link || style.tag {
                 format.color = colors.accent;
             }
-            if style.marked {
+            if style.tag {
+                format.background = colors.pale;
+            } else if style.code == Some(Code::Inline) {
+                format.background = colors.tint;
+            } else if style.marked {
                 format.background = mark::fill(colors);
             }
         }
@@ -283,6 +315,51 @@ mod tests {
             let galley = ctx.fonts(|f| f.layout_job(job));
             assert_eq!(galley.text(), source);
             assert_eq!(galley.end().ccursor.index, source.chars().count());
+        });
+    }
+
+    #[test]
+    fn inline_code_and_real_tags_use_reader_colors_without_rewriting_the_buffer() {
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let source =
+            "текст `код #комментарий` #дела/срочно, **#stash** #fff [#ссылка](https://example.org)
+~~~
+#блок
+~~~";
+        let _ = ctx.run(Default::default(), |ctx| {
+            let colors = palette(ctx);
+            let mut job = LayoutJob::simple(
+                source.to_owned(),
+                FontId::proportional(16.),
+                colors.ink,
+                900.,
+            );
+            style_source(ctx, &mut job, Some(CCursorRange::one(CCursor::new(8))));
+            let format = |s: &str| {
+                &job.sections
+                    .iter()
+                    .find(|r| r.byte_range.contains(&source.find(s).unwrap()))
+                    .unwrap()
+                    .format
+            };
+            assert_eq!(format("код").font_id, fonts::code(ctx, 14.));
+            assert_eq!(format("код").background, colors.tint);
+            assert_eq!(format("код").valign, Align::Center);
+            assert_eq!(format("#комментарий").background, colors.tint);
+            for tag in ["#дела", "срочно", "#stash"] {
+                assert_eq!(format(tag).color, colors.accent);
+                assert_eq!(format(tag).background, colors.pale);
+            }
+            assert_eq!(format("#stash").font_id, fonts::note(ctx, 16., true));
+            for other in [",", "#fff", "#ссылка", "#блок"] {
+                assert_eq!(format(other).background, Color32::TRANSPARENT);
+            }
+            let galley = ctx.fonts(|f| f.layout_job(job));
+            assert_eq!(galley.text(), source);
+            assert_eq!(galley.end().ccursor.index, source.chars().count());
+            let glyphs = &galley.rows[0].glyphs;
+            assert!(glyphs[7].pos.y <= glyphs[0].pos.y + 1.);
         });
     }
 

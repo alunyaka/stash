@@ -190,6 +190,7 @@ pub(super) fn editor(
     let draw = |ui: &mut Ui, body: &mut String| {
         let colors = palette(ui.ctx());
         let editor = TextEdit::multiline(body)
+            .lock_focus(true)
             .id(id)
             .frame(false)
             .desired_width(f32::INFINITY)

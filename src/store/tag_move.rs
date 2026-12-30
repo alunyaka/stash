@@ -413,6 +413,7 @@ mod tests {
         let log = tmp.path().join("server.log");
         fs::write(&log, "timeout")?;
         let id = db.insert(&Draft {
+            inline: Vec::new(),
             snippet_title: String::new(),
             body: "#РАБОТА/Код, #работа! #Работа/Код\n`#Работа` #Работать #Иное/Работа".into(),
             files: vec![Incoming::File(log)],
@@ -574,6 +575,7 @@ mod tests {
         let log = tmp.path().join("system.log");
         fs::write(&log, "oranges")?;
         db.insert(&Draft {
+            inline: Vec::new(),
             snippet_title: String::new(),
             body: "#тема".into(),
             tags: vec!["тема".into()],
@@ -635,6 +637,7 @@ mod tests {
         fs::write(&log, "slowdown")?;
         let protected = "`#Быт` [#Быт](#Дом) https://site.ru/#Быт";
         let id = db.insert(&Draft {
+            inline: Vec::new(),
             snippet_title: String::new(),
             body: format!(
                 "#Быт #дом #БЫТ/архив #ДОМ/Архив #дом/ПЛАНЫ #быт/Планы #быт/Сад #Бытовой #Мир #Мир\n{protected}"

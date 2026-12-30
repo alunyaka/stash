@@ -1,4 +1,6 @@
 mod article;
+mod live_notes;
+mod note_context;
 mod sources;
 mod triage;
 use super::*;
@@ -257,6 +259,9 @@ fn pending_exit_blocks_shortcuts_and_escape_preserves_draft() {
     let mut s = Session::new();
     s.key(CTRL, Key::N);
     s.event(Event::Text("Не потерять".into()));
+    // An unfinished file import still needs a quit confirmation.
+    s.app
+        .attach(vec![Incoming::File(s.dir.path().join("missing.log"))]);
     let mut close = RawInput::default();
     close
         .viewports
@@ -3291,20 +3296,23 @@ fn idle_editor_disarms_autosave_and_hiding_flushes_new_input() {
     assert!(s.app.autosave_pending());
     s.app.hide(&s.ctx);
     assert!(!s.app.autosave_pending());
-    let saved = s
+    let id = s.app.edit.as_ref().unwrap().original.id;
+    assert!(s
         .app
         .db
         .lock()
         .unwrap()
         .checkpoint_text(0)
         .unwrap()
-        .unwrap()
-        .0;
-    assert_eq!(saved.body, "Один два");
+        .is_none());
+    assert_eq!(
+        s.app.db.lock().unwrap().editor_entry(id).unwrap().body,
+        "Один два"
+    );
     s.key(CTRL, Key::Enter);
-    assert_eq!(s.app.catalog.count, 0);
+    assert_eq!(s.app.catalog.count, 1);
     assert!(s.frame(RawInput::default()).shapes.is_empty());
-    assert_eq!(s.app.draft.body, "Один два");
+    assert_eq!(s.app.active_draft().body, "Один два");
 }
 
 #[test]

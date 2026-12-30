@@ -1,3 +1,7 @@
+mod inline;
+pub(crate) use inline::insert_inline;
+pub(super) use inline::{editor, footer, has_footer, name, Inline};
+
 use super::*;
 use crate::store::{is_image, Attachment};
 use std::path::Path;

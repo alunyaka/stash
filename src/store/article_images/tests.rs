@@ -227,3 +227,72 @@ fn old_libraries_upgrade_and_keep_images_on_relocation_and_restore() -> Result<(
     assert_eq!(restored.sources(id)?.capture, source());
     Ok(())
 }
+
+#[test]
+fn inline_file_and_screenshot_bindings_follow_ordinary_edits_and_removals() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let source = home.path().join("данные.log");
+    fs::write(&source, "example")?;
+    let mut db = Store::open(home.path())?;
+    let mut draft = Draft {
+        body: format!("Текст\n\n[данные.log](stash-file:{A})\n\nПосле"),
+        files: vec![Incoming::File(source)],
+        inline: vec![(0, A.to_owned())],
+        ..Default::default()
+    };
+    let id = db.insert(&draft)?;
+    let old = db.editor_entry(id)?;
+    db.rename_file(id, 0, &old.files[0].path, "отчёт.log")?;
+    let old = db.editor_entry(id)?;
+    draft.files = vec![
+        Incoming::File(old.files[0].path.clone()),
+        Incoming::Png(vec![1]),
+    ];
+    draft.body.push_str(&format!("\n\n![Фото](stash-file:{B})"));
+    draft.inline.push((1, B.to_owned()));
+    db.update_checked(&old, &draft)?;
+    drop(db);
+    let mut db = Store::open(home.path())?;
+    assert_eq!(db.article_images(id)?, draft.inline);
+    let old = db.editor_entry(id)?;
+    assert_eq!(old.files[0].name, "отчёт.log");
+    assert_eq!(old.body, draft.body);
+    assert_eq!(fs::read(&old.files[0].path)?, b"example");
+    let updated = Draft {
+        body: format!("Только картинка\n\n![Фото](stash-file:{B})"),
+        files: vec![Incoming::File(old.files[1].path.clone())],
+        inline: vec![(0, B.to_owned())],
+        ..Default::default()
+    };
+    db.update_checked(&old, &updated)?;
+    assert_eq!(db.article_images(id)?, updated.inline);
+    assert_eq!(fs::read(&db.editor_entry(id)?.files[0].path)?, [1]);
+    Ok(())
+}
+
+#[test]
+fn invalid_or_unbound_file_markers_cannot_claim_another_file() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut db = Store::open(home.path())?;
+    let mut draft = Draft {
+        body: format!("Вложение\n\n[a.log](stash-file:{A})"),
+        files: vec![Incoming::Png(vec![1]), Incoming::Png(vec![2])],
+        ..Default::default()
+    };
+    for bindings in [
+        vec![(0, A), (0, B)],
+        vec![(0, A), (1, A)],
+        vec![(2, A)],
+        vec![(1, "../file.txt")],
+    ] {
+        draft.inline = bindings
+            .into_iter()
+            .map(|(i, t)| (i, t.to_owned()))
+            .collect();
+        assert!(db.insert(&draft).is_err());
+    }
+    let invalid_text = format!("[a](stash-file:{A} \"title\")\n\n`[a](stash-file:{A})`\n\n[b](file:///private)\n\nПример [a](stash-file:{A})");
+    assert_eq!(inline_attachments(&invalid_text).count(), 0);
+    assert!(db.search("", false, 1)?.is_empty());
+    Ok(())
+}

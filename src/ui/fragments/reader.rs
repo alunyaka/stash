@@ -48,6 +48,8 @@ struct Reader {
     owner: Option<Id>,
     span: Option<Span>,
     captured: Option<Span>,
+    clicked: Option<Point>,
+    folded: Vec<std::ops::Range<usize>>,
     start: Option<Id>,
     blocks: Vec<Block>,
     selected: Option<Arc<Selection>>,
@@ -102,6 +104,8 @@ pub(super) fn begin(ctx: &Context, owner: Option<Id>) {
             };
         }
         r.menu = false;
+        r.clicked = None;
+        r.folded.clear();
     });
 }
 
@@ -111,6 +115,165 @@ fn selected(ctx: &Context) -> Option<Arc<Selection>> {
 
 pub(crate) fn read_selection(ctx: &Context) -> Option<String> {
     selected(ctx).map(|s| s.text.clone())
+}
+
+pub(in crate::ui) fn folded(ctx: &Context, span: std::ops::Range<usize>) {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Reader>(id()).folded.push(span));
+}
+
+// Resolve only an actual text click. A formatted paragraph can have the
+// same visible text as a later, plain one. Match parser events to galleys
+// in order, never search for the visible paragraph in the remaining source.
+fn source_offset(
+    body: &str,
+    blocks: &[Block],
+    offset: usize,
+    folded: &[std::ops::Range<usize>],
+) -> Option<usize> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let last = blocks.last()?.galley.text();
+    if blocks.len() == 1 && body == last {
+        return Some(offset); // Whole snippets, raw source, ordinary single lines.
+    }
+    let goal = last.byte_index_from_char_index(offset);
+    let mut index = 0;
+    let mut pos = 0;
+    let mut align = |text: &str, span: std::ops::Range<usize>| {
+        if text.is_empty() {
+            return None;
+        }
+        while blocks
+            .get(index)
+            .is_some_and(|b| b.galley.text().is_empty())
+        {
+            index += 1;
+        }
+        let visible = blocks.get(index)?.galley.text();
+        let rest = &visible[pos..];
+        // The renderer preserves source indentation and displays soft breaks
+        // as line breaks. A task can omit the metadata at the end of a run.
+        let rest = if rest.starts_with(text) || text.starts_with(rest) {
+            rest
+        } else {
+            rest.trim_start()
+        };
+        let width = text.len().min(rest.len());
+        if width == 0 || !(rest.starts_with(text) || text.starts_with(rest)) {
+            return None;
+        }
+        let start = visible.len() - rest.len();
+        pos = start + width;
+        if index + 1 == blocks.len() && goal <= pos {
+            let raw = &body[span.clone()];
+            // Code spans include backticks. Escapes and HTML entities can
+            // have a different source width from the displayed character.
+            let byte = if raw.starts_with('&') && raw.ends_with(';') && raw != text {
+                if goal <= start {
+                    span.start
+                } else {
+                    span.end
+                }
+            } else if let Some(shift) = raw.find(text) {
+                let origin = span.start + shift;
+                if goal < start {
+                    origin.saturating_sub(start - goal)
+                } else {
+                    origin + (goal - start)
+                }
+            } else if goal <= start {
+                span.start
+            } else {
+                span.end
+            };
+            return Some(body[..body.floor_char_boundary(byte)].chars().count());
+        }
+        if pos == visible.len() {
+            index += 1;
+            pos = 0;
+        }
+        None
+    };
+    let mut hidden_until = 0;
+    let mut literal = false;
+    for (event, span) in stash::markup::parse(body).into_offset_iter() {
+        let section = folded.partition_point(|r| r.end <= span.start);
+        if folded.get(section).is_some_and(|r| r.contains(&span.start)) || span.start < hidden_until
+        {
+            continue;
+        }
+        if matches!(event, Event::Start(_))
+            && crate::store::attachment_marker(body, &event, &span).is_some()
+        {
+            hidden_until = span.end;
+            continue;
+        }
+        let found = match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. }) => {
+                literal = true;
+                None
+            }
+            Event::End(TagEnd::CodeBlock | TagEnd::Link) => {
+                literal = false;
+                None
+            }
+            Event::Text(text) if !literal && text.contains("==") && body[span.clone()] == *text => {
+                let mut found = None;
+                stash::markup::split(body, span, |part, _| {
+                    if found.is_none() {
+                        found = align(&body[part.clone()], part);
+                    }
+                });
+                found
+            }
+            Event::Text(text) | Event::Code(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                align(&text, span)
+            }
+            Event::SoftBreak | Event::HardBreak => align("\n", span),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+pub(in crate::ui) fn clicked_offset(ctx: &Context, body: &str) -> Option<usize> {
+    if ctx.output(|o| o.cursor_icon != CursorIcon::Text) {
+        return None;
+    }
+    let (blocks, offset, folded) = ctx.data_mut(|d| {
+        let r = d.get_temp_mut_or_default::<Reader>(id());
+        let Point(index, offset) = r.clicked.take()?;
+        Some((
+            r.blocks.get(..=index)?.to_vec(),
+            offset,
+            std::mem::take(&mut r.folded),
+        ))
+    })?;
+    let offset = source_offset(body, &blocks, offset, &folded).or_else(|| {
+        // In a mixed document a transformed earlier element (such as an
+        // embedded task) may not align. Use a unique literal visible match.
+        let text = blocks.last()?.galley.text();
+        if text.is_empty() {
+            return None;
+        }
+        let mut matches = body
+            .match_indices(text)
+            .filter(|(at, _)| !folded.iter().any(|r| r.contains(at)));
+        let start = matches.next()?.0;
+        matches
+            .next()
+            .is_none()
+            .then(|| body[..start].chars().count() + offset)
+    })?;
+    let (time, pointer) = ctx.input(|i| (i.time, i.pointer.interact_pos()));
+    // The next frame replaces the rich reader with one editable galley.
+    // Keep the original click position through that change of layout.
+    let anchor = Id::new("edit-body").with("reader-click");
+    let pointer = pointer?;
+    ctx.data_mut(|d| d.insert_temp(anchor, (time, pointer, offset)));
+    Some(offset)
 }
 
 pub(super) fn finish(ctx: &Context) {
@@ -176,9 +339,18 @@ pub(in crate::ui) fn label(ui: &mut Ui, label: Label, line: Option<usize>) -> Re
             endpoint = Some(cursor.ccursor.index);
         }
     }
+    let clicked = response.clicked() && !shift;
     let range = ctx.data_mut(|d| {
         let r = d.get_temp_mut_or_default::<Reader>(id());
         let index = r.blocks.len();
+        if clicked {
+            if let Some(pointer) = pointer {
+                r.clicked = Some(Point(
+                    index,
+                    galley.cursor_from_pos(pointer - pos).ccursor.index,
+                ));
+            }
+        }
         // Filtered rows are virtualized. Scrolling or paging must never
         // offer the previous text or a link into an unrelated log line.
         let block = response.id.with((line, galley.text().len()));

@@ -194,6 +194,49 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Explicit language retries keep the existing text available until the
+    /// replacement and the file search index can be published atomically.
+    pub fn recognized_image(&self, entry_id: i64, position: usize) -> Result<OcrJob> {
+        let (folder, name): (String, String) = self
+            .db
+            .query_row(
+                "SELECT e.folder,f.name FROM files f JOIN entries e ON f.entry_id=e.id
+             JOIN image_text t ON t.entry_id=f.entry_id AND t.position=f.position
+             LEFT JOIN shelves s ON s.entry_id=e.id
+             WHERE e.id=? AND f.position=? AND s.trashed_at IS NULL",
+                params![entry_id, position],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("Изображение недоступно")?;
+        Ok(OcrJob {
+            entry_id,
+            position,
+            path: copy_path(&self.folder_path(&folder)?, position, &name),
+            folder,
+        })
+    }
+
+    pub fn replace_ocr(&self, job: &OcrJob, text: &str) -> Result<bool> {
+        ensure!(!text.trim().is_empty(), "Текст на изображении не найден");
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let changed = tx.execute(
+            "UPDATE image_text SET text=?1, failure=NULL
+             WHERE entry_id=?2 AND position=?3 AND EXISTS (
+                 SELECT 1 FROM entries e LEFT JOIN shelves s ON s.entry_id=e.id
+                 WHERE e.id=?2 AND e.folder=?4 AND s.trashed_at IS NULL
+             )",
+            params![text, job.entry_id, job.position, job.folder],
+        )?;
+        if changed != 0 {
+            self.rebuild_attachment_index(&tx, job.entry_id, &job.folder)?;
+        }
+        tx.commit()?;
+        Ok(changed != 0)
+    }
+
     pub fn retry_ocr(&self, id: i64, position: usize) -> Result<()> {
         self.db.execute(
             "DELETE FROM image_text WHERE entry_id=? AND position=? AND failure IS NOT NULL",
@@ -246,6 +289,57 @@ mod tests {
             id
         );
         assert_eq!(db.ocr_results(id)?[&0].as_deref(), Ok("новый снимок"));
+        Ok(())
+    }
+
+    #[test]
+    fn language_retry_replaces_only_the_right_ocr_and_preserves_it_on_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(dir.path())?;
+        let log = dir.path().join("данные.log");
+        fs::write(&log, "Соседний лог")?;
+        let id = db.insert(&Draft {
+            files: vec![
+                Incoming::Png(vec![1]),
+                Incoming::Png(vec![2]),
+                Incoming::File(log),
+            ],
+            ..Default::default()
+        })?;
+        let second = db.next_image()?.unwrap();
+        assert_eq!(second.position, 1);
+        db.save_ocr(&second, Ok("Соседний снимок".into()))?;
+        let job = db.next_image()?.unwrap();
+        db.save_ocr(&job, Ok("HanpVIMep".into()))?;
+        let retry = db.recognized_image(id, 0)?;
+        assert!(db.next_image()?.is_none());
+        assert!(db.replace_ocr(&retry, "").is_err());
+        assert!(db.replace_ocr(&retry, "Например")?);
+        assert_eq!(db.ocr_results(id)?[&0].as_deref(), Ok("Например"));
+        assert!(db.search("HanpVIMep", false, 10)?.is_empty());
+        for query in ["Например", "данные", "лог", "снимок"] {
+            assert_eq!(db.search(query, false, 10)?[0].id, id, "{query}");
+        }
+        db.change_shelf(&[id], ShelfAction::Trash, 10)?;
+        assert!(!db.replace_ocr(&retry, "В корзине")?);
+        db.change_shelf(&[id], ShelfAction::Restore, 11)?;
+        fs::remove_file(&second.path)?;
+        assert!(db.replace_ocr(&retry, "Нельзя обновить индекс").is_err());
+        assert_eq!(db.ocr_results(id)?[&0].as_deref(), Ok("Например"));
+        assert_eq!(db.search("например", false, 10)?[0].id, id);
+        db.update(
+            id,
+            &Draft {
+                files: vec![Incoming::Png(vec![3])],
+                ..Default::default()
+            },
+        )?;
+        let replacement = db.next_image()?.unwrap();
+        db.save_ocr(&replacement, Err("no language".into()))?;
+        assert!(!db.replace_ocr(&retry, "Устарело")?);
+        let job = db.recognized_image(id, 0)?;
+        assert!(db.replace_ocr(&job, "Восстановлено")?);
+        assert_eq!(db.ocr_results(id)?[&0].as_deref(), Ok("Восстановлено"));
         Ok(())
     }
 

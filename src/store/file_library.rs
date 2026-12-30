@@ -224,19 +224,31 @@ impl Store {
         if old == new_name {
             return Ok(());
         }
-        ensure!(
-            relocation::real_dir(&self.attachments)? && relocation::real_dir(&dir)?,
-            "Некорректная папка вложений"
-        );
         tx.execute(
             "UPDATE files SET name=? WHERE entry_id=? AND position=?",
             params![new_name, id, position],
         )?;
+        self.rebuild_attachment_index(&tx, id, &folder)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn rebuild_attachment_index(
+        &self,
+        tx: &Transaction<'_>,
+        id: i64,
+        folder: &str,
+    ) -> Result<()> {
+        ensure!(
+            relocation::real_dir(&self.attachments)?
+                && relocation::real_dir(&self.folder_path(folder)?)?,
+            "Некорректная папка вложений"
+        );
         // Filenames and text alternate in a single FTS field. String replacement
         // would also rewrite references in logs, sibling names or OCR.
         let mut text = String::new();
         let mut budget = ENTRY_INDEX_LIMIT;
-        for file in self.read_files(id, Some(&folder))? {
+        for file in self.read_files(id, Some(folder))? {
             ensure!(
                 relocation::regular_file(&file.path)? && file.path.metadata()?.len() == file.size,
                 "Вложение «{}» недоступно или изменилось",
@@ -270,7 +282,6 @@ impl Store {
             params![text, id],
         )?;
         ensure!(n == 1, "Запись не найдена");
-        tx.commit()?;
         Ok(())
     }
 }

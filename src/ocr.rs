@@ -2,6 +2,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use image::{GrayImage, ImageFormat, ImageReader, Limits};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::{
@@ -18,6 +19,21 @@ const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TEXT: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Auto,
+    Russian,
+}
+
+pub(crate) const RUSSIAN_HELP: &str = "В параметрах языка Windows установите распознавание текста для русского языка (Language.OCR~~~ru-RU~0.0.1.0), затем нажмите «Распознать по-русски».";
+
+// Do not activate WinRT on the UI thread. A manual retry probes installed
+// recognizers again, so installing a language does not require a restart.
+static RUSSIAN_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+pub(crate) fn russian_unavailable() -> bool {
+    RUSSIAN_UNAVAILABLE.load(Ordering::Relaxed)
+}
+
 struct Apartment;
 
 impl Drop for Apartment {
@@ -28,6 +44,7 @@ impl Drop for Apartment {
 
 struct Request {
     path: PathBuf,
+    mode: Mode,
     finish: Box<dyn FnOnce(Result<String, String>) + Send>,
 }
 
@@ -38,6 +55,7 @@ static QUEUE: OnceLock<Result<mpsc::Sender<Request>, String>> = OnceLock::new();
 
 pub fn submit(
     path: PathBuf,
+    mode: Mode,
     finish: impl FnOnce(Result<String, String>) + Send + 'static,
 ) -> Result<(), String> {
     let queue = QUEUE.get_or_init(|| {
@@ -48,7 +66,7 @@ pub fn submit(
                 let mut apartment = None;
                 for request in rx {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run(&request.path, &mut apartment)
+                        run(&request.path, request.mode, &mut apartment)
                     }))
                     .map_err(|_| "Ошибка распознавания изображения".to_owned())
                     .and_then(|r| r.map_err(|err| format!("{err:#}")));
@@ -63,12 +81,13 @@ pub fn submit(
         .map_err(Clone::clone)?
         .send(Request {
             path,
+            mode,
             finish: Box::new(finish),
         })
         .map_err(|_| "Поток распознавания недоступен".to_owned())
 }
 
-fn run(path: &Path, apartment: &mut Option<Apartment>) -> Result<String> {
+fn run(path: &Path, mode: Mode, apartment: &mut Option<Apartment>) -> Result<String> {
     // Reject broken or unsupported input before touching any native factory.
     let mut pixels = decode(path, 4096)?;
     if apartment.is_none() {
@@ -78,14 +97,36 @@ fn run(path: &Path, apartment: &mut Option<Apartment>) -> Result<String> {
     }
     let limit = OcrEngine::MaxImageDimension().context("Windows OCR недоступен")?;
     ensure!(limit > 0, "Windows OCR недоступен");
+    let ru = engine("ru-RU");
+    RUSSIAN_UNAVAILABLE.store(ru.is_none(), Ordering::Relaxed);
     if pixels.width().max(pixels.height()) > limit {
         pixels = image::DynamicImage::ImageLuma8(pixels)
             .thumbnail(limit, limit)
             .into_luma8();
+    } else if mode == Mode::Russian
+        && ru.is_some()
+        && pixels.width().max(pixels.height()) <= limit / 2
+        && pixels.width() * pixels.height() <= 1024 * 1024
+    {
+        // Give small screenshot text a second chance on explicit retries.
+        // Keep the normal background queue at its original pixel budget.
+        pixels = image::imageops::resize(
+            &pixels,
+            pixels.width() * 2,
+            pixels.height() * 2,
+            image::imageops::FilterType::CatmullRom,
+        );
     }
     let bitmap = bitmap(&pixels)?;
     let deadline = Instant::now() + TIMEOUT;
-    let ru = engine("ru-RU");
+    if mode == Mode::Russian {
+        let text = read(&ru.context(RUSSIAN_HELP)?, &bitmap, deadline)?;
+        ensure!(
+            text.chars().any(is_russian),
+            "Кириллица не найдена. Сохранённый текст оставлен без изменений."
+        );
+        return Ok(text);
+    }
     let en = engine("en-US");
     match (ru, en) {
         (Some(ru), Some(en)) => {
@@ -108,12 +149,32 @@ fn run(path: &Path, apartment: &mut Option<Apartment>) -> Result<String> {
     }
 }
 
+fn primary(tag: &str) -> &str {
+    tag.split('-').next().unwrap_or(tag)
+}
+
 fn engine(tag: &str) -> Option<OcrEngine> {
-    let language = Language::CreateLanguage(&HSTRING::from(tag)).ok()?;
-    if !OcrEngine::IsLanguageSupported(&language).ok()? {
-        return None;
+    let matches = |language: &Language| {
+        language.LanguageTag().is_ok_and(|actual| {
+            primary(&actual.to_string_lossy()).eq_ignore_ascii_case(primary(tag))
+        })
+    };
+    let create = |language: Language| {
+        let engine = OcrEngine::TryCreateFromLanguage(&language).ok()?;
+        matches(&engine.RecognizerLanguage().ok()?).then_some(engine)
+    };
+    if let Some(engine) = Language::CreateLanguage(&HSTRING::from(tag))
+        .ok()
+        .and_then(create)
+    {
+        return Some(engine);
     }
-    OcrEngine::TryCreateFromLanguage(&language).ok()
+    // Windows can advertise a neutral language tag or a different region.
+    let languages = OcrEngine::AvailableRecognizerLanguages().ok()?;
+    (0..languages.Size().ok()?)
+        .filter_map(|i| languages.GetAt(i).ok())
+        .filter(matches)
+        .find_map(create)
 }
 
 fn decode(path: &Path, limit: u32) -> Result<GrayImage> {
@@ -191,13 +252,21 @@ fn read(engine: &OcrEngine, bitmap: &SoftwareBitmap, deadline: Instant) -> Resul
     Ok(text)
 }
 
-// OCR can mistake Latin characters in error messages for similar Cyrillic ones.
-// Never concatenate two transcriptions of the same screenshot.
+fn is_russian(c: char) -> bool {
+    matches!(c, 'А'..='я' | 'ё' | 'Ё')
+}
+
+// Prefer a whole Russian word even when all its letters have Latin lookalikes.
+// Keep mixed substitutions (Еrrоr) and common log tokens (НТТР) in English.
 fn best<'a>(ru: &'a str, en: &'a str) -> &'a str {
-    let cyrillic = ru.chars().any(|c| {
-        (('А'..='я').contains(&c) && !"АВЕКМНОРСТУХаеорсух".contains(c)) || matches!(c, 'ё' | 'Ё')
+    let russian = ru.split(|c: char| !c.is_alphabetic()).any(|word| {
+        word.chars()
+            .any(|c| is_russian(c) && !"АВЕКМНОРСТУХаеорсух".contains(c))
+            || (word.chars().count() >= 3
+                && word.chars().all(is_russian)
+                && word.contains(['А', 'Е', 'О', 'У', 'а', 'е', 'о', 'у']))
     });
-    if en.is_empty() || cyrillic {
+    if en.is_empty() || russian {
         ru
     } else {
         en
@@ -225,7 +294,7 @@ mod tests {
         let path = dir.path().join("incomplete.png");
         std::fs::write(&path, [1, 2, 3]).unwrap();
         let mut apartment = None;
-        assert!(run(&path, &mut apartment).is_err());
+        assert!(run(&path, Mode::Auto, &mut apartment).is_err());
         assert!(apartment.is_none());
     }
 
@@ -235,19 +304,26 @@ mod tests {
         let path = dir.path().join("blank.png");
         image::GrayImage::new(128, 96).save(&path).unwrap();
         let mut first = None;
-        for file in [path.clone(), dir.path().join("missing.png"), path] {
+        for (file, mode) in [
+            (path.clone(), Mode::Auto),
+            (dir.path().join("missing.png"), Mode::Auto),
+            (path.clone(), Mode::Russian),
+            (path, Mode::Auto),
+        ] {
             let missing = !file.exists();
             let (tx, rx) = mpsc::channel();
-            submit(file, move |result| {
+            submit(file, mode, move |result| {
                 tx.send((std::thread::current().id(), result)).unwrap();
             })
             .unwrap();
             let (id, result) = rx.recv_timeout(TIMEOUT + Duration::from_secs(30)).unwrap();
             assert_eq!(*first.get_or_insert(id), id);
             // Server editions may have no OCR language packs installed.
-            if missing {
+            if missing || mode == Mode::Russian {
+                // An empty image must never overwrite a previous transcription.
                 assert!(result.is_err());
-            } else if let Err(message) = result {
+            }
+            if let Err(message) = result {
                 assert!(!message.is_empty(), "blank OCR error");
                 assert_ne!(message, "Ошибка распознавания изображения");
             }
@@ -262,6 +338,20 @@ mod tests {
         assert_eq!(choose(ru, ""), ru);
         assert_eq!(choose("", en), en);
         assert_eq!(choose(ru, ru), ru);
+    }
+
+    #[test]
+    fn prefers_full_cyrillic_words_and_keeps_english_log_lines() {
+        let ru = "МОСКВА\nНапример заголовок, а потом строка дергается\nЕrrоr 42";
+        let en = "MOCKBA\nHanpVIMep 3ar0110BOK, a noTC gcg CTOOKa neoraeTcg\nError 42";
+        assert_eq!(
+            choose(ru, en),
+            "МОСКВА\nНапример заголовок, а потом строка дергается\nError 42"
+        );
+        assert_eq!(choose("Всё верно", "Bce\nBepHo"), "Всё верно");
+        assert_eq!(choose("НТТР 401", "HTTP 401"), "HTTP 401");
+        assert_eq!(primary("ru-Cyrl-RU"), "ru");
+        assert_eq!(primary("ru"), "ru");
     }
 
     #[test]

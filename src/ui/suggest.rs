@@ -1,4 +1,5 @@
 //! In-place tag, slash command and wikilink completion shared by the library and quick editor.
+mod editing;
 mod lists;
 mod slash;
 mod wiki;
@@ -426,6 +427,9 @@ pub(super) fn field(
         }
         false
     });
+    let indented = !accept
+        && matches!(source, Source::Body | Source::InlineSnippet | Source::Code)
+        && editing::tab(ui.ctx(), id, text, source == Source::Body);
     let start_link = id.with("insert-link");
     let inserting = ui
         .ctx()
@@ -443,6 +447,10 @@ pub(super) fn field(
         .and_then(|state| state.cursor.char_range())
         .filter(|r| r.primary.index != r.secondary.index);
     let mut out = draw(ui, text);
+    if id == Id::new("edit-body") {
+        editing::restore_caret(ui, &out);
+    }
+    editing::double_click(ui.ctx(), &mut out);
     if let Some(range) =
         preserve.filter(|_| out.response.contains_pointer() && !out.response.changed())
     {
@@ -450,7 +458,7 @@ pub(super) fn field(
         out.cursor_range = out.state.cursor.range(&out.galley);
         out.state.clone().store(ui.ctx(), id);
     }
-    if inserting {
+    if inserting || indented {
         out.response.mark_changed();
     }
     let selected = out
@@ -529,17 +537,47 @@ pub(super) fn body(
     tags: &[(String, usize)],
     options: Body<'_>,
 ) -> Response {
+    body_inline(ui, id, text, tags, options, None)
+}
+
+pub(super) fn body_inline(
+    ui: &mut Ui,
+    id: Id,
+    text: &mut String,
+    tags: &[(String, usize)],
+    options: Body<'_>,
+    mut inline: Option<&mut super::attachment::Inline<'_>>,
+) -> Response {
     field(ui, id, text, Source::Body, tags, |ui, buffer| {
         let now = chrono::Local::now().naive_local();
         let cursor = TextEdit::load_state(ui.ctx(), id).and_then(|state| state.cursor.char_range());
+        // TextEdit lays out both sides of a keystroke before storing its new
+        // cursor. At a line end Backspace would briefly activate the next
+        // line, hide the heading marker and shift the entire heading left.
+        let before_delete = (buffer.len() <= task_input::MAX_LIVE_BYTES
+            && ui.input(|i| i.key_pressed(Key::Backspace)))
+        .then(|| buffer.chars().count());
         let mut layouter = |ui: &Ui, text: &str, wrap_width: f32| {
             let spans = task_input::spans(text, options.previous, options.auto, now);
             let mut job =
                 task_input::highlight_job(ui, text, wrap_width, options.font.clone(), &spans);
-            markdown::style_source(ui.ctx(), &mut job, cursor);
+            let active = cursor.map(|range| {
+                let removed = before_delete.map_or(0, |n| n.saturating_sub(text.chars().count()));
+                if removed == 0 {
+                    range
+                } else {
+                    let end = range.sorted()[1].index;
+                    CCursorRange::one(CCursor::new(end.saturating_sub(removed)))
+                }
+            });
+            markdown::style_source(ui.ctx(), &mut job, active);
+            if let Some(files) = &mut inline {
+                files.layout(ui, &mut job);
+            }
             ui.fonts(|f| f.layout_job(job))
         };
         let out = TextEdit::multiline(buffer)
+            .lock_focus(true)
             .id(id)
             .font(options.font.clone())
             .layouter(&mut layouter)
@@ -549,6 +587,9 @@ pub(super) fn body(
             .hint_text(RichText::new(options.hint).color(palette(ui.ctx()).muted))
             .desired_width(f32::INFINITY)
             .show(ui);
+        if let Some(files) = &mut inline {
+            files.paint(ui, &out);
+        }
         if out.state.cursor.char_range() != cursor {
             ui.ctx().request_repaint();
         }
@@ -608,8 +649,13 @@ mod tests {
         }
     }
 
-    pub(super) fn frame(ctx: &Context, text: &mut String, multiline: bool, events: Vec<Event>) {
-        frame_with_tags(ctx, text, multiline, events, &catalog());
+    pub(super) fn frame(
+        ctx: &Context,
+        text: &mut String,
+        multiline: bool,
+        events: Vec<Event>,
+    ) -> FullOutput {
+        frame_with_tags(ctx, text, multiline, events, &catalog())
     }
 
     fn frame_with_tags(
@@ -618,14 +664,14 @@ mod tests {
         multiline: bool,
         events: Vec<Event>,
         choices: &[(String, usize)],
-    ) {
+    ) -> FullOutput {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(450., 205.))),
             events,
             ..Default::default()
         };
         let id = Id::new("field");
-        let _ = ctx.run(input, |ctx| {
+        ctx.run(input, |ctx| {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 assert!(dismiss_suggestions(ctx));
             }
@@ -651,7 +697,7 @@ mod tests {
                     tags(ui, id, text, 250., choices, false);
                 }
             });
-        });
+        })
     }
 
     fn type_prefix(text: &mut String, prefix: &str, multiline: bool) -> Context {

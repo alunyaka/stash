@@ -735,7 +735,18 @@ fn render_blocks(
                 block.flush(ui, lists.len(), quotes, &colors);
                 ui.add_space(Kind::Paragraph.gap(block.previous));
                 ui.push_id(("article-image", span.start), |ui| {
-                    images.show(ui, index, &caption, &colors);
+                    // Local file cards show the current filename. Keep imported
+                    // article captions, including after a file is renamed.
+                    let local = matches!(&event,
+                        Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. })
+                        if dest_url.starts_with("stash-file:")
+                    );
+                    let caption = if index.is_some() && local {
+                        ""
+                    } else {
+                        &caption
+                    };
+                    images.show(ui, index, caption, &colors);
                 });
                 block.previous = Some(Kind::Paragraph);
             }

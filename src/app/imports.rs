@@ -15,6 +15,9 @@ pub(crate) struct ImportJob {
 }
 
 impl ImportJob {
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
     pub fn start(
         db: &Store,
         ctx: &Context,
@@ -80,7 +83,7 @@ impl ImportJob {
         Some(self.staged()?.and_then(|ready| ready.commit(db, original)))
     }
 
-    fn staged(&self) -> Option<anyhow::Result<ReadyImport>> {
+    pub(super) fn staged(&self) -> Option<anyhow::Result<ReadyImport>> {
         let ready = match self.result.try_recv() {
             Ok(ready) => ready,
             Err(TryRecvError::Empty) => return None,
@@ -125,7 +128,7 @@ pub(super) enum Source {
 }
 
 impl App {
-    pub(super) fn importing(&self) -> bool {
+    pub(crate) fn importing(&self) -> bool {
         self.import.is_some() || self.quick.importing()
     }
 
@@ -202,6 +205,7 @@ impl App {
             tags: draft.tags.clone(),
             starred: draft.starred,
             files: std::mem::take(&mut draft.files),
+            inline: draft.inline.clone(),
         };
         self.start_import(ctx, destination, source, saved, self.source_prefs.files);
     }

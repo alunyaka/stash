@@ -21,6 +21,7 @@ const CONFLICT: &str =
     "Запись изменилась во время редактирования. Скопируйте свои правки и откройте её заново.";
 
 struct Plan {
+    editor: Option<bool>,
     destination: SaveTo,
     root: PathBuf,
     previous: Option<String>,
@@ -141,7 +142,19 @@ impl Store {
             !draft.body.trim().is_empty() || !draft.files.is_empty(),
             "Пустая запись"
         );
+        let mut positions = HashSet::new();
+        let mut tokens = HashSet::new();
+        ensure!(
+            draft.inline.iter().all(|(position, token)| {
+                *position < draft.files.len()
+                    && positions.insert(*position)
+                    && valid_article_token(token)
+                    && tokens.insert(token)
+            }),
+            "Некорректные ссылки на вложения"
+        );
         let mut plan = Plan {
+            editor: None,
             destination,
             root: self.attachments.clone(),
             previous: None,
@@ -149,7 +162,7 @@ impl Store {
             sources: Vec::new(),
             snippet_source: None,
             capture: None,
-            images: Vec::new(),
+            images: draft.inline.clone(),
             record_paths: false,
             retain: false,
             budget: ENTRY_INDEX_LIMIT,
@@ -164,6 +177,22 @@ impl Store {
             .query_row("SELECT folder FROM entries WHERE id=?", [id], |r| r.get(0))
             .context("Не удалось найти запись")?;
         plan.originals = self.read_files(id, plan.previous.as_deref())?;
+        if matches!(destination, SaveTo::Append(_)) {
+            // Quick capture positions start at zero in the popup, but the
+            // transaction appends files after the existing note's last file.
+            for (index, _) in &mut plan.images {
+                *index += plan.originals.len();
+            }
+        } else if !plan.images.is_empty() {
+            // Existing bindings already follow their files during commit,
+            // including after removals or reordering.
+            let existing: HashSet<_> = self
+                .article_images(id)?
+                .into_iter()
+                .map(|(_, token)| token)
+                .collect();
+            plan.images.retain(|(_, token)| !existing.contains(token));
+        }
         plan.retain = matches!(destination, SaveTo::Append(_))
             || (plan.originals.len() <= draft.files.len()
                 && plan.originals.iter().zip(&draft.files).all(
@@ -206,6 +235,28 @@ impl ImportPlan {
 }
 
 impl ReadyImport {
+    /// Read back the editor baseline inside the publication transaction.
+    /// If this fails, neither the write nor its checkpoint deletion commits.
+    pub fn commit_editor(
+        mut self,
+        store: &mut Store,
+        original: Option<&Entry>,
+        remember: bool,
+    ) -> Result<Entry> {
+        ensure!(
+            matches!(self.plan.destination, SaveTo::Edit(_)) == original.is_some(),
+            "Нет исходной версии записи"
+        );
+        self.plan.editor = Some(remember);
+        self.plan.commit_with(
+            store,
+            &self.draft,
+            original,
+            self.staged,
+            Store::editor_entry,
+        )
+    }
+
     pub fn commit(self, store: &mut Store, original: Option<&Entry>) -> Result<i64> {
         ensure!(
             matches!(self.plan.destination, SaveTo::Edit(_)) == original.is_some(),
@@ -317,12 +368,23 @@ impl Plan {
     }
 
     fn commit(
+        self,
+        store: &Store,
+        draft: &Draft,
+        original: Option<&Entry>,
+        staged: Staged,
+    ) -> Result<i64> {
+        self.commit_with(store, draft, original, staged, |_, id| Ok(id))
+    }
+
+    fn commit_with<T>(
         mut self,
         store: &Store,
         draft: &Draft,
         original: Option<&Entry>,
         mut staged: Staged,
-    ) -> Result<i64> {
+        finish: impl FnOnce(&Store, i64) -> Result<T>,
+    ) -> Result<T> {
         ensure!(store.attachments == self.root, "Изменилось хранилище");
         let append = self.retain && self.previous.is_some();
         let folder = if append {
@@ -377,14 +439,16 @@ impl Plan {
                 let (tags, title) = prepared.context("Не удалось подготовить запись")?;
                 if let SaveTo::Edit(id) = self.destination {
                     self.validate(store, id, original)?;
-                    versions::remember(
-                        &tx,
-                        id,
-                        &draft.body,
-                        Some(title),
-                        &tags.labels,
-                        tags.manual_count,
-                    )?;
+                    if self.editor != Some(false) {
+                        versions::remember(
+                            &tx,
+                            id,
+                            &draft.body,
+                            Some(title),
+                            &tags.labels,
+                            tags.manual_count,
+                        )?;
+                    }
                     links::move_tasks(&tx, id, &draft.body, tags.syntax.is_some())?;
                     tx.execute(
                         "UPDATE entries SET starred=?,folder=?,manual_tag_count=?,syntax=? WHERE id=?",
@@ -461,6 +525,15 @@ impl Plan {
         }
         origins::save(&tx, id, self.capture.as_ref(), &staged.paths)?;
         article_images::save(&tx, id, &self.images)?;
+        if self.editor.is_some() {
+            let slot = match self.destination {
+                SaveTo::New => 0,
+                SaveTo::Edit(id) => id,
+                SaveTo::Append(_) => anyhow::bail!("Нельзя применить автосохранение к дополнению"),
+            };
+            tx.execute("DELETE FROM editor_drafts WHERE slot=?", [slot])?;
+        }
+        let value = finish(store, id)?;
         tx.commit()?;
         if !append {
             if let Some(dir) = staged.dir {
@@ -473,7 +546,7 @@ impl Plan {
         if !self.retain && self.previous.is_some() {
             let _ = store.retry_removals();
         }
-        Ok(id)
+        Ok(value)
     }
 }
 

@@ -75,7 +75,7 @@ fn merge_images(
     for (range, token) in article_images::markers(body) {
         if let Some(next) = renamed.get(token) {
             // Both tokens are exactly 32 ASCII bytes, so offsets stay valid.
-            copy.replace_range(range, &format!("stash-image:{next}"));
+            copy.replace_range(range.end - token.len()..range.end, next);
         }
     }
     Ok(Some(copy))

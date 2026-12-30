@@ -69,6 +69,23 @@ impl App {
             self.error("Для импорта статьи перетащите один файл .stashpage.");
             return;
         }
+        if files.is_empty() {
+            return;
+        }
+        if self.page == Page::Compose {
+            let snippet = match &self.edit {
+                Some(edit) => note_syntax::snippet(&edit.draft.body, &edit.tags),
+                None => note_syntax::snippet(&self.draft.body, &self.draft_tags),
+            };
+            if snippet.is_none() {
+                let id = Id::new(if self.editing() { "edit-body" } else { "draft" });
+                match attachment::insert_inline(ctx, id, self.active_draft(), files) {
+                    Ok(()) => self.draft_changed(),
+                    Err(e) => self.error(e),
+                }
+                return;
+            }
+        }
         self.attach(files);
     }
 

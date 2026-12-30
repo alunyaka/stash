@@ -1,7 +1,8 @@
-//! A marker can refer only to an image belonging to the current entry.
+//! A marker can refer only to a file belonging to the current entry.
 //! Never interpret a Markdown destination as a URL or a filesystem path.
 use super::*;
-use crate::store::{article_image_token, is_image, Attachment};
+pub(super) use crate::store::attachment_marker as token;
+use crate::store::Attachment;
 use std::collections::{HashMap, HashSet};
 
 pub(super) struct Images<'a> {
@@ -18,7 +19,7 @@ impl<'a> Images<'a> {
     ) -> Self {
         let indices = bindings
             .iter()
-            .filter(|(i, _)| files.get(*i).is_some_and(|file| is_image(&file.name)))
+            .filter(|(i, _)| *i < files.len())
             .map(|(i, token)| (token.as_str(), *i))
             .collect();
         Self {
@@ -42,7 +43,7 @@ impl<'a> Images<'a> {
         }
         let caption = match (index, caption.trim()) {
             (Some(_), "") => return,
-            (None, "") => "Изображение недоступно",
+            (None, "") => "Вложение недоступно",
             (_, text) => text,
         };
         ui.add_space(4.);
@@ -54,25 +55,6 @@ impl<'a> Images<'a> {
     }
 }
 
-/// Require an inline Markdown image on a line of its own. Code blocks,
-/// reference-style images, inline words and links keep their usual meaning.
-pub(super) fn token<'a>(body: &'a str, event: &Event<'_>, span: &Range<usize>) -> Option<&'a str> {
-    let Event::Start(Tag::Image {
-        link_type: pulldown_cmark::LinkType::Inline,
-        dest_url,
-        ..
-    }) = event
-    else {
-        return None;
-    };
-    let raw = &body[span.clone()];
-    let token = article_image_token(raw, dest_url)?;
-    let before = body[..span.start].trim_end_matches([' ', '\t']);
-    let after = body[span.end..].trim_start_matches([' ', '\t', '\r']);
-    ((before.is_empty() || before.ends_with('\n')) && (after.is_empty() || after.starts_with('\n')))
-        .then_some(token)
-}
-
 // Use the original parser's decoded text for escaped brackets and entities.
 // Even if an edited caption contains link syntax, the caption stays inert.
 pub(super) fn caption<'a>(events: &mut impl Iterator<Item = (Event<'a>, Range<usize>)>) -> String {
@@ -80,8 +62,8 @@ pub(super) fn caption<'a>(events: &mut impl Iterator<Item = (Event<'a>, Range<us
     let mut depth = 1;
     for (event, _) in events {
         match event {
-            Event::Start(Tag::Image { .. }) => depth += 1,
-            Event::End(TagEnd::Image) => {
+            Event::Start(Tag::Image { .. } | Tag::Link { .. }) => depth += 1,
+            Event::End(TagEnd::Image | TagEnd::Link) => {
                 depth -= 1;
                 if depth == 0 {
                     break;
@@ -173,6 +155,18 @@ mod tests {
         }
         let (labels, used) = draw(&entry, false, false, 1);
         assert_eq!(labels, ["Начало", "Схема [1] & текст", "Конец"]);
+        assert!(used.is_empty());
+    }
+
+    #[test]
+    fn stored_file_cards_keep_their_location_and_current_name_without_duplicate_labels() {
+        let mut entry = note(format!("Текст\n\n[было.log](stash-file:{TOKEN})\n\nДальше"));
+        entry.files[0].name = "стало.log".into();
+        let (labels, used) = draw(&entry, false, false, 0);
+        assert_eq!(labels, ["Текст", "Рисунок 0", "Дальше"]);
+        assert_eq!(used, HashSet::from([0]));
+        let (labels, used) = draw(&entry, false, false, 1);
+        assert_eq!(labels, ["Текст", "было.log", "Дальше"]);
         assert!(used.is_empty());
     }
 

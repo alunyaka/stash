@@ -101,7 +101,7 @@ fn adding_a_manual_link_does_not_change_the_source() {
     let from = s.app.rows[0].id;
     s.app.open_target(Target::Note(from));
     finish_sidebar_animation(&mut s);
-    click_label(&mut s, "Связать");
+    click_label(&mut s, egui_phosphor::regular::LINK);
     assert!(s.app.link_dialog.is_some());
     s.frame(RawInput::default());
     s.event(Event::Text("целевая".to_owned()));

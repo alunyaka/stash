@@ -289,7 +289,9 @@ pub fn run(
         }
         let (body, tags): (String, String) =
             content.query_row([article.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let images = if !article.files.is_empty() && body.contains("stash-image:") {
+        let images = if !article.files.is_empty()
+            && (body.contains("stash-image:") || body.contains("stash-file:"))
+        {
             store.article_images(article.id)?
         } else {
             Vec::new()

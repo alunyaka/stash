@@ -30,15 +30,13 @@ impl App {
     }
 
     pub(crate) fn shelf_action(&mut self, action: ShelfAction) {
-        if self.editing()
-            || self.edit_tags
-            || self.moving()
-            || !matches!(self.page, Page::List | Page::Detail)
-        {
-            return;
+        if matches!(self.page, Page::List | Page::Detail) {
+            self.shelf_targets(self.target_ids(), action);
         }
-        let ids = self.target_ids();
-        if ids.is_empty() {
+    }
+
+    pub(crate) fn shelf_targets(&mut self, ids: Vec<i64>, action: ShelfAction) {
+        if ids.is_empty() || self.editing() || self.edit_tags || self.moving() {
             return;
         }
         if matches!(action, ShelfAction::Trash | ShelfAction::Purge) {

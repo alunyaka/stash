@@ -112,7 +112,7 @@ pub(super) fn trail(app: &App, ctx: &Context) {
         .trail
         .last()
         .or_else(|| app.future.last())
-        .filter(|_| app.page != Page::Compose)
+        .filter(|_| app.page != Page::Compose || app.editing())
     else {
         return;
     };

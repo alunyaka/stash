@@ -267,6 +267,7 @@ mod tests {
         let code = "  #include <stdio.h>\r\n\t#warning\n- [ ] завтра в 10:00 текст\n";
         for lang in ["python", "auto", "text"] {
             let id = db.insert(&Draft {
+                inline: Vec::new(),
                 snippet_title: String::new(),
                 body: "legacy".into(),
                 tags: vec!["work".into()],

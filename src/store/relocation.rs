@@ -252,6 +252,7 @@ mod tests {
         let log = dir.join("Сервер.log");
         fs::write(&log, "connection timeout")?;
         db.insert(&Draft {
+            inline: Vec::new(),
             snippet_title: String::new(),
             body: "# Заметка #Проект/Тест".into(),
             tags: vec!["Код".into()],

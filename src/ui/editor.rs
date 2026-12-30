@@ -22,7 +22,9 @@ fn ocr_controls(
     result: Option<&Result<String, String>>,
     editable: bool,
     inline: bool,
-) -> bool {
+) -> Option<crate::ocr::Mode> {
+    use crate::ocr::{self, Mode};
+    let mut retry = None;
     match result {
         Some(Ok(text)) if !text.trim().is_empty() => {
             if compact_button(ui, "Скопировать текст с картинки").clicked()
@@ -41,10 +43,7 @@ fn ocr_controls(
                 .on_hover_text(err)
                 .clicked()
             {
-                if inline {
-                    ui.close_menu();
-                }
-                return true;
+                retry = Some(Mode::Auto);
             }
         }
         None if editable => {
@@ -52,7 +51,25 @@ fn ocr_controls(
         }
         _ => {}
     }
-    false
+    if editable && result.is_some() {
+        let hint = if ocr::russian_unavailable() {
+            ui.label(small("Русское распознавание недоступно"))
+                .on_hover_text(ocr::RUSSIAN_HELP);
+            ocr::RUSSIAN_HELP
+        } else {
+            "Заменить сохранённый текст и обновить поиск с помощью русского распознавания Windows"
+        };
+        if compact_button(ui, "Распознать по-русски")
+            .on_hover_text(hint)
+            .clicked()
+        {
+            retry = Some(Mode::Russian);
+        }
+    }
+    if retry.is_some() && inline {
+        ui.close_menu();
+    }
+    retry
 }
 
 pub(super) fn tag_field(
@@ -82,6 +99,46 @@ pub(super) fn insert_task(ctx: &Context, id: Id, text: &mut String) {
     ctx.memory_mut(|m| m.request_focus(id));
 }
 
+#[derive(Default)]
+struct InlineTags;
+impl cache::ComputerMut<&str, Vec<String>> for InlineTags {
+    fn compute(&mut self, text: &str) -> Vec<String> {
+        stash::tags::inline(text)
+    }
+}
+
+fn live_tags(ui: &mut Ui, body: &str, manual: &str) {
+    if !body.contains('#') {
+        return;
+    }
+    type Cache = cache::FrameCache<Vec<String>, InlineTags>;
+    let mut tags = ui.memory_mut(|m| m.caches.cache::<Cache>().get(body));
+    let manual = crate::app::parse_tags(manual);
+    tags.retain(|t| !manual.iter().any(|m| m.to_lowercase() == t.to_lowercase()));
+    if !tags.is_empty() {
+        ScrollArea::horizontal()
+            .id_salt("inline-tags")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    for tag in tags {
+                        tag_chip(ui, &format!("#{tag}")).on_hover_text("Тег из текста заметки");
+                    }
+                });
+            });
+    }
+}
+
+fn note_column(ui: &Ui, raw: bool) -> UiBuilder {
+    let available = ui.available_width();
+    let margin = ((available - 345.) * 0.18).max(6.);
+    let width = (available - 2. * margin).clamp(1., if raw { 960. } else { 710. });
+    let mut column = ui.max_rect();
+    column.min.x += (available - width) / 2.;
+    column.max.x = column.min.x + width;
+    UiBuilder::new().max_rect(column)
+}
+
 pub fn compose(app: &mut App, ctx: &Context) {
     let mut changed = false;
     let colors = palette(ctx);
@@ -90,10 +147,9 @@ pub fn compose(app: &mut App, ctx: &Context) {
         Some(edit) => note_syntax::snippet(&edit.draft.body, &edit.tags),
         None => note_syntax::snippet(&app.draft.body, &app.draft_tags),
     };
-    let mut cancel = false;
     let body_id = Id::new(if editing { "edit-body" } else { "draft" });
     // Dispatch after the editor so a paste and save in one frame never lose text.
-    let mut save = app.confirm.is_none()
+    let save = app.confirm.is_none()
         && app.commands.is_none()
         && app.article.is_none()
         && app.template_form.is_none()
@@ -101,52 +157,60 @@ pub fn compose(app: &mut App, ctx: &Context) {
         && app.fragment.is_none()
         && !app.settings.open
         && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
-    TopBottomPanel::top("composer")
-        .frame(toolbar(colors))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if !editing
-                    && tool(
-                        ui,
-                        icon::ARROW_LEFT,
-                        "Назад, оставить черновик",
-                        colors.muted,
-                    )
-                    .clicked()
-                {
-                    app.navigate(Page::List);
-                }
-                let title = match (editing, snippet.is_some()) {
-                    (true, true) => "Правка сниппета",
-                    (true, false) => "Правка записи",
-                    (false, true) => "Новый сниппет",
-                    (false, false) => "Новая запись",
-                };
-                ui.label(bold(title, 19.));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let draft = app.active_draft();
-                    if star(ui, draft.starred).clicked() {
-                        draft.starred = !draft.starred;
-                        changed = true;
+    if editing {
+        if header(app, ctx) {
+            return;
+        }
+    } else {
+        TopBottomPanel::top("composer")
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(colors.panel)
+                    .inner_margin(Margin::symmetric(16, 9)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(40.);
+                    if tool(ui, icon::ARROW_LEFT, "Назад", colors.muted).clicked() {
+                        app.leave_editor(ctx);
+                        if app.page == Page::Compose
+                            && !app.importing()
+                            && !app.lock_editor_navigation()
+                        {
+                            app.navigate(Page::List);
+                        }
                     }
-                    if snippet.is_none()
-                        && tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted).clicked()
-                    {
-                        insert_task(ctx, body_id, &mut draft.body);
-                        changed = true;
-                    }
-                    if editing {
-                        cancel = button(ui, "Отмена")
-                            .on_hover_text("Отменить изменения · Esc")
-                            .clicked();
-                    } else if app.has_draft()
-                        && tool(ui, icon::TRASH, "Очистить черновик", colors.muted).clicked()
-                    {
-                        app.confirm = Some(Confirm::Clear);
-                    }
+                    ui.label(small(if snippet.is_some() {
+                        "Новый сниппет"
+                    } else {
+                        "Новая заметка"
+                    }));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if star(ui, app.draft.starred).clicked() {
+                            app.draft.starred = !app.draft.starred;
+                            changed = true;
+                        }
+                        if app.has_draft()
+                            && tool(ui, icon::TRASH, "Очистить черновик", colors.muted).clicked()
+                        {
+                            app.confirm = Some(Confirm::Clear);
+                        }
+                    });
                 });
             });
-        });
+        if app.page != Page::Compose || app.importing() {
+            return;
+        }
+    }
+    app.live.area = Some(ctx.available_rect());
+    let auto = !editing || app.live.from_new;
+    let scroll_key = if auto {
+        0
+    } else {
+        app.edit.as_ref().unwrap().original.id
+    };
+
     TopBottomPanel::bottom("compose_actions")
         .frame(toolbar(colors))
         .show(ctx, |ui| {
@@ -178,22 +242,20 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 }
                 #[cfg(not(windows))]
                 ui.label(small("Перетащите файлы сюда"));
+                if snippet.is_none()
+                    && tool(ui, icon::CHECK_SQUARE, "Добавить задачу", colors.muted).clicked()
+                {
+                    insert_task(ctx, body_id, &mut app.active_draft().body);
+                    changed = true;
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let draft = app.active_draft();
-                    let valid = !draft.body.trim().is_empty() || !draft.files.is_empty();
-                    if ui
-                        .add_enabled_ui(valid, |ui| primary(ui, "Сохранить"))
-                        .inner
-                        .clicked()
-                    {
-                        save = true;
-                    }
-                    if ui.available_width() > 88. {
-                        save |= ui
-                            .add_enabled_ui(valid, |ui| keycap(ui, "Ctrl + Enter"))
-                            .inner
-                            .clicked();
-                    }
+                    ui.label(
+                        small(app.live.status()).color(if app.lock_editor_navigation() {
+                            colors.red
+                        } else {
+                            colors.muted
+                        }),
+                    );
                 });
             });
         });
@@ -201,12 +263,12 @@ pub fn compose(app: &mut App, ctx: &Context) {
         .frame(
             Frame::new()
                 .fill(colors.panel)
-                .inner_margin(Margin::symmetric(20, 6)),
+                .inner_margin(Margin::symmetric(12, 8)),
         )
         .show(ctx, |ui| {
-            let height = ui.available_height();
-            border(colors).show(ui, |ui| {
-                ui.set_min_height(height - 27.);
+            ui.scope_builder(note_column(ui, false), |ui| {
+                ui.add_space(5.);
+                let height = ui.available_height();
                 let (draft, tags, original_files, previous) = match &mut app.edit {
                     Some(edit) => (
                         &mut edit.draft,
@@ -216,13 +278,13 @@ pub fn compose(app: &mut App, ctx: &Context) {
                     ),
                     None => (&mut app.draft, &mut app.draft_tags, &[][..], None),
                 };
-                let files_height = if draft.files.is_empty() {
+                let files_height = if draft.files.is_empty() || (snippet.is_none() && !attachment::has_footer(ctx, draft)) {
                     0.
                 } else {
                     (height * 0.32).min(134.)
                 };
                 let now = chrono::Local::now().naive_local();
-                let suggestion = if editing || snippet.is_some() {
+                let suggestion = if !auto || snippet.is_some() {
                     None
                 } else {
                     task_input::suggest(&draft.body, now)
@@ -246,9 +308,9 @@ pub fn compose(app: &mut App, ctx: &Context) {
                 } else {
                     0.
                 };
-                let text_height = (height - files_height - reserve - 96.).max(60.);
+                let text_height = (height - files_height - reserve - 92.).max(60.);
                 ScrollArea::vertical()
-                    .id_salt(("text", editing))
+                    .id_salt(("text", scroll_key))
                     .max_height(text_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -262,17 +324,19 @@ pub fn compose(app: &mut App, ctx: &Context) {
                                 &app.catalog.tags,
                             )
                         } else {
-                            suggest::body(
+                            attachment::editor(
                                 ui,
                                 body_id,
-                                &mut draft.body,
+                                draft,
+                                original_files,
+                                &mut app.previews,
                                 &app.catalog.tags,
                                 suggest::Body {
                                     height: text_height,
                                     font: fonts::note(ui.ctx(), 16., false),
                                     hint: "Введите текст или вставьте файлы. Нажмите / для вставки блока…",
                                     previous,
-                                    auto: !editing && !app.disable_schedule,
+                                    auto: auto && !app.disable_schedule,
                                 },
                             )
                         };
@@ -286,21 +350,17 @@ pub fn compose(app: &mut App, ctx: &Context) {
                         }
                     });
                 if let Some(parsed) = suggestion {
+                    let disabled = app.disable_schedule;
                     task_input::badge(ui, &parsed, &mut app.disable_schedule, now.date());
+                    changed |= disabled != app.disable_schedule;
                 }
                 if files_height > 0. {
-                    let count = draft.files.len();
-                    incoming(
-                        ui,
-                        &mut draft.files,
-                        original_files,
-                        &mut app.previews,
-                        files_height,
-                        colors,
+                    changed |= attachment::footer(
+                        ui, body_id, draft, original_files, &mut app.previews, files_height, snippet.is_some()
                     );
-                    changed |= draft.files.len() != count;
                 }
                 ui.separator();
+                if snippet.is_none() { live_tags(ui, &draft.body, tags); }
                 ui.horizontal(|ui| {
                     if note_syntax::tag_menu(ui, tags) {
                         changed = true;
@@ -321,9 +381,7 @@ pub fn compose(app: &mut App, ctx: &Context) {
     if changed {
         app.draft_changed();
     }
-    if cancel {
-        app.back(ctx);
-    } else if save && app.article.is_none() && app.page == Page::Compose {
+    if save && app.article.is_none() && app.page == Page::Compose {
         app.save(ctx);
         ctx.request_repaint();
     }
@@ -337,6 +395,30 @@ pub(super) fn incoming(
     files_height: f32,
     colors: Palette,
 ) {
+    if let Some(index) = incoming_rows(
+        ui,
+        files,
+        original_files,
+        previews,
+        files_height,
+        colors,
+        None,
+    ) {
+        files.remove(index);
+        previews.remove(index);
+    }
+}
+
+pub(super) fn incoming_rows(
+    ui: &mut Ui,
+    files: &[Incoming],
+    original_files: &[Attachment],
+    previews: &mut Previews,
+    files_height: f32,
+    colors: Palette,
+    visible: Option<&[usize]>,
+) -> Option<usize> {
+    let count = visible.map_or(files.len(), <[usize]>::len);
     // Keep every row the same height while thumbnails load, including the
     // shorter rows in the quick popup. Avoid touching offscreen files.
     let row_height = files_height.clamp(44., 54.);
@@ -345,23 +427,12 @@ pub(super) fn incoming(
         .id_salt("incoming")
         .min_scrolled_height(row_height)
         .max_height(files_height)
-        .show_rows(ui, row_height, files.len(), |ui, range| {
+        .show_rows(ui, row_height, count, |ui, range| {
             let mut remove = None;
             for i in range {
+                let i = visible.map_or(i, |indices| indices[i]);
                 let file = &files[i];
-                let name = match file {
-                    Incoming::File(p) => original_files
-                        .iter()
-                        .find(|file| &file.path == p)
-                        .map(|file| file.name.clone())
-                        .unwrap_or_else(|| {
-                            p.file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned()
-                        }),
-                    Incoming::Png(_) => format!("Снимок-{}.png", i + 1),
-                };
+                let name = attachment::name(file, original_files, i);
                 Frame::new()
                     .fill(colors.pale)
                     .corner_radius(8)
@@ -401,11 +472,9 @@ pub(super) fn incoming(
                         });
                     });
             }
-            if let Some(index) = remove {
-                files.remove(index);
-                previews.remove(index);
-            }
-        });
+            remove
+        })
+        .inner
 }
 
 fn file_label(ui: &mut Ui, name: &str, space_for_actions: f32) {
@@ -511,11 +580,16 @@ fn empty(app: &mut App, ctx: &Context) {
         });
 }
 
-pub fn detail(app: &mut App, ctx: &Context) {
+fn header(app: &mut App, ctx: &Context) -> bool {
     let idx = app.selected;
     let Some(entry) = app.rows.get(idx) else {
-        empty(app, ctx);
-        return;
+        return false;
+    };
+    use stash::store::links::Target;
+    let target = if entry.syntax.is_some() {
+        Target::Snippet(entry.id)
+    } else {
+        Target::Note(entry.id)
     };
     let colors = palette(ctx);
     let starred = entry.starred;
@@ -523,11 +597,13 @@ pub fn detail(app: &mut App, ctx: &Context) {
     let mut pin = false;
     let date = list::date(entry.created_at);
     let mut toggle = false;
-    let mut edit = false;
+    let mut history = false;
     let mut transition = None;
-    let show_date = ctx.available_rect().width() > 488.;
+    let show_date = ctx.available_rect().width() > 532.;
     let batch = app.selection.as_ref().map(|ids| ids.len());
-    TopBottomPanel::top("reader_header")
+    // A save can remove the current row from the active filter. A release
+    // over another entry must never trigger the original toolbar press.
+    TopBottomPanel::top(Id::new(("reader_header", entry.id)))
         .show_separator_line(false)
         .frame(
             Frame::new()
@@ -552,6 +628,9 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         })
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 2.;
+                            if app.lock_editor_navigation() {
+                                ui.disable();
+                            }
                             let trash = app.filter == Filter::Trash;
                             let (glyph, hint, action) = match app.filter {
                                 Filter::Trash => (
@@ -640,8 +719,26 @@ pub fn detail(app: &mut App, ctx: &Context) {
                                     });
                                 }
                             }
-                            edit = tool(ui, icon::PENCIL, "Редактировать · Ctrl+E", colors.muted)
+                            if app.links.get(target).is_some()
+                                && tool(
+                                    ui,
+                                    icon::LINK,
+                                    "Связать · Ссылки и обратные ссылки",
+                                    colors.muted,
+                                )
+                                .clicked()
+                            {
+                                links::show(ctx, target);
+                            }
+                            if !app.edit_tags {
+                                history = tool(
+                                    ui,
+                                    icon::CLOCK_COUNTER_CLOCKWISE,
+                                    "История изменений",
+                                    colors.muted,
+                                )
                                 .clicked();
+                            }
                             toggle = star(ui, starred).clicked();
                             if crate::store::can_pin(&app.query, app.filter) {
                                 pin = tool(
@@ -668,23 +765,30 @@ pub fn detail(app: &mut App, ctx: &Context) {
         });
     if pin {
         app.toggle_note_pin(idx);
-        ctx.request_repaint();
-        return;
-    }
-    if let Some(action) = transition {
+    } else if let Some(action) = transition {
         app.shelf_action(action);
-        ctx.request_repaint();
-        return;
-    }
-    if edit {
-        app.edit_selected();
-        ctx.request_repaint();
-        return;
-    }
-    if toggle {
+    } else if history {
+        app.show_versions();
+    } else if toggle {
         app.star(idx);
+    } else {
+        return false;
+    }
+    ctx.request_repaint();
+    true
+}
+
+pub fn detail(app: &mut App, ctx: &Context) {
+    let idx = app.selected;
+    if app.rows.get(idx).is_none() {
+        empty(app, ctx);
         return;
     }
+    if header(app, ctx) {
+        return;
+    }
+    let show_date = ctx.available_rect().width() > 532.;
+    let colors = palette(ctx);
     if app.edit_tags {
         TopBottomPanel::bottom("detail_tags")
             .frame(toolbar(colors))
@@ -731,14 +835,16 @@ pub fn detail(app: &mut App, ctx: &Context) {
     let mut error = None;
     let mut query = None;
     let mut toggle_task = None;
-    let mut history = false;
+    let mut end_click = false;
     let show_source = !app.moving();
     if show_source
         && !app.raw_view
         && entry.syntax.is_none()
         && app.article_images.as_ref().map(|(id, _)| *id) != Some(entry.id)
     {
-        let bindings = if !entry.files.is_empty() && entry.body.contains("stash-image:") {
+        let bindings = if !entry.files.is_empty()
+            && (entry.body.contains("stash-image:") || entry.body.contains("stash-file:"))
+        {
             app.db
                 .lock()
                 .unwrap()
@@ -771,15 +877,7 @@ pub fn detail(app: &mut App, ctx: &Context) {
                 .auto_shrink([false, false])
                 .id_salt(("reader", entry.id, app.raw_view))
                 .show(ui, |ui| {
-                    // A readable line length on wide screens, leaving the scrollbar at the edge.
-                    let available = ui.available_width();
-                    let margin = ((available - 345.) * 0.18).max(6.);
-                    let max_width = if app.raw_view { 960. } else { 710. };
-                    let width = (available - 2. * margin).clamp(1., max_width);
-                    let mut column = ui.max_rect();
-                    column.min.x += (available - width) / 2.;
-                    column.max.x = column.min.x + width;
-                    ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
+                    ui.scope_builder(note_column(ui,app.raw_view), |ui| {
                         ui.add_space(5.);
                         if !show_date {
                             ui.label(small(list::date(entry.created_at)).color(colors.muted));
@@ -816,15 +914,17 @@ pub fn detail(app: &mut App, ctx: &Context) {
                             let editable = entry.trashed_at.is_none();
                             #[cfg(windows)]
                             let mut ocr = |ui: &mut Ui| {
-                                if ocr_supported(&file.name) && ocr_controls(
-                                    ui, app.recognition.items.get(&i), editable, inline,
-                                ) {
-                                    retry = Some((entry.id, i));
+                                if ocr_supported(&file.name) {
+                                    if let Some(mode) = ocr_controls(
+                                        ui, app.recognition.result(entry.id, i), editable, inline,
+                                    ) {
+                                        retry = Some((entry.id, i, mode));
+                                    }
                                 }
                             };
                             #[cfg(not(windows))]
                             let ocr = |_: &mut Ui| {};
-                            let result = if inline {
+                            let result = if inline && is_image(&file.name) {
                                 attachment::illustration(ui, file, &mut images, editable, colors, ocr)
                             } else {
                                 let result = attachment::show(ui, file, &mut images, editable, colors);
@@ -913,19 +1013,10 @@ pub fn detail(app: &mut App, ctx: &Context) {
                         };
                         if app.links.get(target).is_some() {
                             links::related(ui, &app.links, target, 5);
-                            if compact_button(ui, format!("{}  Связать", icon::LINK))
-                                .on_hover_text("Все ссылки и обратные ссылки")
-                                .clicked()
-                            {
-                                links::show(ctx, target);
-                            }
                         }
-                        if app.filter != Filter::Trash && !app.edit_tags {
-                            history = compact_button(
-                                ui,
-                                format!("{}  История изменений", icon::CLOCK_COUNTER_CLOCKWISE),
-                            )
-                            .clicked();
+                        if entry.trashed_at.is_none() && !app.edit_tags && app.selection.is_none(){
+                            let space=vec2(ui.available_width(),ui.available_height().max(36.));
+                            end_click=ui.allocate_response(space,Sense::click()).on_hover_cursor(CursorIcon::Text).clicked();
                         }
                         ui.add_space(16.);
                     });
@@ -935,9 +1026,17 @@ pub fn detail(app: &mut App, ctx: &Context) {
         templates::reader(app, ctx, template_enabled, apply_template);
         return;
     }
-    if history {
-        app.show_versions();
-        return;
+    if !app.edit_tags && entry.trashed_at.is_none() && app.selection.is_none() && !app.modal_open()
+    {
+        let offset = if end_click {
+            Some(entry.body.chars().count())
+        } else {
+            fragments::clicked_offset(ctx, &entry.body)
+        };
+        if let Some(offset) = offset {
+            app.begin_at(ctx, offset);
+            return;
+        }
     }
     if let Some((i, action)) = file_action {
         match action {
@@ -953,8 +1052,8 @@ pub fn detail(app: &mut App, ctx: &Context) {
         app.error(err);
     }
     #[cfg(windows)]
-    if let Some((id, i)) = retry {
-        app.retry_ocr(id, i);
+    if let Some((id, i, mode)) = retry {
+        app.retry_ocr(id, i, mode);
         ctx.request_repaint();
     }
     if let Some(task) = toggle_task {

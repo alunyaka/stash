@@ -33,6 +33,17 @@ struct QuickDraft {
 }
 
 impl QuickDraft {
+    fn attach(&mut self, ctx: &Context, body_id: Id, as_task: bool, files: Vec<Incoming>) {
+        if files.is_empty() {
+            return;
+        }
+        if as_task || note_syntax::snippet(&self.draft.body, &self.tags).is_some() {
+            self.draft.files.extend(files);
+        } else if let Err(err) = attachment::insert_inline(ctx, body_id, &mut self.draft, files) {
+            self.error = Some(err.to_string());
+        }
+    }
+
     fn has_draft(&self) -> bool {
         !self.draft.body.is_empty()
             || !self.draft.snippet_title.is_empty()
@@ -70,6 +81,7 @@ impl QuickDraft {
             tags,
             starred: self.draft.starred,
             files: std::mem::take(&mut self.draft.files),
+            inline: self.draft.inline.clone(),
         })
     }
 }
@@ -270,18 +282,18 @@ impl Quick {
         #[cfg(windows)]
         if let Some(paste) = crate::desktop::take_quick_paste() {
             match paste {
-                Ok(files) => current.draft.files.extend(files),
+                Ok(files) => current.attach(ctx, body_id, as_task, files),
                 Err(e) => current.error = Some(e),
             }
         }
-        ctx.input(|i| {
-            current.draft.files.extend(
-                i.raw
-                    .dropped_files
-                    .iter()
-                    .filter_map(|d| d.path.clone().map(Incoming::File)),
-            )
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|d| d.path.clone().map(Incoming::File))
+                .collect()
         });
+        current.attach(ctx, body_id, as_task, dropped);
         let snippet = note_syntax::snippet(&current.draft.body, &current.tags);
         let colors = palette(ctx);
         let mut submit = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter))
@@ -390,7 +402,10 @@ impl Quick {
                 if let Some(msg) = current.error.as_ref() {
                     ui.add(Label::new(RichText::new(msg).size(13.).color(colors.red)).truncate());
                 }
-                let files = !current.draft.files.is_empty();
+                let files = !current.draft.files.is_empty()
+                    && (as_task
+                        || snippet.is_some()
+                        || attachment::has_footer(ctx, &current.draft));
                 ui.add_space(6.);
                 let h = (ui.available_height() - if files { 113. } else { 61. }).max(44.);
                 ScrollArea::vertical()
@@ -410,10 +425,12 @@ impl Quick {
                                 tags,
                             )
                         } else {
-                            suggest::body(
+                            attachment::editor(
                                 ui,
                                 body_id,
-                                &mut current.draft.body,
+                                &mut current.draft,
+                                &[],
+                                &mut current.previews,
                                 tags,
                                 suggest::Body {
                                     height: h,
@@ -436,13 +453,14 @@ impl Quick {
                         }
                     });
                 if files {
-                    editor::incoming(
+                    attachment::footer(
                         ui,
-                        &mut current.draft.files,
+                        body_id,
+                        &mut current.draft,
                         &[],
                         &mut current.previews,
                         44.,
-                        colors,
+                        as_task || snippet.is_some(),
                     );
                 }
                 ui.separator();
@@ -451,10 +469,12 @@ impl Quick {
                     if tool(ui, icon::PAPERCLIP, "Прикрепить файлы", colors.muted).clicked()
                     {
                         if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            current
-                                .draft
-                                .files
-                                .extend(files.into_iter().map(Incoming::File));
+                            current.attach(
+                                ctx,
+                                body_id,
+                                as_task,
+                                files.into_iter().map(Incoming::File).collect(),
+                            );
                         }
                     }
                     if !as_task && note_syntax::tag_menu(ui, &mut current.tags) {
@@ -668,6 +688,55 @@ mod tests {
             db.sources(id).unwrap().files,
             [(1, path.display().to_string())]
         );
+    }
+
+    #[test]
+    fn quick_inline_files_keep_their_positions_after_retry_and_append() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = Store::open(tmp.path())?;
+        let ctx = Context::default();
+        crate::ui::setup(&ctx);
+        let mut quick = Quick::default();
+        quick.open();
+        let [field, _] = quick.fields();
+        quick.note.draft.body = "Первая".into();
+        quick
+            .note
+            .attach(&ctx, field, false, vec![Incoming::Png(vec![1])]);
+        let first = quick.note.draft.inline[0].1.clone();
+        assert!(save_with_files(&mut quick, &mut db, &ctx));
+        let id = db.search("Первая", false, 1)?[0].id;
+        assert_eq!(db.article_images(id)?, [(0, first.clone())]);
+
+        quick.open();
+        picker_click(&ctx, &mut quick, &mut db, "Новая заметка");
+        picker_click(&ctx, &mut quick, &mut db, "Первая");
+        assert_eq!(quick.destination.id(), Some(id));
+        quick.note.draft.body = "ДоПосле".into();
+        let mut state = TextEdit::load_state(&ctx, field).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(eframe::egui::text::CCursorRange::one(
+                eframe::egui::text::CCursor::new(2),
+            )));
+        state.store(&ctx, field);
+        let path = tmp.path().join("session.log");
+        quick
+            .note
+            .attach(&ctx, field, false, vec![Incoming::File(path.clone())]);
+        let second = quick.note.draft.inline[0].1.clone();
+        assert!(!save_with_files(&mut quick, &mut db, &ctx));
+        assert_eq!(quick.note.draft.inline, [(0, second.clone())]);
+        assert_eq!(db.article_images(id)?, [(0, first.clone())]);
+        std::fs::write(&path, "example")?;
+        assert!(save_with_files(&mut quick, &mut db, &ctx));
+        let note = db.editor_entry(id)?;
+        assert_eq!(note.files.len(), 2);
+        assert_eq!(db.article_images(id)?, [(0, first), (1, second.clone())]);
+        assert!(note.body.ends_with(&format!(
+            "До\n\n[session.log](stash-file:{second})\n\nПосле"
+        )));
+        Ok(())
     }
 
     #[test]

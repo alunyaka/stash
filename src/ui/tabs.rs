@@ -73,7 +73,11 @@ impl App {
         }
     }
     fn active_tab(&self) -> Option<usize> {
-        let id = self.current_target().and_then(entry)?;
+        let id = self
+            .edit
+            .as_ref()
+            .map(|e| e.original.id)
+            .or_else(|| self.current_target().and_then(entry))?;
         self.tabs.items.iter().position(|tab| tab.entry == id)
     }
     fn pin_tab(&mut self, i: usize) -> bool {
@@ -142,7 +146,7 @@ impl App {
 }
 
 pub(super) fn bar(app: &mut App, ctx: &Context) {
-    if app.tabs.items.is_empty() || app.page == Page::Compose || app.moving() {
+    if app.tabs.items.is_empty() || (app.page == Page::Compose && !app.editing()) || app.moving() {
         return;
     }
     let c = palette(ctx);

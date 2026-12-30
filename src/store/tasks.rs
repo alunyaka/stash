@@ -568,6 +568,7 @@ mod tests {
         fs::write(&file, "timeout")?;
         let body = "# Проект\r\n\r\n- [ ] Сверить #дом отчёт  \r\n- [ ] Сверить #дом отчёт  \r\n";
         let id = store.insert(&Draft {
+            inline: Vec::new(),
             snippet_title: String::new(),
             body: body.into(),
             tags: vec!["ручной".into()],

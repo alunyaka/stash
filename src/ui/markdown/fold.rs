@@ -68,6 +68,7 @@ impl Sections {
             });
         if closed {
             self.hidden = section.heading.end..section.end;
+            super::super::fragments::folded(ctx, self.hidden.clone());
         }
         Some(Heading {
             id,

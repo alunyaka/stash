@@ -2,6 +2,26 @@
 use super::*;
 use pulldown_cmark::{Event as Markdown, Parser, Tag};
 
+// Use the content column of a Markdown marker, including the space.
+// Four spaces alone would turn some top-level items into code blocks.
+pub(super) fn indent_width(text: &str, start: usize) -> Option<usize> {
+    let line = text[start..].lines().next()?;
+    let rest = line.trim_start_matches([' ', '\t']);
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if !matches!(
+        (digits, *rest.as_bytes().get(digits)?),
+        (0, b'-' | b'+' | b'*') | (1..=9, b'.' | b')')
+    ) {
+        return None;
+    }
+    let marker = start + line.len() - rest.len();
+    Parser::new(text)
+        .into_offset_iter()
+        .take_while(|(_, span)| span.start <= marker)
+        .any(|(event, span)| matches!(event, Markdown::Start(Tag::Item)) && span.start >= start)
+        .then_some(digits + 2)
+}
+
 fn continuation(text: &str, end: usize) -> Option<(Range<usize>, String)> {
     // Don't split a task's title from its metadata or touch a suffix on a line.
     if !text[end..].is_empty() && !text[end..].starts_with(['\r', '\n']) {

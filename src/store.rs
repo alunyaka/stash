@@ -15,7 +15,10 @@ pub use links::LibraryIndex;
 mod note_syntax;
 pub use crate::snippets::SYNTAXES;
 mod article_images;
-pub use article_images::{article_image_token, valid_article_token};
+pub(super) mod editor;
+pub use article_images::{
+    article_image_token, attachment_marker, inline_attachments, valid_article_token,
+};
 pub mod backup;
 mod imports;
 mod origins;
@@ -72,6 +75,9 @@ pub struct Draft {
     pub tags: Vec<String>,
     pub starred: bool,
     pub files: Vec<Incoming>,
+    /// Opaque local attachment IDs, keyed by position in this draft only.
+    /// A missing marker leaves the attachment available below the text.
+    pub inline: Vec<(usize, String)>,
 }
 
 impl Draft {
@@ -1383,6 +1389,7 @@ mod tests {
             tags: vec!["#логи".into()],
             starred: true,
             files: vec![Incoming::File(path.clone())],
+            inline: Vec::new(),
         };
         store.update(id, &draft)?;
         drop(store);
