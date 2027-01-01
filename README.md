@@ -1,5 +1,16 @@
 # Stash Lite 1.3 для Windows
 
+**[Скачать Stash Lite 1.3.0 с расширением Chrome для Windows x64 · ZIP, 5 МБ](https://raw.githubusercontent.com/alunyaka/stash/lite-screenshots/StashLite-1.3.0-Windows-x64.zip)**
+
+Полностью закройте предыдущую версию через меню трея. Распакуйте архив в постоянную папку и запустите `StashLite.exe`. Расширение встроено в EXE. Для работы нужны Windows 10 или 11 и Microsoft Edge WebView2 Runtime. Сборка без цифровой подписи.
+
+<details>
+<summary>Контрольная сумма ZIP (SHA-256)</summary>
+
+`02118abba7bf0c857569745ef63e57e21902137e55fc840a8a012c3db99251aa`
+
+</details>
+
 Скриншоты интерфейса с демонстрационными данными. Для просмотра в полном размере нажмите на изображение.
 
 ## Подключение Chrome
