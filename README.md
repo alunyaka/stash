@@ -1,8 +1,46 @@
-# Stash Lite 1.10 для Windows
+# Stash Lite 1.11 для Windows
 
-**[Скачать Stash Lite 1.10.0 с расширением Chrome · Windows x64 · ZIP](https://raw.githubusercontent.com/alunyaka/stash/lite-screenshots/StashLite-1.10.0-Windows-x64.zip)**
+**[Скачать Stash Lite 1.11.0 с расширением Chrome · Windows x64 · ZIP](https://raw.githubusercontent.com/alunyaka/stash/lite-screenshots/StashLite-1.11.0-Windows-x64.zip)**
 
-[Предпросмотр](1.10/preview.png) · [Теги](1.10/tags.png) · [Окружения](1.10/variables.png) · [Тёмная тема](1.10/dark.png) · [Окно 750 × 480](1.10/small.png)
+## Импорт из Swagger / OpenAPI
+
+Нажмите **Ctrl+Shift+I** или откройте **Настройки → Swagger / OpenAPI…**. Перетащите файл в окно либо вставьте прямую ссылку на спецификацию и нажмите **Enter**. Поддерживаются Swagger 2.0 и OpenAPI 3.x в JSON и YAML до 16 МиБ.
+
+![Файл и прямая ссылка на swagger.json](1.11/start.png)
+
+### Весь API или один тег
+
+В предпросмотре есть список операций с методами и путями, переключатель тегов и выбор активного окружения. Документ загружается один раз. При импорте Stash не вызывает описанные в нём операции.
+
+![Шесть операций и два сервера в предпросмотре OpenAPI](1.11/preview.png)
+
+Для импорта части API выберите тег. В примере **Фотоархив/Альбомы** оставляет три операции из шести. Раскройте строку сервера, чтобы проверить имена переменных и увидеть, какие значения предстоит заполнить.
+
+![Отбор операций по тегу и проверка переменных в тёмной теме](1.11/dark.png)
+
+[Окно импорта при 750 × 480](1.11/small.png)
+
+### Как устроены теги
+
+Название API становится общим тегом, а теги операций вложенными. У **Обновить обложку** два тега, **Фотоархив/Альбомы** и **Фотоархив/Фото**. Под обоими виден один и тот же запрос. Операции без тегов получают общий тег. Повторный импорт создаёт копии.
+
+![Один запрос с двумя тегами и его место в дереве](1.11/tags.png)
+
+### Адреса, переменные и тела
+
+Для каждого сервера Stash создаёт отдельное окружение с `{{baseUrl}}`. Если в локальном файле нет хоста, укажите его в управлении окружениями. При загрузке по ссылке относительные адреса разрешаются от конечного URL документа.
+
+Параметры пути, строки запроса, заголовков и Cookie становятся переменными. Например, `/albums/{albumId}` превращается в `{{baseUrl}}/albums/{{albumId}}`. Значения можно отредактировать. Необязательные параметры без примеров и значений по умолчанию пропускаются.
+
+![Импортированные окружения и незаполненный токен](1.11/variables.png)
+
+Для JSON, XML, текста и URL-encoded Stash берёт готовый пример тела или собирает образец по схеме. Проверьте его перед отправкой. Поддерживается авторизация Basic, Bearer, API Key и Negotiate. Для OAuth 2.0 и OpenID Connect можно задать готовый Bearer-токен вручную.
+
+![Редактор импортированного запроса](1.11/library.png)
+
+Укажите ссылку непосредственно на JSON или YAML. Если для загрузки нужен вход, сохраните спецификацию в файл. Внутренние ссылки `$ref` раскрываются локально. Для многофайловых схем и YAML с якорями экспортируйте единый развёрнутый JSON. Операции с неподдерживаемыми методами, авторизацией или телом, требующим файла или multipart, пропускаются с предупреждением.
+
+[Предпросмотр Postman](1.10/preview.png) · [Теги](1.10/tags.png) · [Окружения](1.10/variables.png) · [Тёмная тема](1.10/dark.png) · [Окно 750 × 480](1.10/small.png)
 
 ## Импорт из Postman
 
@@ -244,7 +282,7 @@ Stash сохраняет ссылки `{{baseUrl}}`, `{{token}}` и другие
 <details>
 <summary>Контрольная сумма ZIP (SHA-256)</summary>
 
-`d5aab454db0adccae11df1fdd9082e9f9df31d07515d1945bcadcacd94aaeaf1`
+`04bc6070c06f110bdc53262d3c856abab02b29bd7fac0803a3ce93238fcad5a5`
 
 </details>
 
@@ -286,4 +324,4 @@ Stash сохраняет ссылки `{{baseUrl}}`, `{{token}}` и другие
 
 Скриншоты сделаны в Chromium с демонстрационными данными и тестовой заменой системных вызовов Windows.
 
-[Галерея версии 1.9](https://github.com/alunyaka/stash/tree/c6deb563ee043b17f9013a4f3518f841f53dbc5c#readme) · [Галерея версии 1.8](https://github.com/alunyaka/stash/tree/c1cdefb32eae438b3893bc7ecde96f3d176d03c6#readme) · [Галерея версии 1.7](https://github.com/alunyaka/stash/tree/78ea03d3ce76e1ebd57c88ec86b0e5f780083d67#readme) · [Галерея версии 1.6](https://github.com/alunyaka/stash/tree/08cd73b893c1df7082b8aebe8c29119c3260e112#readme) · [Галерея версии 1.5](https://github.com/alunyaka/stash/tree/1ce20af64a2bd36fbd1b33bf2db34410ad9a7bf8#readme)
+[Галерея версии 1.10](https://github.com/alunyaka/stash/tree/f4205fcf1e4f5a510a5fcc9ad8bb8f543f6eecec#readme) · [Галерея версии 1.9](https://github.com/alunyaka/stash/tree/c6deb563ee043b17f9013a4f3518f841f53dbc5c#readme) · [Галерея версии 1.8](https://github.com/alunyaka/stash/tree/c1cdefb32eae438b3893bc7ecde96f3d176d03c6#readme) · [Галерея версии 1.7](https://github.com/alunyaka/stash/tree/78ea03d3ce76e1ebd57c88ec86b0e5f780083d67#readme) · [Галерея версии 1.6](https://github.com/alunyaka/stash/tree/08cd73b893c1df7082b8aebe8c29119c3260e112#readme) · [Галерея версии 1.5](https://github.com/alunyaka/stash/tree/1ce20af64a2bd36fbd1b33bf2db34410ad9a7bf8#readme)
