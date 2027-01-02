@@ -1,6 +1,42 @@
-# Stash Lite 1.9 для Windows
+# Stash Lite 1.10 для Windows
 
-**[Скачать Stash Lite 1.9.0 с расширением Chrome · Windows x64 · ZIP](https://raw.githubusercontent.com/alunyaka/stash/lite-screenshots/StashLite-1.9.0-Windows-x64.zip)**
+**[Скачать Stash Lite 1.10.0 с расширением Chrome · Windows x64 · ZIP](https://raw.githubusercontent.com/alunyaka/stash/lite-screenshots/StashLite-1.10.0-Windows-x64.zip)**
+
+[Предпросмотр](1.10/preview.png) · [Теги](1.10/tags.png) · [Окружения](1.10/variables.png) · [Тёмная тема](1.10/dark.png) · [Окно 750 × 480](1.10/small.png)
+
+## Импорт из Postman
+
+1. В Postman экспортируйте одну коллекцию в формате JSON v2.1 или v2.0. Для каждого окружения сохраните отдельный JSON.
+2. В Stash откройте [**Настройки → Импорт из Postman…**](1.10/start.png) или нажмите **Ctrl+Shift+O**. Выберите или перетащите в окно импорта коллекцию и файлы окружений. Для вставки JSON из буфера нажмите **Ctrl+V**. Окружения можно импортировать и отдельно.
+3. Проверьте методы, теги и переменные. Выберите активное окружение и нажмите **Импортировать**. За один раз можно добавить одну коллекцию и до 32 окружений общим размером до 16 МиБ.
+
+![Импорт коллекции и двух окружений Postman](1.10/preview.png)
+
+### Коллекция и папки становятся тегами
+
+После импорта Stash открывает API-запросы с фильтром по коллекции. В примере **Фотоархив** включает все шесть запросов, а **Фотоархив/Альбомы/Обложки** оставляет только запрос на обновление обложки.
+
+![Шаблон запроса с автором и адресом из окружения](1.10/library.png)
+
+У существующих тегов сохраняются значки. Пустые папки пропускаются. Повторный импорт создаёт копии запросов и окружений.
+
+![Коллекция и вложенные папки в фильтре тегов](1.10/tags.png)
+
+### Как подставляются значения
+
+Stash сохраняет ссылки `{{baseUrl}}`, `{{token}}` и другие переменные в адресе, заголовках, авторизации и теле. Каждое добавленное вместе с коллекцией окружение получает значения коллекции и свои значения поверх них. Если в коллекции есть значения, а файлов окружений нет, Stash создаст профиль с именем коллекции.
+
+Если `baseUrl` в Postman задан как `https://{{host}}/v1`, при следующей отправке будет использован текущий `host`. Встроенные переменные `{{$guid}}`, `{{$randomUUID}}`, `{{$randomInt}}`, `{{$timestamp}}` и `{{$isoTimestamp}}` получают префикс `postman.` вместо знака доллара.
+
+![Импортированные окружения и защищённое значение токена](1.10/variables.png)
+
+Значения окружений защищены Windows DPAPI. Проверьте, все ли секреты попали в экспорт Postman. Недостающие значения можно добавить через **Управление окружениями**. В теле запроса и нестандартных заголовках могут остаться секреты в открытом виде.
+
+### Что переносится
+
+- Методы, URL, параметры, включённые заголовки, текст, JSON, XML, URL-encoded и GraphQL в формате JSON.
+- Авторизация Basic, Bearer и API Key с учётом наследования от коллекции и папок.
+- Запросы с файлами, multipart/form-data и неподдерживаемой авторизацией пропускаются с предупреждением. Скрипты и тесты Postman не выполняются. Импорт ничего не отправляет.
 
 [Импорт cURL](1.9/import.png) · [Секреты](1.9/secrets.png) · [Быстрый поиск](1.9/quick.png) · [cURL](1.9/curl.png) · [wget](1.9/wget.png) · [PowerShell](1.9/powershell.png)
 
@@ -208,7 +244,7 @@
 <details>
 <summary>Контрольная сумма ZIP (SHA-256)</summary>
 
-`be0599430a04023086b9462da423430279027d8bf8a8c4d6032f1ed72e4ffb1e`
+`d5aab454db0adccae11df1fdd9082e9f9df31d07515d1945bcadcacd94aaeaf1`
 
 </details>
 
@@ -250,4 +286,4 @@
 
 Скриншоты сделаны в Chromium с демонстрационными данными и тестовой заменой системных вызовов Windows.
 
-[Галерея версии 1.8](https://github.com/alunyaka/stash/tree/c1cdefb32eae438b3893bc7ecde96f3d176d03c6#readme) · [Галерея версии 1.7](https://github.com/alunyaka/stash/tree/78ea03d3ce76e1ebd57c88ec86b0e5f780083d67#readme) · [Галерея версии 1.6](https://github.com/alunyaka/stash/tree/08cd73b893c1df7082b8aebe8c29119c3260e112#readme) · [Галерея версии 1.5](https://github.com/alunyaka/stash/tree/1ce20af64a2bd36fbd1b33bf2db34410ad9a7bf8#readme)
+[Галерея версии 1.9](https://github.com/alunyaka/stash/tree/c6deb563ee043b17f9013a4f3518f841f53dbc5c#readme) · [Галерея версии 1.8](https://github.com/alunyaka/stash/tree/c1cdefb32eae438b3893bc7ecde96f3d176d03c6#readme) · [Галерея версии 1.7](https://github.com/alunyaka/stash/tree/78ea03d3ce76e1ebd57c88ec86b0e5f780083d67#readme) · [Галерея версии 1.6](https://github.com/alunyaka/stash/tree/08cd73b893c1df7082b8aebe8c29119c3260e112#readme) · [Галерея версии 1.5](https://github.com/alunyaka/stash/tree/1ce20af64a2bd36fbd1b33bf2db34410ad9a7bf8#readme)
